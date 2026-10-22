@@ -35,59 +35,29 @@ const (
 	RuntimeV1ServicePrefix       = "/runtime.v1.RuntimeService/"
 	RuntimeV1Alpha2ServicePrefix = "/runtime.v1alpha2.RuntimeService/"
 
-	runtimeVersionCheckpointFileName = "katalyst_cri_runtime_api_version"
-	criVersion                       = "0.1.0"
+	criVersion = "0.1.0"
 )
-
-type runtimeVersionCheckpoint struct {
-	VersionCheckpoint
-}
-
-func (*runtimeVersionCheckpoint) FileName() string {
-	return runtimeVersionCheckpointFileName
-}
 
 type runtimeVersionResolver struct {
 	conn           grpc.ClientConnInterface
 	requestTimeout time.Duration
-	versionStore   VersionStore
 }
 
 func NewRuntimeVersionResolver(
 	conn grpc.ClientConnInterface,
 	requestTimeout time.Duration,
-	versionStore VersionStore,
 ) VersionResolver {
 	return &runtimeVersionResolver{
 		conn:           conn,
 		requestTimeout: requestTimeout,
-		versionStore:   versionStore,
 	}
 }
 
 func (r *runtimeVersionResolver) Get(ctx context.Context) (string, error) {
-	if r.versionStore != nil {
-		checkpoint := &runtimeVersionCheckpoint{}
-		found, err := r.versionStore.Get(checkpoint)
-		if err != nil {
-			klog.ErrorS(err, "Read CRI runtime API compatibility checkpoint")
-		} else if found {
-			if isSupportedRuntimeVersion(checkpoint.Version()) {
-				return checkpoint.Version(), nil
-			}
-			klog.ErrorS(nil, "Ignore unsupported cached CRI runtime API version", "version", checkpoint.Version())
-		}
-	}
-
 	return r.probe(ctx)
 }
 
 func (r *runtimeVersionResolver) Refresh(ctx context.Context) (string, error) {
-	if r.versionStore != nil {
-		if err := r.versionStore.Delete(&runtimeVersionCheckpoint{}); err != nil {
-			klog.ErrorS(err, "Delete stale CRI runtime API compatibility checkpoint")
-		}
-	}
 	return r.probe(ctx)
 }
 
@@ -95,7 +65,6 @@ func (r *runtimeVersionResolver) probe(ctx context.Context) (string, error) {
 	err := r.invokeVersion(ctx, RuntimeV1ServicePrefix)
 	if err == nil {
 		klog.InfoS("Using CRI runtime API", "version", RuntimeVersionV1)
-		r.persist(RuntimeVersionV1)
 		return RuntimeVersionV1, nil
 	}
 	if status.Code(err) != codes.Unimplemented {
@@ -111,7 +80,6 @@ func (r *runtimeVersionResolver) probe(ctx context.Context) (string, error) {
 	}
 
 	klog.InfoS("Falling back to deprecated CRI runtime API", "version", RuntimeVersionV1Alpha2)
-	r.persist(RuntimeVersionV1Alpha2)
 	return RuntimeVersionV1Alpha2, nil
 }
 
@@ -124,20 +92,6 @@ func (r *runtimeVersionResolver) invokeVersion(ctx context.Context, servicePrefi
 		&runtimeapi.VersionRequest{Version: criVersion},
 		&runtimeapi.VersionResponse{},
 	)
-}
-
-func (r *runtimeVersionResolver) persist(version string) {
-	if r.versionStore == nil {
-		return
-	}
-	checkpoint := &runtimeVersionCheckpoint{VersionCheckpoint: NewVersionCheckpoint(version)}
-	if err := r.versionStore.Put(checkpoint); err != nil {
-		klog.ErrorS(err, "Persist CRI runtime API compatibility checkpoint")
-	}
-}
-
-func isSupportedRuntimeVersion(version string) bool {
-	return version == RuntimeVersionV1 || version == RuntimeVersionV1Alpha2
 }
 
 func RuntimeServicePrefix(version string) (string, error) {

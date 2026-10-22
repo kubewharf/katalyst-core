@@ -34,15 +34,13 @@ import (
 )
 
 const (
-	evictionV1                        = "policy/v1"
-	evictionV1beta1                   = "policy/v1beta1"
-	evictionVersionCheckpointFileName = "katalyst_eviction_api_version"
+	evictionV1      = "policy/v1"
+	evictionV1beta1 = "policy/v1beta1"
 )
 
 func EvictionVersionConfig() compatibility.KubernetesVersionConfig {
 	return compatibility.KubernetesVersionConfig{
-		APIName:            "Eviction API",
-		CheckpointFileName: evictionVersionCheckpointFileName,
+		APIName: "Eviction API",
 		Candidates: []compatibility.KubernetesVersionCandidate{{
 			Resource:               "pods/eviction",
 			DiscoveryGroupVersions: []string{"v1"},

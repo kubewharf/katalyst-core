@@ -270,7 +270,6 @@ func TestHPAManagerRejectsUnsupportedAPIOnOperation(t *testing.T) {
 
 	resolver := compatibility.NewKubernetesVersionResolver(
 		&fakediscovery.FakeDiscovery{Fake: &k8stesting.Fake{}},
-		nil,
 		HPAVersionConfig(),
 	)
 	manager, err := NewHPAManager(fake.NewSimpleClientset(), resolver)
@@ -318,7 +317,6 @@ func newHPADiscovery(groupVersions ...string) *fakediscovery.FakeDiscovery {
 func newHPAVersionResolver(groupVersions ...string) compatibility.VersionResolver {
 	return compatibility.NewKubernetesVersionResolver(
 		newHPADiscovery(groupVersions...),
-		nil,
 		HPAVersionConfig(),
 	)
 }

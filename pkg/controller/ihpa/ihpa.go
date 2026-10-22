@@ -426,7 +426,6 @@ func NewIHPAController(ctx context.Context, controlCtx *katalystbase.GenericCont
 
 	versionResolver := compatibility.NewKubernetesVersionResolver(
 		genericClient.DiscoveryClient,
-		nil,
 		control.HPAVersionConfig(),
 	)
 	hpaManager, err := control.NewHPAManager(

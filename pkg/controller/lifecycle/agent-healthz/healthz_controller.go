@@ -116,7 +116,7 @@ func NewHealthzController(ctx context.Context,
 		cnrControl = control.NewCNRControlImpl(client.InternalClient)
 		var err error
 		versionResolver := compatibility.NewKubernetesVersionResolver(
-			client.DiscoveryClient, nil, control.EvictionVersionConfig())
+			client.DiscoveryClient, control.EvictionVersionConfig())
 		podControl, err = control.NewRealPodEjector(client.KubeClient, versionResolver)
 		if err != nil {
 			return nil, err

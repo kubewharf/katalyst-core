@@ -50,10 +50,9 @@ func (f *fakeRuntimeConn) NewStream(
 	return nil, errors.New("not implemented")
 }
 
-func TestRuntimeVersionResolverUsesCachedVersionWithoutProbe(t *testing.T) {
+func TestRuntimeVersionResolverProbesAcrossInstances(t *testing.T) {
 	t.Parallel()
 
-	store := NewVersionStore(t.TempDir())
 	resolver := NewRuntimeVersionResolver(&fakeRuntimeConn{
 		invoke: func(method string) error {
 			if method == RuntimeV1ServicePrefix+"Version" {
@@ -61,7 +60,7 @@ func TestRuntimeVersionResolverUsesCachedVersionWithoutProbe(t *testing.T) {
 			}
 			return nil
 		},
-	}, time.Second, store)
+	}, time.Second)
 	version, err := resolver.Get(context.Background())
 	require.NoError(t, err)
 	require.Equal(t, RuntimeVersionV1Alpha2, version)
@@ -72,34 +71,38 @@ func TestRuntimeVersionResolverUsesCachedVersionWithoutProbe(t *testing.T) {
 			calls++
 			return nil
 		},
-	}, time.Second, store)
+	}, time.Second)
 	version, err = resolver.Get(context.Background())
 	require.NoError(t, err)
-	require.Equal(t, RuntimeVersionV1Alpha2, version)
-	require.Zero(t, calls)
+	require.Equal(t, RuntimeVersionV1, version)
+	require.Equal(t, 1, calls)
 }
 
-func TestRuntimeVersionResolverRefreshBypassesCachedVersion(t *testing.T) {
+func TestRuntimeVersionResolverRefreshProbesVersion(t *testing.T) {
 	t.Parallel()
 
-	store := NewVersionStore(t.TempDir())
+	v1Available := false
+	var methods []string
 	resolver := NewRuntimeVersionResolver(&fakeRuntimeConn{
 		invoke: func(method string) error {
-			if method == RuntimeV1ServicePrefix+"Version" {
+			methods = append(methods, method)
+			if method == RuntimeV1ServicePrefix+"Version" && !v1Available {
 				return status.Error(codes.Unimplemented, "v1 unsupported")
 			}
 			return nil
 		},
-	}, time.Second, store)
-	_, err := resolver.Get(context.Background())
+	}, time.Second)
+	version, err := resolver.Get(context.Background())
 	require.NoError(t, err)
+	require.Equal(t, RuntimeVersionV1Alpha2, version)
 
-	resolver = NewRuntimeVersionResolver(&fakeRuntimeConn{
-		invoke: func(string) error {
-			return nil
-		},
-	}, time.Second, store)
-	version, err := resolver.Refresh(context.Background())
+	v1Available = true
+	version, err = resolver.Refresh(context.Background())
 	require.NoError(t, err)
 	require.Equal(t, RuntimeVersionV1, version)
+	require.Equal(t, []string{
+		RuntimeV1ServicePrefix + "Version",
+		RuntimeV1Alpha2ServicePrefix + "Version",
+		RuntimeV1ServicePrefix + "Version",
+	}, methods)
 }

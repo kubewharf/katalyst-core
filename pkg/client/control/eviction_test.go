@@ -88,7 +88,7 @@ func TestRealPodEjectorUsesAdvertisedEvictionVersion(t *testing.T) {
 			})
 
 			resolver := compatibility.NewKubernetesVersionResolver(
-				evictionDiscovery(tt.version), nil, EvictionVersionConfig())
+				evictionDiscovery(tt.version), EvictionVersionConfig())
 			ejector, err := NewRealPodEjector(client, resolver)
 			require.NoError(t, err)
 			gracePeriod := int64(30)
@@ -141,7 +141,7 @@ func TestRealPodEjectorRejectsUnsupportedAPI(t *testing.T) {
 			t.Parallel()
 
 			resolver := compatibility.NewKubernetesVersionResolver(
-				tt.discovery, nil, EvictionVersionConfig())
+				tt.discovery, EvictionVersionConfig())
 			ejector, err := NewRealPodEjector(fake.NewSimpleClientset(), resolver)
 			require.NoError(t, err)
 			require.NotNil(t, ejector)

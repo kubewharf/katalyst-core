@@ -59,7 +59,6 @@ type runtimeService struct {
 func NewRuntimeService(
 	endpoint string,
 	connectionTimeout time.Duration,
-	versionStore compatibility.VersionStore,
 ) (RuntimeService, error) {
 	addr, dialer, err := criutil.GetAddressAndDialer(endpoint)
 	if err != nil {
@@ -82,7 +81,7 @@ func NewRuntimeService(
 		return nil, fmt.Errorf("dial runtime endpoint %q: %w", endpoint, err)
 	}
 
-	versionResolver := compatibility.NewRuntimeVersionResolver(conn, connectionTimeout, versionStore)
+	versionResolver := compatibility.NewRuntimeVersionResolver(conn, connectionTimeout)
 	service, err := newRuntimeService(conn, connectionTimeout, versionResolver)
 	if err != nil {
 		_ = conn.Close()

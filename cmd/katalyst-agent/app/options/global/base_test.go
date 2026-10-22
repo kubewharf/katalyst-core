@@ -20,18 +20,19 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	cliflag "k8s.io/component-base/cli/flag"
 
 	agentglobal "github.com/kubewharf/katalyst-core/pkg/config/agent/global"
 )
 
-func TestBaseOptionsApplyCompatibilityCheckpointDirectory(t *testing.T) {
+func TestBaseOptionsDoNotExposeCompatibilityCheckpointDirectory(t *testing.T) {
 	t.Parallel()
 
 	options := NewBaseOptions()
-	require.Equal(t, "/var/lib/katalyst/compatibility", options.CompatibilityCheckpointDirectory)
-
-	options.CompatibilityCheckpointDirectory = ""
+	flags := &cliflag.NamedFlagSets{}
+	options.AddFlags(flags)
+	require.Nil(t, flags.FlagSet("base").Lookup("compatibility-checkpoint-dir"))
 	configuration := agentglobal.NewBaseConfiguration()
 	require.NoError(t, options.ApplyTo(configuration))
-	require.Empty(t, configuration.CompatibilityCheckpointDirectory)
+	require.Equal(t, options.RuntimeEndpoint, configuration.RuntimeEndpoint)
 }

@@ -47,12 +47,11 @@ func (c *countingKubernetesDiscovery) ServerResourcesForGroupVersion(
 	return c.DiscoveryInterface.ServerResourcesForGroupVersion(groupVersion)
 }
 
-func TestKubernetesVersionResolverUsesCachedVersionWithoutDiscovery(t *testing.T) {
+func TestKubernetesVersionResolverRediscoversAcrossInstances(t *testing.T) {
 	t.Parallel()
 
-	store := NewVersionStore(t.TempDir())
 	config := testKubernetesVersionConfig()
-	resolver := NewKubernetesVersionResolver(kubernetesDiscovery("v1beta1"), store, config)
+	resolver := NewKubernetesVersionResolver(kubernetesDiscovery("v1beta1"), config)
 	version, err := resolver.Get(context.Background())
 	require.NoError(t, err)
 	require.Equal(t, "policy/v1beta1", version)
@@ -60,33 +59,36 @@ func TestKubernetesVersionResolverUsesCachedVersionWithoutDiscovery(t *testing.T
 	discoveryClient := &countingKubernetesDiscovery{
 		DiscoveryInterface: kubernetesDiscovery("v1"),
 	}
-	resolver = NewKubernetesVersionResolver(discoveryClient, store, config)
+	resolver = NewKubernetesVersionResolver(discoveryClient, config)
 	version, err = resolver.Get(context.Background())
 	require.NoError(t, err)
-	require.Equal(t, "policy/v1beta1", version)
-	require.Empty(t, discoveryClient.calls)
+	require.Equal(t, "policy/v1", version)
+	require.Equal(t, []string{"v1"}, discoveryClient.calls)
 }
 
-func TestKubernetesVersionResolverRefreshBypassesCachedVersion(t *testing.T) {
+func TestKubernetesVersionResolverRefreshRediscoversVersion(t *testing.T) {
 	t.Parallel()
 
-	store := NewVersionStore(t.TempDir())
-	config := testKubernetesVersionConfig()
-	resolver := NewKubernetesVersionResolver(kubernetesDiscovery("v1beta1"), store, config)
-	_, err := resolver.Get(context.Background())
+	discoveryClient := &countingKubernetesDiscovery{
+		DiscoveryInterface: kubernetesDiscovery("v1beta1"),
+	}
+	resolver := NewKubernetesVersionResolver(discoveryClient, testKubernetesVersionConfig())
+	version, err := resolver.Get(context.Background())
 	require.NoError(t, err)
+	require.Equal(t, "policy/v1beta1", version)
 
-	resolver = NewKubernetesVersionResolver(kubernetesDiscovery("v1"), store, config)
-	version, err := resolver.Refresh(context.Background())
+	discoveryClient.DiscoveryInterface = kubernetesDiscovery("v1")
+	version, err = resolver.Refresh(context.Background())
 	require.NoError(t, err)
 	require.Equal(t, "policy/v1", version)
+	require.Equal(t, []string{"v1", "v1"}, discoveryClient.calls)
 }
 
 func TestKubernetesVersionResolverPrefersFirstCandidate(t *testing.T) {
 	t.Parallel()
 
 	resolver := NewKubernetesVersionResolver(
-		endpointDiscovery(true, true), nil, endpointVersionConfig())
+		endpointDiscovery(true, true), endpointVersionConfig())
 	version, err := resolver.Get(context.Background())
 	require.NoError(t, err)
 	require.Equal(t, "discovery.k8s.io/v1", version)
@@ -96,7 +98,7 @@ func TestKubernetesVersionResolverFallsBackToNextCandidate(t *testing.T) {
 	t.Parallel()
 
 	resolver := NewKubernetesVersionResolver(
-		endpointDiscovery(false, true), nil, endpointVersionConfig())
+		endpointDiscovery(false, true), endpointVersionConfig())
 	version, err := resolver.Get(context.Background())
 	require.NoError(t, err)
 	require.Equal(t, "v1", version)
@@ -116,21 +118,21 @@ func TestKubernetesVersionResolverDoesNotFallbackAfterDiscoveryError(t *testing.
 			"discovery.k8s.io/v1": forbidden,
 		},
 	}
-	resolver := NewKubernetesVersionResolver(discoveryClient, nil, endpointVersionConfig())
+	resolver := NewKubernetesVersionResolver(discoveryClient, endpointVersionConfig())
 	_, err := resolver.Get(context.Background())
 	require.Error(t, err)
 	assert.ErrorIs(t, err, forbidden)
 	require.Equal(t, []string{"discovery.k8s.io/v1"}, discoveryClient.calls)
 }
 
-func TestKubernetesVersionResolverWithNilStoreAlwaysDiscovers(t *testing.T) {
+func TestKubernetesVersionResolverAlwaysDiscovers(t *testing.T) {
 	t.Parallel()
 
 	discoveryClient := &countingKubernetesDiscovery{
 		DiscoveryInterface: endpointDiscovery(true, true),
 	}
 	for i := 0; i < 2; i++ {
-		resolver := NewKubernetesVersionResolver(discoveryClient, nil, endpointVersionConfig())
+		resolver := NewKubernetesVersionResolver(discoveryClient, endpointVersionConfig())
 		version, err := resolver.Get(context.Background())
 		require.NoError(t, err)
 		require.Equal(t, "discovery.k8s.io/v1", version)
@@ -144,26 +146,24 @@ func TestKubernetesVersionResolverWithNilStoreAlwaysDiscovers(t *testing.T) {
 func TestKubernetesVersionResolverRefreshReevaluatesCandidatePriority(t *testing.T) {
 	t.Parallel()
 
-	store := NewVersionStore(t.TempDir())
-	config := endpointVersionConfig()
-	resolver := NewKubernetesVersionResolver(endpointDiscovery(false, true), store, config)
+	discoveryClient := &countingKubernetesDiscovery{
+		DiscoveryInterface: endpointDiscovery(false, true),
+	}
+	resolver := NewKubernetesVersionResolver(discoveryClient, endpointVersionConfig())
 	version, err := resolver.Get(context.Background())
 	require.NoError(t, err)
 	require.Equal(t, "v1", version)
 
-	resolver = NewKubernetesVersionResolver(endpointDiscovery(true, true), store, config)
+	discoveryClient.DiscoveryInterface = endpointDiscovery(true, true)
 	version, err = resolver.Refresh(context.Background())
 	require.NoError(t, err)
 	require.Equal(t, "discovery.k8s.io/v1", version)
 
-	discoveryClient := &countingKubernetesDiscovery{
-		DiscoveryInterface: endpointDiscovery(false, true),
-	}
-	resolver = NewKubernetesVersionResolver(discoveryClient, store, config)
+	discoveryClient.DiscoveryInterface = endpointDiscovery(false, true)
+	resolver = NewKubernetesVersionResolver(discoveryClient, endpointVersionConfig())
 	version, err = resolver.Get(context.Background())
 	require.NoError(t, err)
-	require.Equal(t, "discovery.k8s.io/v1", version)
-	require.Empty(t, discoveryClient.calls)
+	require.Equal(t, "v1", version)
 }
 
 func TestKubernetesVersionResolverRejectsEmptyCandidateList(t *testing.T) {
@@ -172,7 +172,7 @@ func TestKubernetesVersionResolverRejectsEmptyCandidateList(t *testing.T) {
 	discoveryClient := &countingKubernetesDiscovery{
 		DiscoveryInterface: endpointDiscovery(true, true),
 	}
-	resolver := NewKubernetesVersionResolver(discoveryClient, nil, KubernetesVersionConfig{
+	resolver := NewKubernetesVersionResolver(discoveryClient, KubernetesVersionConfig{
 		APIName: "Empty API",
 	})
 	_, err := resolver.Get(context.Background())
@@ -182,8 +182,7 @@ func TestKubernetesVersionResolverRejectsEmptyCandidateList(t *testing.T) {
 
 func testKubernetesVersionConfig() KubernetesVersionConfig {
 	return KubernetesVersionConfig{
-		APIName:            "Eviction API",
-		CheckpointFileName: "katalyst_eviction_api_version",
+		APIName: "Eviction API",
 		Candidates: []KubernetesVersionCandidate{{
 			Resource:               "pods/eviction",
 			DiscoveryGroupVersions: []string{"v1"},
@@ -194,8 +193,7 @@ func testKubernetesVersionConfig() KubernetesVersionConfig {
 
 func endpointVersionConfig() KubernetesVersionConfig {
 	return KubernetesVersionConfig{
-		APIName:            "ByteSD endpoint API",
-		CheckpointFileName: "katalyst_bytesd_endpoint_api_version",
+		APIName: "ByteSD endpoint API",
 		Candidates: []KubernetesVersionCandidate{
 			{
 				Resource:               "endpointslices",

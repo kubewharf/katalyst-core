@@ -60,7 +60,7 @@ func TestNewRuntimeServicePrefersV1(t *testing.T) {
 	service, err := newRuntimeService(
 		conn,
 		time.Second,
-		compatibility.NewRuntimeVersionResolver(conn, time.Second, nil),
+		compatibility.NewRuntimeVersionResolver(conn, time.Second),
 	)
 	if err != nil {
 		t.Fatalf("newRuntimeService returned error: %v", err)
@@ -89,7 +89,7 @@ func TestNewRuntimeServiceFallsBackToV1Alpha2(t *testing.T) {
 	service, err := newRuntimeService(
 		conn,
 		time.Second,
-		compatibility.NewRuntimeVersionResolver(conn, time.Second, nil),
+		compatibility.NewRuntimeVersionResolver(conn, time.Second),
 	)
 	if err != nil {
 		t.Fatalf("newRuntimeService returned error: %v", err)
@@ -145,7 +145,7 @@ func TestNewRuntimeServiceDoesNotFallbackForNonVersionErrors(t *testing.T) {
 			_, err := newRuntimeService(
 				conn,
 				time.Second,
-				compatibility.NewRuntimeVersionResolver(conn, time.Second, nil),
+				compatibility.NewRuntimeVersionResolver(conn, time.Second),
 			)
 			if status.Code(err) != tt.code {
 				t.Fatalf("error code got %v, want %v: %v", status.Code(err), tt.code, err)
@@ -175,7 +175,7 @@ func TestNewRuntimeServiceReturnsV1Alpha2ProbeError(t *testing.T) {
 	_, err := newRuntimeService(
 		conn,
 		time.Second,
-		compatibility.NewRuntimeVersionResolver(conn, time.Second, nil),
+		compatibility.NewRuntimeVersionResolver(conn, time.Second),
 	)
 	if status.Code(err) != codes.Unavailable {
 		t.Fatalf("error code got %v, want %v: %v", status.Code(err), codes.Unavailable, err)

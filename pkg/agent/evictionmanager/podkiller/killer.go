@@ -79,7 +79,6 @@ type EvictionAPIKiller struct {
 func NewEvictionAPIKiller(conf *config.Configuration, client kubernetes.Interface, recorder events.EventRecorder, emitter metrics.MetricEmitter) (Killer, error) {
 	versionResolver := compatibility.NewKubernetesVersionResolver(
 		client.Discovery(),
-		compatibility.NewVersionStore(conf.CompatibilityCheckpointDirectory),
 		control.EvictionVersionConfig(),
 	)
 	ejector, err := control.NewRealPodEjector(client, versionResolver)
@@ -299,7 +298,7 @@ type ContainerKiller struct {
 
 func NewContainerKiller(conf *config.Configuration, _ kubernetes.Interface, recorder events.EventRecorder, emitter metrics.MetricEmitter) (Killer, error) {
 	remoteRuntimeService, err := criclient.NewRuntimeService(
-		conf.RuntimeEndpoint, 2*time.Minute, compatibility.NewVersionStore(conf.CompatibilityCheckpointDirectory))
+		conf.RuntimeEndpoint, 2*time.Minute)
 	if err != nil {
 		return nil, err
 	}
