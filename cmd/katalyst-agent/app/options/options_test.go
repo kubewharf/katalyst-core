@@ -53,3 +53,15 @@ func TestReservedUnderlayIPsStartupConfiguration(t *testing.T) {
 		})
 	}
 }
+
+func TestOptionsInheritStartupDisableRDTToDynamicConfig(t *testing.T) {
+	t.Parallel()
+	options := NewOptions()
+	fss := cliflag.NamedFlagSets{}
+	options.AddFlags(&fss)
+	require.NoError(t, fss.FlagSet("dynamic-qrm").Parse([]string{"--disable-rdt=true"}))
+
+	conf, err := options.Config()
+	require.NoError(t, err)
+	require.True(t, conf.GetDynamicConfiguration().RDTConfig.DisableRDT)
+}
