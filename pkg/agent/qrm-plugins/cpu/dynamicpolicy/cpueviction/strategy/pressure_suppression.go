@@ -40,15 +40,19 @@ import (
 	"github.com/kubewharf/katalyst-core/pkg/util/machine"
 	"github.com/kubewharf/katalyst-core/pkg/util/native"
 	"github.com/kubewharf/katalyst-core/pkg/util/qos"
+	"github.com/kubewharf/katalyst-core/pkg/util/reclaim"
 )
 
 const EvictionNameSuppression = "cpu-pressure-suppression-plugin"
 
 type CPUPressureSuppression struct {
-	conf                                         *config.Configuration
-	state                                        state.ReadonlyState
-	metaServer                                   *metaserver.MetaServer
-	nonNUMABindingReclaimRelativeRootCgroupPaths map[int]string
+	conf       *config.Configuration
+	state      state.ReadonlyState
+	metaServer *metaserver.MetaServer
+
+	reclaimRelativeRootCgroupPaths            []string
+	numaBindingReclaimRelativeRootCgroupPaths map[int][]string
+	existingRelativeCgroupPaths               func(...string) []string
 
 	lastToleranceTime sync.Map
 }
@@ -57,11 +61,12 @@ func NewCPUPressureSuppressionEviction(_ metrics.MetricEmitter, metaServer *meta
 	conf *config.Configuration, state state.ReadonlyState,
 ) (CPUPressureEviction, error) {
 	return &CPUPressureSuppression{
-		conf:       conf,
-		state:      state,
-		metaServer: metaServer,
-		nonNUMABindingReclaimRelativeRootCgroupPaths: common.GetNUMABindingReclaimRelativeRootCgroupPaths(conf.ReclaimRelativeRootCgroupPath,
-			metaServer.CPUDetails.NUMANodes().ToSliceNoSortInt()),
+		conf:                           conf,
+		state:                          state,
+		metaServer:                     metaServer,
+		reclaimRelativeRootCgroupPaths: reclaim.AggregateCgroupPaths(),
+		numaBindingReclaimRelativeRootCgroupPaths: reclaim.AggregateNumaBindingCgroupPaths(),
+		existingRelativeCgroupPaths:               common.GetExistingRelativeCgroupPaths,
 	}, nil
 }
 
@@ -87,8 +92,8 @@ func (p *CPUPressureSuppression) GetEvictPods(_ context.Context, request *plugin
 	general.InfoS("cpu suppression enabled")
 
 	// only reclaim pool support suppression tolerance eviction
-	entries := p.state.GetPodEntries()
-	poolCPUSet, err := entries.GetCPUSetForPool(commonstate.PoolNameReclaim)
+	allocation, _ := p.state.GetAllocationStateSnapshot()
+	poolCPUSet, err := allocation.PodEntries.GetCPUSetForPool(commonstate.PoolNameReclaim)
 	if err != nil {
 		return nil, fmt.Errorf("get reclaim pool failed: %s", err)
 	}
@@ -114,13 +119,13 @@ func (p *CPUPressureSuppression) GetEvictPods(_ context.Context, request *plugin
 
 	now := time.Now()
 	evictPods := make([]*v1alpha1.EvictPod, 0)
-	nonActualNUMABindingPods, err := p.evictNonActualNUMABindingPods(now, filteredPods, poolCPUSet, dynamicConfig.CPUPressureEvictionConfiguration)
+	nonActualNUMABindingPods, err := p.evictNonActualNUMABindingPods(now, filteredPods, poolCPUSet, allocation, dynamicConfig.CPUPressureEvictionConfiguration)
 	if err != nil {
 		return nil, err
 	}
 	evictPods = append(evictPods, nonActualNUMABindingPods...)
 
-	actualNUMABindingPods, err := p.evictActualNUMABindingPods(now, filteredPods, poolCPUSet, dynamicConfig.CPUPressureEvictionConfiguration)
+	actualNUMABindingPods, err := p.evictActualNUMABindingPods(now, filteredPods, poolCPUSet, allocation, dynamicConfig.CPUPressureEvictionConfiguration)
 	if err != nil {
 		return nil, err
 	}
@@ -139,18 +144,29 @@ func (p *CPUPressureSuppression) GetEvictPods(_ context.Context, request *plugin
 }
 
 func (p *CPUPressureSuppression) evictNonActualNUMABindingPods(now time.Time, filteredPods []*v1.Pod, poolCPUSet machine.CPUSet,
-	evictionConfiguration *eviction.CPUPressureEvictionConfiguration,
+	allocation state.AllocationStateSnapshot, evictionConfiguration *eviction.CPUPressureEvictionConfiguration,
 ) ([]*v1alpha1.EvictPod, error) {
 	nonActualNUMABindingCPUSet := machine.NewCPUSet()
-	nonActualNUMABindingNUMAs := p.state.GetMachineState().GetFilteredNUMASet(state.WrapAllocationMetaFilter((*commonstate.AllocationMeta).CheckReclaimedActualNUMABinding))
+	nonActualNUMABindingNUMAs := allocation.MachineState.GetFilteredNUMASet(state.WrapAllocationMetaFilter((*commonstate.AllocationMeta).CheckReclaimedActualNUMABinding))
 	for _, numaID := range nonActualNUMABindingNUMAs.ToSliceNoSortInt() {
 		nonActualNUMABindingCPUSet = nonActualNUMABindingCPUSet.Union(poolCPUSet.Intersection(p.metaServer.CPUDetails.CPUsInNUMANodes(numaID)))
 	}
 
-	// get reclaim metrics
-	reclaimMetrics, err := helper.GetReclaimMetrics(nonActualNUMABindingCPUSet, p.conf.ReclaimRelativeRootCgroupPath, p.metaServer.MetricsFetcher)
+	// get reclaim metrics aggregated across every registered reclaim consumer's cgroup subtree
+	existingPaths := p.existingRelativeCgroupPaths(p.reclaimRelativeRootCgroupPaths...)
+	// skip when none of the reclaim cgroup paths exist, consistent with the
+	// numa-binding branch and syncCPUIdle
+	if len(existingPaths) == 0 {
+		return nil, nil
+	}
+	overlapReclaim := allocation.AllowSharedCoresOverlapReclaimedCores
+	reclaimMetrics, err := helper.GetReclaimMetricsMulti(nonActualNUMABindingCPUSet,
+		existingPaths, p.metaServer.MetricsFetcher, overlapReclaim)
 	if err != nil {
-		return nil, fmt.Errorf("get reclaim metrics failed: %s", err)
+		// An incomplete sibling aggregate cannot authorize eviction in this domain.
+		// Keep the independent actual-NUMA domains available for evaluation.
+		general.Errorf("skip non-NUMA suppression: incomplete reclaim metrics: %v", err)
+		return nil, nil
 	}
 
 	filterPods := native.FilterPods(filteredPods, func(pod *v1.Pod) (bool, error) {
@@ -168,21 +184,29 @@ func (p *CPUPressureSuppression) evictNonActualNUMABindingPods(now time.Time, fi
 }
 
 func (p *CPUPressureSuppression) evictActualNUMABindingPods(now time.Time, filteredPods []*v1.Pod, poolCPUSet machine.CPUSet,
-	evictionConfiguration *eviction.CPUPressureEvictionConfiguration,
+	allocation state.AllocationStateSnapshot, evictionConfiguration *eviction.CPUPressureEvictionConfiguration,
 ) ([]*v1alpha1.EvictPod, error) {
 	var evictPods []*v1alpha1.EvictPod
-	for numaID, reclaimRelativeRootCgroupPath := range p.nonNUMABindingReclaimRelativeRootCgroupPaths {
-		if !general.IsPathExists(common.GetAbsCgroupPath(common.DefaultSelectedSubsys, reclaimRelativeRootCgroupPath)) {
+	machineState := allocation.MachineState
+	allowSharedOverlap := allocation.AllowSharedCoresOverlapReclaimedCores
+	disableDedicatedOverlap := allocation.DisableDedicatedCoresOverlapReclaimedCores
+	for numaID, reclaimPaths := range p.numaBindingReclaimRelativeRootCgroupPaths {
+		existingPaths := p.existingRelativeCgroupPaths(reclaimPaths...)
+		if len(existingPaths) == 0 {
 			continue
 		}
 
 		actualNUMABindingCPUSet := poolCPUSet.Intersection(p.metaServer.CPUDetails.CPUsInNUMANodes(numaID))
 
-		// get reclaim metrics
-		reclaimMetrics, err := helper.GetReclaimMetrics(actualNUMABindingCPUSet,
-			reclaimRelativeRootCgroupPath, p.metaServer.MetricsFetcher)
+		// get reclaim metrics aggregated across every registered reclaim consumer for this NUMA
+		overlapReclaim := p.resolveActualNUMABindingOverlapReclaim(numaID, machineState, allowSharedOverlap, disableDedicatedOverlap)
+		reclaimMetrics, err := helper.GetReclaimMetricsMulti(actualNUMABindingCPUSet,
+			existingPaths, p.metaServer.MetricsFetcher, overlapReclaim)
 		if err != nil {
-			return nil, fmt.Errorf("get reclaim metrics failed: %s", err)
+			// Missing evidence suppresses only this NUMA domain, not decisions
+			// already derived from other complete domains.
+			general.Errorf("skip NUMA %d suppression: incomplete reclaim metrics: %v", numaID, err)
+			continue
 		}
 
 		filterPods := native.FilterPods(filteredPods, func(pod *v1.Pod) (bool, error) {
@@ -205,6 +229,16 @@ func (p *CPUPressureSuppression) evictActualNUMABindingPods(now time.Time, filte
 	}
 
 	return evictPods, nil
+}
+
+func (p *CPUPressureSuppression) resolveActualNUMABindingOverlapReclaim(numaID int, machineState state.NUMANodeMap,
+	allowSharedOverlap, disableDedicatedOverlap bool,
+) bool {
+	if numaState := machineState[numaID]; numaState != nil &&
+		numaState.ExistMatchedAllocationInfo(state.WrapAllocationMetaFilter((*commonstate.AllocationMeta).CheckDedicated)) {
+		return !disableDedicatedOverlap
+	}
+	return allowSharedOverlap
 }
 
 func (p *CPUPressureSuppression) evictPodsByReclaimMetrics(now time.Time, filteredPods []*v1.Pod,
