@@ -304,10 +304,6 @@ func TestDynamicPolicy_ListContainers(t *testing.T) {
 	}
 	policyImpl.state.SetPodEntries(podEntries, true)
 
-	// Advisor tests patch the global cgroup helpers used by ListContainers.
-	advisorTestMutex.Lock()
-	defer advisorTestMutex.Unlock()
-
 	cis, err := policyImpl.ListContainers()
 	as.NoError(err)
 	as.Len(cis, 1)
