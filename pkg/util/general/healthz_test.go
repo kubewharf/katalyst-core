@@ -118,6 +118,16 @@ func TestReportCheck(t *testing.T) {
 
 	testCheckName := "testReportCheck"
 	RegisterReportCheck(testCheckName, 10*time.Millisecond, HealthzCheckStateNotReady)
+	t.Cleanup(func() {
+		healthzCheckLock.Lock()
+		defer healthzCheckLock.Unlock()
+		delete(healthzCheckMap, HealthzCheckName(testCheckName))
+	})
+	setReportAge := func(age time.Duration) {
+		healthzCheckLock.Lock()
+		defer healthzCheckLock.Unlock()
+		healthzCheckMap[HealthzCheckName(testCheckName)].LastUpdateTime = time.Now().Add(-age)
+	}
 
 	// assume first report is failed when UpdateHealthzStateByError is not invoked
 	results := GetRegisterReadinessCheckResult()
@@ -128,13 +138,16 @@ func TestReportCheck(t *testing.T) {
 	// update the status to ready
 	err := UpdateHealthzStateByError(testCheckName, nil)
 	assert.NoError(t, err)
+	// State assertions use a non-expiring observation point. Expiry is tested
+	// separately by aging the same report past its unchanged timeout below.
+	setReportAge(-time.Hour)
 	results = GetRegisterReadinessCheckResult()
 	status, ok = results[HealthzCheckName(testCheckName)]
 	assert.True(t, ok)
 	assert.True(t, status.Ready)
 
 	// timeout
-	time.Sleep(20 * time.Millisecond)
+	setReportAge(time.Hour)
 	results = GetRegisterReadinessCheckResult()
 	status, ok = results[HealthzCheckName(testCheckName)]
 	assert.True(t, ok)
@@ -144,6 +157,7 @@ func TestReportCheck(t *testing.T) {
 	// updated with error
 	err = UpdateHealthzStateByError(testCheckName, errors.New("error"))
 	assert.NoError(t, err)
+	setReportAge(-time.Hour)
 	results = GetRegisterReadinessCheckResult()
 	status, ok = results[HealthzCheckName(testCheckName)]
 	assert.True(t, ok)
