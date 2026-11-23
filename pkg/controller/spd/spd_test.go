@@ -19,6 +19,7 @@ package spd
 import (
 	"context"
 	"encoding/json"
+	"reflect"
 	"testing"
 	"time"
 
@@ -1152,7 +1153,8 @@ func TestIndicatorUpdater(t *testing.T) {
 		DynamicGVResources: []string{"statefulsets.v1.apps"},
 	}
 
-	ctx := context.TODO()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
 	controlCtx, err := katalystbase.GenerateFakeGenericContext([]runtime.Object{},
 		[]runtime.Object{spd}, []runtime.Object{workload})
 	assert.NoError(t, err)
@@ -1160,11 +1162,7 @@ func TestIndicatorUpdater(t *testing.T) {
 	sc, err := NewSPDController(ctx, controlCtx, genericConfig, controllerConf, spdConfig, nil, struct{}{})
 	assert.NoError(t, err)
 
-	controlCtx.StartInformer(ctx)
-	go sc.Run()
-	synced := cache.WaitForCacheSync(ctx.Done(), sc.syncedFunc...)
-	assert.True(t, synced)
-
+	// Assemble the complete spec before its worker can consume a partial batch.
 	sc.indicatorManager.UpdateExtendedIndicatorSpec(nn, []apiworkload.ServiceExtendedIndicatorSpec{
 		{
 			Name: "TestExtended",
@@ -1244,6 +1242,21 @@ func TestIndicatorUpdater(t *testing.T) {
 		},
 	})
 
+	controlCtx.StartInformer(ctx)
+	go sc.Run()
+	synced := cache.WaitForCacheSync(ctx.Done(), sc.syncedFunc...)
+	assert.True(t, synced)
+
+	// Spec and status are separate API writes. Wait for the published spec
+	// to reach the lister before starting the status phase.
+	assert.Eventually(t, func() bool {
+		apiSPD, err := controlCtx.Client.InternalClient.WorkloadV1alpha1().ServiceProfileDescriptors(nn.Namespace).Get(ctx, nn.Name, metav1.GetOptions{})
+		if err != nil {
+			return false
+		}
+		cachedSPD, err := sc.spdLister.ServiceProfileDescriptors(nn.Namespace).Get(nn.Name)
+		return err == nil && apiSPD.ResourceVersion == cachedSPD.ResourceVersion && reflect.DeepEqual(expectedSpd.Spec.ExtendedIndicator, apiSPD.Spec.ExtendedIndicator) && reflect.DeepEqual(expectedSpd.Spec.BusinessIndicator, apiSPD.Spec.BusinessIndicator) && reflect.DeepEqual(expectedSpd.Spec.SystemIndicator, apiSPD.Spec.SystemIndicator)
+	}, 30*time.Second, 10*time.Millisecond, "published spec must reach the status writer lister")
 	sc.indicatorManager.UpdateBusinessIndicatorStatus(
 		nn, []apiworkload.ServiceBusinessIndicatorStatus{
 			{
@@ -1256,6 +1269,14 @@ func TestIndicatorUpdater(t *testing.T) {
 			},
 		},
 	)
+	assert.Eventually(t, func() bool {
+		apiSPD, err := controlCtx.Client.InternalClient.WorkloadV1alpha1().ServiceProfileDescriptors(nn.Namespace).Get(ctx, nn.Name, metav1.GetOptions{})
+		if err != nil {
+			return false
+		}
+		cachedSPD, err := sc.spdLister.ServiceProfileDescriptors(nn.Namespace).Get(nn.Name)
+		return err == nil && apiSPD.ResourceVersion == cachedSPD.ResourceVersion && reflect.DeepEqual(expectedSpd.Status.BusinessStatus, apiSPD.Status.BusinessStatus)
+	}, 30*time.Second, 10*time.Millisecond, "published business status must reach the metrics writer lister")
 	sc.indicatorManager.UpdateAggMetrics(nn, []apiworkload.AggPodMetrics{
 		{
 			Aggregator: apiworkload.Avg,
@@ -1278,7 +1299,18 @@ func TestIndicatorUpdater(t *testing.T) {
 			Aggregator: apiworkload.Sum,
 		},
 	})
-	time.Sleep(time.Second)
+	assert.Eventually(t, func() bool {
+		newSPD, err := controlCtx.Client.InternalClient.WorkloadV1alpha1().
+			ServiceProfileDescriptors("default").Get(ctx, "spd1", metav1.GetOptions{})
+		if err != nil {
+			return false
+		}
+		return reflect.DeepEqual(expectedSpd.Spec.ExtendedIndicator, newSPD.Spec.ExtendedIndicator) &&
+			reflect.DeepEqual(expectedSpd.Spec.BusinessIndicator, newSPD.Spec.BusinessIndicator) &&
+			reflect.DeepEqual(expectedSpd.Spec.SystemIndicator, newSPD.Spec.SystemIndicator) &&
+			reflect.DeepEqual(expectedSpd.Status.BusinessStatus, newSPD.Status.BusinessStatus) &&
+			reflect.DeepEqual(expectedSpd.Status.AggMetrics, newSPD.Status.AggMetrics)
+	}, 30*time.Second, 10*time.Millisecond, "all indicator fields must be published")
 	newSPD, err := controlCtx.Client.InternalClient.WorkloadV1alpha1().
 		ServiceProfileDescriptors("default").Get(ctx, "spd1", metav1.GetOptions{})
 	assert.NoError(t, err)
