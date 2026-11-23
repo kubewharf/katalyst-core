@@ -120,7 +120,7 @@ func (s *AccompanyResourceStrategy) Bind(ctx *allocate.AllocationContext, sorted
 				accompanyResourceNameInState, resourceNameInState,
 			)
 			required, err := machineState.CalculateTargetDevicesToAllocate(
-				ratio, len(accompanyAllocatedDeviceIDs),
+				ratio, len(accompanyAllocatedDeviceIDs), enableHybridAccompanyResourceAllocation,
 			)
 			if err == nil && allocatedDevices.Len() >= required {
 				return &allocate.AllocationResult{
