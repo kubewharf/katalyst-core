@@ -539,7 +539,7 @@ func TestBindHybridClassicTopologyMatrix(t *testing.T) {
 						availableRDMAs[i] = fmt.Sprintf("r%d", i)
 					}
 
-					result, err := NewAccompanyResourceStrategy().Bind(&allocate.AllocationContext{
+					ctx := &allocate.AllocationContext{
 						AccompanyResourceName: "gpu",
 						ResourceName:          "rdma",
 						ResourceReq: &v1alpha1.ResourceRequest{
@@ -564,19 +564,31 @@ func TestBindHybridClassicTopologyMatrix(t *testing.T) {
 							"gpu":  gpuconsts.GPUDeviceType,
 							"rdma": gpuconsts.RDMADeviceType,
 						},
-					}, availableRDMAs)
+					}
+					result, err := NewAccompanyResourceStrategy().Bind(ctx, availableRDMAs)
+					require.NoError(t, err)
+					require.True(t, result.Success)
+					require.Len(t, result.AllocatedDevices, expectedCount)
+					require.Equal(t, expectedRDMAs, result.AllocatedDevices)
 
-					assert.NoError(t, err)
-					assert.True(t, result.Success)
-					assert.Len(t, result.AllocatedDevices, expectedCount)
-					assert.Equal(t, expectedRDMAs, result.AllocatedDevices)
+					// Retained ownership must not change this pod's hybrid RDMA count
+					// or canonical device selection for the same current inventory.
+					for _, name := range []v1.ResourceName{gpuconsts.GPUDeviceType, gpuconsts.RDMADeviceType} {
+						machineState[name]["lost"] = preallocState("old-pod", "container")
+						machineState[name]["lost"].Allocatable = 1
+						withRetained, err := NewAccompanyResourceStrategy().Bind(ctx, availableRDMAs)
+						require.NoError(t, err)
+						require.True(t, withRetained.Success)
+						require.Len(t, withRetained.AllocatedDevices, expectedCount)
+						require.Equal(t, expectedRDMAs, withRetained.AllocatedDevices)
+					}
 				})
 			}
 		}
 	}
 }
 
-func TestBindDisabledReturnsReusableDeviceWithoutTopology(t *testing.T) {
+func TestBindDisabledReturnsReusableDevice(t *testing.T) {
 	t.Parallel()
 
 	ctx := &allocate.AllocationContext{
@@ -590,7 +602,9 @@ func TestBindDisabledReturnsReusableDeviceWithoutTopology(t *testing.T) {
 			DeviceRequest:   1,
 			ReusableDevices: []string{"r0"},
 		},
-		DeviceTopologyRegistry: machine.NewDeviceTopologyRegistry(metrics.DummyMetrics{}),
+		DeviceTopologyRegistry: buildNumaAffinityRegistry(
+			map[string][]int{"r0": {0}}, map[string][]int{"g0": {0}},
+		),
 		GPUQRMPluginConfig: &qrm.GPUQRMPluginConfig{
 			GPUDeviceNames:  []string{"gpu"},
 			RDMADeviceNames: []string{"rdma"},
@@ -614,6 +628,12 @@ func TestBindDisabledReturnsReusableDeviceWithoutTopology(t *testing.T) {
 
 	assert.NoError(t, err)
 	assert.ElementsMatch(t, []string{"r0"}, result.AllocatedDevices)
+
+	ctx.DeviceTopologyRegistry = machine.NewDeviceTopologyRegistry(metrics.DummyMetrics{})
+	result, err = NewAccompanyResourceStrategy().Bind(ctx, []string{"r0"})
+	require.NoError(t, err)
+	require.True(t, result.Success)
+	require.ElementsMatch(t, []string{"r0"}, result.AllocatedDevices)
 }
 
 func TestBind(t *testing.T) {
@@ -1554,16 +1574,19 @@ func TestBindTopologyErrorReusableDevices(t *testing.T) {
 				t.Run(fmt.Sprintf("registered=%t", registerProvider), func(t *testing.T) {
 					t.Parallel()
 					tests := []struct {
-						name      string
-						ownedGPUs int
-						reusable  []string
-						wantErr   bool
+						name         string
+						ownedGPUs    int
+						reusable     []string
+						enableHybrid bool
+						wantErr      bool
 					}{
 						{name: "fully covered", ownedGPUs: 2, reusable: []string{"r0"}},
 						{name: "insufficient reuse", ownedGPUs: 4, reusable: []string{"r0"}, wantErr: true},
 						{name: "no reuse", ownedGPUs: 2, wantErr: true},
 						{name: "fractional count", ownedGPUs: 1, reusable: []string{"r0"}, wantErr: true},
 						{name: "duplicate reuse", ownedGPUs: 4, reusable: []string{"r0", "r0"}, wantErr: true},
+						{name: "hybrid rounds up", ownedGPUs: 1, reusable: []string{"r0"}, enableHybrid: true},
+						{name: "hybrid insufficient after rounding", ownedGPUs: 3, reusable: []string{"r0"}, enableHybrid: true, wantErr: true},
 					}
 					for _, tc := range tests {
 						tc := tc
@@ -1606,7 +1629,10 @@ func TestBindTopologyErrorReusableDevices(t *testing.T) {
 								},
 								MachineState: machineState, DeviceTopologyRegistry: registry,
 								DeviceNameToTypeMap: map[string]string{"gpu": gpuconsts.GPUDeviceType, "rdma": gpuconsts.RDMADeviceType},
-								Emitter:             metrics.DummyMetrics{},
+								GPUQRMPluginConfig: &qrm.GPUQRMPluginConfig{
+									EnableHybridAccompanyResourceAllocation: tc.enableHybrid,
+								},
+								Emitter: metrics.DummyMetrics{},
 							}
 							result, err := NewAccompanyResourceStrategy().Bind(ctx, []string{"r0", "r1", "r2", "r3"})
 							if tc.wantErr {
