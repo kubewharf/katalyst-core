@@ -50,6 +50,9 @@ var advisorTestMutex = &sync.Mutex{}
 
 func TestDynamicPolicy_checkAndApplyIfCgroupV1(t *testing.T) {
 	t.Parallel()
+	if runFunctionPatchTestInSubprocess(t) {
+		return
+	}
 
 	mockPod := &v1.Pod{
 		Spec: v1.PodSpec{
@@ -132,6 +135,9 @@ func TestDynamicPolicy_checkAndApplyIfCgroupV1(t *testing.T) {
 
 func TestDynamicPolicy_getAllDirs(t *testing.T) {
 	t.Parallel()
+	if runFunctionPatchTestInSubprocess(t) {
+		return
+	}
 
 	policy := &DynamicPolicy{}
 
@@ -140,12 +146,13 @@ func TestDynamicPolicy_getAllDirs(t *testing.T) {
 
 		advisorTestMutex.Lock()
 		defer advisorTestMutex.Unlock()
-		_ = mockey.Mock(os.ReadDir).IncludeCurrentGoRoutine().To(func(dirname string) ([]os.DirEntry, error) {
+		readDirMock := mockey.Mock(os.ReadDir).IncludeCurrentGoRoutine().To(func(dirname string) ([]os.DirEntry, error) {
 			return []os.DirEntry{
 				mockDirEntry{"foo", true},
 				mockDirEntry{"bar", true},
 			}, nil
 		}).Build()
+		t.Cleanup(func() { readDirMock.UnPatch() })
 
 		dirs, err := policy.getAllDirs("/fake/path")
 		assert.NoError(t, err)
@@ -165,6 +172,9 @@ func (m mockDirEntry) Info() (os.FileInfo, error) { return nil, nil }
 
 func TestDynamic_getCurrentPathAllPodsDirAndMap(t *testing.T) {
 	t.Parallel()
+	if runFunctionPatchTestInSubprocess(t) {
+		return
+	}
 
 	advisorTestMutex.Lock()
 	defer advisorTestMutex.Unlock()
@@ -245,6 +255,9 @@ func TestDynamicPolicy_getPodAndRelativePath(t *testing.T) {
 
 func TestDynamicPolicy_getAllPodsPathMap(t *testing.T) {
 	t.Parallel()
+	if runFunctionPatchTestInSubprocess(t) {
+		return
+	}
 
 	mockPods := []*v1.Pod{
 		{
@@ -287,6 +300,9 @@ func TestDynamicPolicy_getAllPodsPathMap(t *testing.T) {
 
 func TestDynamicPolicy_getAllContainersRelativePathMap(t *testing.T) {
 	t.Parallel()
+	if runFunctionPatchTestInSubprocess(t) {
+		return
+	}
 
 	mockPod := &v1.Pod{
 		Spec: v1.PodSpec{
@@ -326,6 +342,9 @@ func TestDynamicPolicy_getAllContainersRelativePathMap(t *testing.T) {
 
 func TestDynamicPolicy_checkAllPodsQuota(t *testing.T) {
 	t.Parallel()
+	if runFunctionPatchTestInSubprocess(t) {
+		return
+	}
 
 	p := &DynamicPolicy{
 		metaServer: &metaserver.MetaServer{
@@ -547,6 +566,9 @@ func TestDynamicPolicy_applyAllContainersQuota(t *testing.T) {
 
 func TestDynamicPolicy_checkAndApplySubCgroupPath(t *testing.T) {
 	t.Parallel()
+	if runFunctionPatchTestInSubprocess(t) {
+		return
+	}
 
 	p := &DynamicPolicy{
 		metaServer: &metaserver.MetaServer{
