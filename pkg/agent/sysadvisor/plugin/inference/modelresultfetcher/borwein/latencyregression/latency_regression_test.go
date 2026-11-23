@@ -18,7 +18,6 @@ package latencyregression
 
 import (
 	"encoding/json"
-	"fmt"
 	"reflect"
 	"testing"
 	"time"
@@ -115,39 +114,9 @@ func TestGetLatencyRegressionPredictValue(t *testing.T) {
 func TestInSpecialTime(t *testing.T) {
 	t.Parallel()
 
-	now := time.Now()
-	currentHour := now.Hour()
-	currentMinute := now.Minute()
-
-	inRangeStartHour := currentHour
-	inRangeStartMinute := currentMinute - 10
-	if inRangeStartMinute < 0 {
-		inRangeStartMinute += 60
-		inRangeStartHour--
-	}
-	inRangeEndHour := currentHour
-	inRangeEndMinute := currentMinute + 10
-	if inRangeEndMinute >= 60 {
-		inRangeEndMinute -= 60
-		inRangeEndHour++
-	}
-	inRangeStartStr := fmt.Sprintf("%02d:%02d", inRangeStartHour, inRangeStartMinute)
-	inRangeEndStr := fmt.Sprintf("%02d:%02d", inRangeEndHour, inRangeEndMinute)
-
-	outOfRangeStartHour := currentHour + 1
-	outOfRangeStartMinute := currentMinute
-	if outOfRangeStartMinute >= 60 {
-		outOfRangeStartMinute -= 60
-		outOfRangeStartHour++
-	}
-	outOfRangeEndHour := outOfRangeStartHour + 1
-	outOfRangeEndMinute := currentMinute
-	if outOfRangeEndMinute >= 60 {
-		outOfRangeEndMinute -= 60
-		outOfRangeEndHour++
-	}
-	outOfRangeStartStr := fmt.Sprintf("%02d:%02d", outOfRangeStartHour, outOfRangeStartMinute)
-	outOfRangeEndStr := fmt.Sprintf("%02d:%02d", outOfRangeEndHour, outOfRangeEndMinute)
+	now := time.Date(2026, time.January, 2, 12, 30, 0, 0, time.FixedZone("test", 8*60*60))
+	inRangeStartStr, inRangeEndStr := "12:20", "12:40"
+	outOfRangeStartStr, outOfRangeEndStr := "13:30", "14:30"
 
 	tests := []struct {
 		name        string
@@ -188,7 +157,7 @@ func TestInSpecialTime(t *testing.T) {
 		curTT := tt
 		t.Run(curTT.name, func(t *testing.T) {
 			t.Parallel()
-			gotOffset, gotResult := InSpecialTime(curTT.specialTime)
+			gotOffset, gotResult := InSpecialTime(curTT.specialTime, now)
 			if !reflect.DeepEqual(gotOffset, curTT.wantOffset) {
 				t.Errorf("InSpecialTime() gotOffset = %v, want %v", gotOffset, curTT.wantOffset)
 			}
@@ -506,7 +475,7 @@ func TestMatchSpecialTimes(t *testing.T) {
 		tt := tt
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			got, got1 := MatchSpecialTimes(tt.args.clusterSpecialTimeStrategy, tt.args.indicator)
+			got, got1 := MatchSpecialTimes(tt.args.clusterSpecialTimeStrategy, tt.args.indicator, time.Now())
 			if got != tt.want {
 				t.Errorf("MatchSpecialTimes() got = %v, want %v", got, tt.want)
 			}
