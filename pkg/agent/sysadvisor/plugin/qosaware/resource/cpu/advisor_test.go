@@ -166,8 +166,6 @@ func TestAdvisorUpdate(t *testing.T) {
 
 	flagSet := flag.NewFlagSet("test", flag.ExitOnError)
 	klog.InitFlags(flagSet)
-	_ = flagSet.Parse([]string{"--v", "6"})
-	defer klog.InitFlags(nil)
 
 	type containerMetricItem struct {
 		pod       string
