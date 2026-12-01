@@ -30,6 +30,9 @@ type NormalZoneInfo struct {
 	Low          uint64
 	High         uint64
 	FileInactive uint64
+	// SlabReclaimable is nr_slab_reclaimable of the zone, the part of slab
+	// memory that the kernel can reclaim without writeback.
+	SlabReclaimable uint64
 }
 
 var nodeZoneRE = regexp.MustCompile(`(\d+), zone\s+(\w+)`)
@@ -75,6 +78,8 @@ func parseNormalZoneInfo(zoneInfoData []byte) ([]NormalZoneInfo, error) {
 				zoneInfoElement.High = StringToUint64(parts[1])
 			case "nr_zone_inactive_file":
 				zoneInfoElement.FileInactive = StringToUint64(parts[1])
+			case "nr_slab_reclaimable":
+				zoneInfoElement.SlabReclaimable = StringToUint64(parts[1])
 			}
 		}
 		if zoneInfoElement.Node != -1 {
@@ -90,4 +95,18 @@ func StringToUint64(s string) uint64 {
 		return 0
 	}
 	return uintValue
+}
+
+// IndexNormalZoneInfoByNode indexes the Normal zone info of every NUMA node by
+// node id. Nodes reported without a parsed node id are skipped, so callers can
+// treat a missing key as "watermark unknown" and fall back safely.
+func IndexNormalZoneInfoByNode(infos []NormalZoneInfo) map[int]NormalZoneInfo {
+	result := make(map[int]NormalZoneInfo, len(infos))
+	for _, info := range infos {
+		if info.Node < 0 {
+			continue
+		}
+		result[int(info.Node)] = info
+	}
+	return result
 }
