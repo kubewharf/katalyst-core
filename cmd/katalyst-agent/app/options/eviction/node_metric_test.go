@@ -17,6 +17,7 @@ limitations under the License.
 package eviction
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -44,6 +45,39 @@ func TestEvictionNodeMetricFlags(t *testing.T) {
 	require.Equal(t, 3*time.Second, c.NodeMetricFetchTimeout)
 	o.NodeMetricLabels["scenario"] = "node_changed"
 	require.Equal(t, "node_scenario", c.NodeMetricLabels["scenario"])
+}
+
+func TestEvictionNodeMetricTagLength(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		length  int
+		wantErr bool
+	}{
+		{name: "maximum-length", length: 255},
+		{name: "over-maximum", length: 256, wantErr: true},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tag := "node_" + strings.Repeat("a", tc.length-len("node_"))
+			o := NewGenericEvictionOptions()
+			fss := &cliflag.NamedFlagSets{}
+			o.AddFlags(fss)
+			require.NoError(t, fss.FlagSet("eviction").Parse([]string{
+				"--eviction-node-metric-labels=scenario=" + tag,
+			}))
+			c, err := o.Config()
+			if tc.wantErr {
+				require.Error(t, err)
+				require.Nil(t, c)
+				return
+			}
+			require.NoError(t, err)
+			// The accepted boundary must be preserved, not silently truncated.
+			require.Equal(t, tag, c.NodeMetricLabels["scenario"])
+		})
+	}
 }
 
 func TestEvictionNodeMetricValidation(t *testing.T) {

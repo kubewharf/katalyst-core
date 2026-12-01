@@ -30,6 +30,9 @@ import (
 	"github.com/kubewharf/katalyst-core/pkg/consts"
 )
 
+// Keep configured tag names within the TSDB SDK wire-format limit.
+const maxNodeMetricTagLength = 255
+
 // GenericEvictionOptions holds the configurations for eviction manager.
 type GenericEvictionOptions struct {
 	InnerPlugins []string
@@ -175,6 +178,9 @@ func (o *GenericEvictionOptions) ApplyTo(c *evictionconfig.GenericEvictionConfig
 		for label, tag := range o.NodeMetricLabels {
 			if problems := validation.IsQualifiedName(label); len(problems) > 0 {
 				return fmt.Errorf("invalid node metric label %q: %s", label, strings.Join(problems, "; "))
+			}
+			if len(tag) > maxNodeMetricTagLength {
+				return fmt.Errorf("node metric tag %q exceeds the maximum length of %d bytes", tag, maxNodeMetricTagLength)
 			}
 			if !validTag.MatchString(tag) || tag == "node_level" || seen[tag] {
 				return fmt.Errorf("invalid or duplicate node metric tag %q: use a unique node_ prefixed tag other than node_level", tag)
