@@ -654,12 +654,8 @@ func TestVPAControllerSyncPod(t *testing.T) {
 			vpaController, err := NewVPAController(cxt, controlCtx, genericConf, generalConf, vpaConf)
 			assert.NoError(t, err)
 
-			controlCtx.StartInformer(cxt)
-			go vpaController.Run()
-
-			synced := cache.WaitForCacheSync(vpaController.ctx.Done(), vpaController.syncedFunc...)
-			assert.True(t, synced)
-
+			// Populate the initial List before starting informers. The fake client
+			// cannot replay objects created between List and Watch registration.
 			_, err = controlCtx.Client.InternalClient.AutoscalingV1alpha1().
 				KatalystVerticalPodAutoscalers(tc.vpa.Namespace).
 				Create(context.TODO(), tc.vpa, metav1.CreateOptions{})
@@ -668,6 +664,9 @@ func TestVPAControllerSyncPod(t *testing.T) {
 			_, err = controlCtx.Client.KubeClient.CoreV1().Pods(tc.pod.Namespace).Create(context.TODO(), tc.pod, metav1.CreateOptions{})
 			assert.NoError(t, err)
 
+			controlCtx.StartInformer(cxt)
+			synced := cache.WaitForCacheSync(vpaController.ctx.Done(), vpaController.syncedFunc...)
+			assert.True(t, synced)
 			go vpaController.Run()
 
 			key, err := cache.DeletionHandlingMetaNamespaceKeyFunc(tc.vpa)
