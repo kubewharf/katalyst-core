@@ -23,6 +23,7 @@ import (
 	"io/ioutil"
 	"net"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"reflect"
@@ -3352,8 +3353,23 @@ func TestGenerateResourcesMachineStateFromPodEntries(t *testing.T) {
 	as.Equal(uint64(9663676416), resourcesMachineState[v1.ResourceMemory][0].Allocatable)
 }
 
+var advisorResponseTestHelper = flag.Bool("memory-advisor-response-test-helper", false,
+	"run the isolated memory advisor response test")
+
 func TestHandleAdvisorResp(t *testing.T) {
 	t.Parallel()
+
+	// Policy constructors register receiver-bound handlers in a process-wide map.
+	// Keep this fixture isolated from other parallel policy constructors.
+	if !*advisorResponseTestHelper {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestHandleAdvisorResp$",
+			"-test.v", "-memory-advisor-response-test-helper")
+		output, err := cmd.CombinedOutput()
+		require.NoError(t, err, "isolated advisor response test failed:\n%s", output)
+		return
+	}
 
 	flagSet := flag.NewFlagSet("test", flag.ExitOnError)
 	klog.InitFlags(flagSet)
@@ -6093,9 +6109,12 @@ func TestSwitchBetweenAPIs(t *testing.T) {
 				as := require.New(t)
 
 				getAdviceCalledChan := make(chan struct{})
+				getAdviceStartedChan := make(chan struct{})
+				var firstGetAdvice sync.Once
 				implementedGetAdviceCall := memoryAdvisorServer.
 					On("GetAdvice", mock.Anything, mock.Anything).
 					Run(func(args mock.Arguments) {
+						firstGetAdvice.Do(func() { close(getAdviceStartedChan) })
 						select {
 						case getAdviceCalledChan <- struct{}{}:
 						default:
@@ -6106,6 +6125,13 @@ func TestSwitchBetweenAPIs(t *testing.T) {
 				err := dynamicPolicy.Start()
 				as.NoError(err)
 				defer dynamicPolicy.Stop()
+
+				// Startup includes checkpoint socket readiness before the first RPC.
+				select {
+				case <-getAdviceStartedChan:
+				case <-time.After(10 * time.Second):
+					t.Fatalf("GetAdvice not started by plugin")
+				}
 
 				// Ensure GetAdvice is called periodically
 				for i := 0; i < 5; i++ {
