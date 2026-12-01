@@ -6093,9 +6093,12 @@ func TestSwitchBetweenAPIs(t *testing.T) {
 				as := require.New(t)
 
 				getAdviceCalledChan := make(chan struct{})
+				getAdviceStartedChan := make(chan struct{})
+				var firstGetAdvice sync.Once
 				implementedGetAdviceCall := memoryAdvisorServer.
 					On("GetAdvice", mock.Anything, mock.Anything).
 					Run(func(args mock.Arguments) {
+						firstGetAdvice.Do(func() { close(getAdviceStartedChan) })
 						select {
 						case getAdviceCalledChan <- struct{}{}:
 						default:
@@ -6106,6 +6109,13 @@ func TestSwitchBetweenAPIs(t *testing.T) {
 				err := dynamicPolicy.Start()
 				as.NoError(err)
 				defer dynamicPolicy.Stop()
+
+				// Startup includes checkpoint socket readiness before the first RPC.
+				select {
+				case <-getAdviceStartedChan:
+				case <-time.After(10 * time.Second):
+					t.Fatalf("GetAdvice not started by plugin")
+				}
 
 				// Ensure GetAdvice is called periodically
 				for i := 0; i < 5; i++ {
