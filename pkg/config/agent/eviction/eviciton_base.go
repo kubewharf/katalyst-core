@@ -58,6 +58,13 @@ type GenericEvictionConfiguration struct {
 	// PodMetricAnnotations defines the pod annotations to be added in metric selector lists
 	PodMetricAnnotations sets.String
 
+	// NodeMetricLabels maps selected node label keys to namespaced metric tag keys.
+	// An empty map disables node metadata refresh and leaves existing metrics unchanged.
+	NodeMetricLabels        map[string]string
+	NodeMetricRefreshPeriod time.Duration
+	NodeMetricMaxAge        time.Duration
+	NodeMetricFetchTimeout  time.Duration
+
 	// RecordManager specifies the eviction record manager to use
 	RecordManager string
 
