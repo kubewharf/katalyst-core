@@ -19,8 +19,11 @@ package eviction
 import (
 	"math"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	configapi "github.com/kubewharf/katalyst-api/pkg/apis/config/v1alpha1"
 	"github.com/kubewharf/katalyst-core/pkg/config/agent/dynamic/crd"
@@ -28,6 +31,7 @@ import (
 
 func boolPtr(b bool) *bool          { return &b }
 func float64Ptr(f float64) *float64 { return &f }
+func intPtr(i int) *int             { return &i }
 
 func newMemoryPressureSafeZoneGateDynamicConfig(
 	enable *bool, ratio *float64,
@@ -229,4 +233,114 @@ func TestMemoryPressureEvictionConfigurationSafeZoneGateApplyConfiguration(t *te
 		))
 		require.Equal(t, 0.0, conf.ReclaimedMemoryUsageRatioThreshold)
 	})
+}
+
+func newMemoryPressureNumaSafeAvailableDynamicConfig(
+	enable *bool, times *int, fast, normal *metav1.Duration,
+) *crd.DynamicConfigCRD {
+	return &crd.DynamicConfigCRD{
+		AdminQoSConfiguration: &configapi.AdminQoSConfiguration{
+			Spec: configapi.AdminQoSConfigurationSpec{
+				Config: configapi.AdminQoSConfig{
+					EvictionConfig: &configapi.EvictionConfig{
+						MemoryPressureEvictionConfig: &configapi.MemoryPressureEvictionConfig{
+							NumaSafeAvailableEvictionGateEnabled: enable,
+							NumaSafeAvailableConsecutiveTimes:    times,
+							NumaSafeAvailableFastSamplePeriod:    fast,
+							NumaSafeAvailableNormalSamplePeriod:  normal,
+						},
+					},
+				},
+			},
+		},
+	}
+}
+
+func TestMemoryPressureEvictionConfigurationNumaSafeAvailableDefaults(t *testing.T) {
+	t.Parallel()
+
+	conf := NewMemoryPressureEvictionPluginConfiguration()
+	// The gate is additive: it ships disabled so existing clusters keep the
+	// legacy per-NUMA free based detection, while the tuning knobs default to the
+	// documented values so enabling only needs one switch.
+	require.False(t, conf.NumaSafeAvailableEvictionGateEnabled)
+	require.Equal(t, DefaultNumaSafeAvailableConsecutiveTimes, conf.NumaSafeAvailableConsecutiveTimes)
+	require.Equal(t, DefaultNumaSafeAvailableFastSamplePeriod, conf.NumaSafeAvailableFastSamplePeriod)
+	require.Equal(t, DefaultNumaSafeAvailableNormalSamplePeriod, conf.NumaSafeAvailableNormalSamplePeriod)
+}
+
+func TestNumaSafeReclaimableFactor(t *testing.T) {
+	for _, tt := range []struct {
+		input *float64
+		want  float64
+	}{
+		{nil, 0.5}, {float64Ptr(0), 0}, {float64Ptr(0.25), 0.25}, {float64Ptr(1), 1},
+		{float64Ptr(-0.1), 0.5}, {float64Ptr(1.1), 0.5}, {float64Ptr(math.NaN()), 0.5}, {float64Ptr(math.Inf(1)), 0.5},
+	} {
+		cfg := newMemoryPressureNumaSafeAvailableDynamicConfig(nil, nil, nil, nil)
+		mem := cfg.AdminQoSConfiguration.Spec.Config.EvictionConfig.MemoryPressureEvictionConfig
+		mem.NumaSafeAvailableScaleFactor = float64Ptr(2) // Accepted by API, irrelevant to the domain gate.
+		mem.NumaSafeReclaimableFactor = tt.input
+		conf := NewMemoryPressureEvictionPluginConfiguration()
+		conf.ApplyConfiguration(cfg)
+		require.Equal(t, tt.want, conf.NumaSafeReclaimableFactor)
+	}
+}
+
+func TestMemoryPressureEvictionConfigurationNumaSafeAvailableApplyConfiguration(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name       string
+		enable     *bool
+		times      *int
+		fast       *metav1.Duration
+		normal     *metav1.Duration
+		wantEnable bool
+		wantTimes  int
+		wantFast   time.Duration
+		wantNormal time.Duration
+	}{
+		{
+			name:       "nil fields keep defaults",
+			wantTimes:  DefaultNumaSafeAvailableConsecutiveTimes,
+			wantFast:   DefaultNumaSafeAvailableFastSamplePeriod,
+			wantNormal: DefaultNumaSafeAvailableNormalSamplePeriod,
+		},
+		{
+			name:       "explicit values override defaults",
+			enable:     boolPtr(true),
+			times:      intPtr(4),
+			fast:       &metav1.Duration{Duration: 2 * time.Second},
+			normal:     &metav1.Duration{Duration: 10 * time.Second},
+			wantEnable: true,
+			wantTimes:  4,
+			wantFast:   2 * time.Second,
+			wantNormal: 10 * time.Second,
+		},
+		{
+			name:       "non positive sampling periods are rejected",
+			times:      intPtr(3),
+			fast:       &metav1.Duration{Duration: 0},
+			normal:     &metav1.Duration{Duration: -time.Second},
+			wantTimes:  3,
+			wantFast:   DefaultNumaSafeAvailableFastSamplePeriod,
+			wantNormal: DefaultNumaSafeAvailableNormalSamplePeriod,
+		},
+	}
+
+	for _, tt := range tests {
+		tt := tt
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			conf := NewMemoryPressureEvictionPluginConfiguration()
+			conf.ApplyConfiguration(newMemoryPressureNumaSafeAvailableDynamicConfig(tt.enable, tt.times, tt.fast, tt.normal))
+
+			require.Equal(t, tt.wantEnable, conf.NumaSafeAvailableEvictionGateEnabled)
+			require.Equal(t, tt.wantTimes, conf.NumaSafeAvailableConsecutiveTimes)
+			require.Equal(t, tt.wantFast, conf.NumaSafeAvailableFastSamplePeriod)
+			require.Equal(t, tt.wantNormal, conf.NumaSafeAvailableNormalSamplePeriod)
+		})
+	}
 }
