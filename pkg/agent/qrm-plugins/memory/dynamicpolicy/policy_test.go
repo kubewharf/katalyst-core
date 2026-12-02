@@ -81,6 +81,7 @@ import (
 	"github.com/kubewharf/katalyst-core/pkg/util/asyncworker"
 	"github.com/kubewharf/katalyst-core/pkg/util/machine"
 	"github.com/kubewharf/katalyst-core/pkg/util/qos"
+	"google.golang.org/protobuf/proto"
 )
 
 const (
@@ -1594,7 +1595,7 @@ func TestAllocate(t *testing.T) {
 			as.Nil(err)
 
 			tc.expectedResp.PodUid = tc.req.PodUid
-			as.Equalf(tc.expectedResp, resp, "failed in test case: %s", tc.name)
+			as.Truef(proto.Equal(tc.expectedResp, resp), "failed in test case: %s", tc.name)
 
 			if tc.expectedAllocationInfos != nil {
 				for resourceName, expectedAllocationInfo := range tc.expectedAllocationInfos {
@@ -2571,7 +2572,7 @@ func TestGetTopologyHints(t *testing.T) {
 			as.Nil(err)
 
 			tc.expectedResp.PodUid = tc.req.PodUid
-			as.Equalf(tc.expectedResp, resp, "failed in test case: %s", tc.name)
+			as.Truef(proto.Equal(tc.expectedResp, resp), "failed in test case: %s", tc.name)
 
 			os.RemoveAll(tmpDir)
 		})

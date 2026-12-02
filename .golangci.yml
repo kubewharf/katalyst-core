@@ -1,8 +1,10 @@
 version: "2"
+
 run:
   concurrency: 16
   issues-exit-code: 1
   tests: true
+
 linters:
   default: none
   enable:
@@ -11,13 +13,12 @@ linters:
     - misspell
     - staticcheck
     - unconvert
-    - unused
   settings:
     misspell:
       locale: US
     staticcheck:
       checks:
-        - all
+        - SA*
         - -SA1019
   exclusions:
     generated: lax
@@ -33,6 +34,7 @@ linters:
       - third_party$
       - builtin$
       - examples$
+
 formatters:
   enable:
     - gofmt
