@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	v1 "k8s.io/api/core/v1"
@@ -34,6 +35,8 @@ import (
 	"github.com/kubewharf/katalyst-core/pkg/config/agent/dynamic"
 	"github.com/kubewharf/katalyst-core/pkg/metrics"
 	"github.com/kubewharf/katalyst-core/pkg/util/machine"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/testing/protocmp"
 )
 
 func TestCalculateHintsForNUMABindingSharedCores1(t *testing.T) {
@@ -629,7 +632,7 @@ func TestCalculateHintsForNUMABindingSharedCores1(t *testing.T) {
 			if tt.expectedError {
 				assert.Error(t, err)
 			} else {
-				assert.Equal(t, tt.expectedHints, result)
+				assert.Empty(t, cmp.Diff(tt.expectedHints, result, protocmp.Transform()))
 			}
 		})
 	}
@@ -731,7 +734,7 @@ func TestPopulateHintsByAlreadyExistedNUMABindingResult(t *testing.T) {
 				assert.NoError(t, err)
 			}
 
-			assert.Equal(t, tt.wantHints, tt.hints)
+			assert.True(t, proto.Equal(tt.wantHints, tt.hints))
 		})
 	}
 }

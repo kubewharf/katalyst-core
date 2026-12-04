@@ -22,7 +22,6 @@ import (
 
 	cadvisorapi "github.com/google/cadvisor/info/v1"
 	"github.com/google/go-cmp/cmp"
-	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/stretchr/testify/assert"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -43,6 +42,7 @@ import (
 	"github.com/kubewharf/katalyst-core/pkg/metaserver"
 	"github.com/kubewharf/katalyst-core/pkg/metrics"
 	"github.com/kubewharf/katalyst-core/pkg/util/machine"
+	"google.golang.org/protobuf/testing/protocmp"
 )
 
 func generateTestConfiguration(t *testing.T) *config.Configuration {
@@ -2046,7 +2046,8 @@ func TestVirtualGPUPlugin_GetTopologyAwareResources(t *testing.T) {
 			assert.NoError(t, err)
 			assert.Empty(t,
 				cmp.Diff(tt.expectedResp, resp,
-					cmpopts.SortSlices(func(a, b *pluginapi.TopologyAwareQuantity) bool {
+					protocmp.Transform(),
+					protocmp.SortRepeated(func(a, b *pluginapi.TopologyAwareQuantity) bool {
 						return a.Name < b.Name
 					}),
 				),
@@ -2303,7 +2304,8 @@ func TestVirtualGPUPlugin_GetTopologyAwareAllocatableResources(t *testing.T) {
 				assert.NoError(t, err)
 				assert.Empty(t,
 					cmp.Diff(tt.expectedResp, resp,
-						cmpopts.SortSlices(func(a, b *pluginapi.TopologyAwareQuantity) bool {
+						protocmp.Transform(),
+						protocmp.SortRepeated(func(a, b *pluginapi.TopologyAwareQuantity) bool {
 							return a.Name < b.Name
 						}),
 					),
