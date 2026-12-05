@@ -23,13 +23,15 @@ const (
 )
 
 const (
-	// metricNameMemoryCompact is emitted (with a numa_id tag) whenever the idle-NUMA path
-	// actually compacts a NUMA node. It is dedicated to this plugin and intentionally distinct
-	// from the fragmem plugin's metric so the two features can be observed separately.
+	// metricNameMemoryCompact is emitted whenever the idle-NUMA path actually compacts a NUMA
+	// node. The result metrics carry numa_id and idle_numa tags: idle_numa is "true" for the first
+	// compaction in an idle period and "false" for periodic compaction, including invalid-baseline
+	// retries. It is dedicated to this plugin and intentionally distinct from the fragmem
+	// plugin's metric so the two features can be observed separately.
 	metricNameMemoryCompact = "numa_memory_compact"
 
-	// metricNameMemoryCompactCost is emitted (with a numa_id tag) after a NUMA node is actually
-	// compacted, reporting how long the compaction took in milliseconds.
+	// metricNameMemoryCompactCost is emitted (with numa_id and idle_numa tags) after a NUMA node
+	// is actually compacted, reporting how long the compaction took in milliseconds.
 	metricNameMemoryCompactCost = "numa_memory_compact_cost_ms"
 
 	// metricNameNumaMemCompactTHPUnusableIndexDiff reports the pre-compaction minus
@@ -42,12 +44,8 @@ const (
 
 	// metricNameNumaMemCompactEnabled is emitted once per handler cycle to report whether the
 	// idle-NUMA compaction feature is currently enabled (value 1) or disabled (value 0) via the
-	// dynamic EnableNumaMemCompact switch.
+	// dynamic EnableNumaMemCompact switch, with an enable tag set to "true" or "false".
 	metricNameNumaMemCompactEnabled = "numa_memory_compact_enabled"
-
-	// metricNameNumaMemCompactTHPUnusableIndexDegraded reports whether the current THP-order
-	// unusable index exceeds the allowed delta from the post-compaction baseline.
-	metricNameNumaMemCompactTHPUnusableIndexDegraded = "numa_memory_compact_thp_unusable_index_degraded"
 
 	// metricNameNumaMemCompactError is emitted whenever the handler hits a runtime error, tagged
 	// with a "reason" describing what failed.

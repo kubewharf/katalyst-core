@@ -481,6 +481,11 @@ func TestNumaMemCompactPeriodicReadiness(t *testing.T) {
 	// t=0: falling-edge compaction of NUMA 0.
 	doNumaMemCompact(metaServer, emitter, true, interval, degradedThreshold)
 	assert.Equal(t, []int{0}, *compacted)
+	idleTags := map[string]string{"numa_id": "0", "idle_numa": "true"}
+	assert.Equal(t, idleTags, emitter.intTags[metricNameMemoryCompact])
+	assert.Equal(t, idleTags, emitter.intTags[metricNameMemoryCompactCost])
+	assert.Equal(t, idleTags, emitter.intTags[metricNameNumaMemCompactTHPOrderPlusFreeSizeDiffBytes])
+	assert.Equal(t, idleTags, emitter.floatTags[metricNameNumaMemCompactTHPUnusableIndexDiff])
 	compactState, found := getNumaLastCompactState(0)
 	assert.True(t, found)
 	assert.InDelta(t, baselineUnusableIndex, compactState.postCompactTHPUnusableIndex, 0.001)
@@ -495,7 +500,6 @@ func TestNumaMemCompactPeriodicReadiness(t *testing.T) {
 	writeFakeUnusableIndex(t, readinessPath, 0, baselineUnusableIndex+degradedThreshold)
 	doNumaMemCompact(metaServer, emitter, true, interval, degradedThreshold)
 	assert.Equal(t, []int{0}, *compacted)
-	assert.Equal(t, int64(0), emitter.values[metricNameNumaMemCompactTHPUnusableIndexDegraded])
 
 	// The successful readiness check does not postpone the next check. On the next handler cycle,
 	// a degraded unusable index triggers compaction because the minimum interval since the last actual
@@ -504,7 +508,11 @@ func TestNumaMemCompactPeriodicReadiness(t *testing.T) {
 	writeFakeUnusableIndex(t, readinessPath, 0, baselineUnusableIndex+degradedThreshold+1)
 	doNumaMemCompact(metaServer, emitter, true, interval, degradedThreshold)
 	assert.Equal(t, []int{0, 0}, *compacted)
-	assert.Equal(t, int64(0), emitter.values[metricNameNumaMemCompactTHPUnusableIndexDegraded])
+	periodicTags := map[string]string{"numa_id": "0", "idle_numa": "false"}
+	assert.Equal(t, periodicTags, emitter.intTags[metricNameMemoryCompact])
+	assert.Equal(t, periodicTags, emitter.intTags[metricNameMemoryCompactCost])
+	assert.Equal(t, periodicTags, emitter.intTags[metricNameNumaMemCompactTHPOrderPlusFreeSizeDiffBytes])
+	assert.Equal(t, periodicTags, emitter.floatTags[metricNameNumaMemCompactTHPUnusableIndexDiff])
 	compactState, found = getNumaLastCompactState(0)
 	assert.True(t, found)
 	assert.InDelta(t, baselineUnusableIndex+degradedThreshold+1, compactState.postCompactTHPUnusableIndex, 0.001)
@@ -623,6 +631,7 @@ func TestNumaMemCompactKeepsCooldownWhenBaselineRefreshFails(t *testing.T) {
 	writeFakeUnusableIndex(t, readinessPath, 0, baselineUnusableIndex)
 	doNumaMemCompact(metaServer, emitter, true, interval, testTHPUnusableIndexDegradedThreshold)
 	assert.Equal(t, []int{0, 0, 0}, compacted)
+	assert.Equal(t, "false", emitter.intTag(metricNameMemoryCompact, "idle_numa"))
 	compactState, found = getNumaLastCompactState(0)
 	assert.True(t, found)
 	assert.InDelta(t, baselineUnusableIndex, compactState.postCompactTHPUnusableIndex, 0.001)
@@ -668,7 +677,8 @@ func TestNumaMemCompactEmitsCompactionDiffMetrics(t *testing.T) {
 	assert.InDelta(t, preCompactUnusableIndex-postCompactUnusableIndex,
 		emitter.floatValues[metricNameNumaMemCompactTHPUnusableIndexDiff], 0.001)
 	assert.Equal(t, map[string]string{
-		"numa_id": "0",
+		"numa_id":   "0",
+		"idle_numa": "true",
 	}, emitter.floatTags[metricNameNumaMemCompactTHPUnusableIndexDiff])
 
 	pageSize := uint64(os.Getpagesize())
@@ -681,7 +691,8 @@ func TestNumaMemCompactEmitsCompactionDiffMetrics(t *testing.T) {
 	assert.Equal(t, int64(postCompactTHPOrderPlusFreeSize)-int64(preCompactTHPOrderPlusFreeSize),
 		emitter.values[metricNameNumaMemCompactTHPOrderPlusFreeSizeDiffBytes])
 	assert.Equal(t, map[string]string{
-		"numa_id": "0",
+		"numa_id":   "0",
+		"idle_numa": "true",
 	}, emitter.intTags[metricNameNumaMemCompactTHPOrderPlusFreeSizeDiffBytes])
 }
 
@@ -1158,6 +1169,7 @@ func TestNumaMemCompactEnabledMetric(t *testing.T) {
 	conf, dynamicConf := makeNumaMemCompactCoreConf(false)
 	NumaMemCompact(conf, metrics.DummyMetrics{}, dynamicConf, emitter, metaServer)
 	assert.Equal(t, int64(0), emitter.values[metricNameNumaMemCompactEnabled])
+	assert.Equal(t, "false", emitter.intTag(metricNameNumaMemCompactEnabled, "enable"))
 
 	// enabled -> enabled metric is 1.
 	emitter = newRecordingEmitter()
@@ -1165,6 +1177,7 @@ func TestNumaMemCompactEnabledMetric(t *testing.T) {
 	NumaMemCompact(conf, metrics.DummyMetrics{}, dynamicConf, emitter, metaServer)
 	waitNumaMemCompactTask(t)
 	assert.Equal(t, int64(1), emitter.values[metricNameNumaMemCompactEnabled])
+	assert.Equal(t, "true", emitter.intTag(metricNameNumaMemCompactEnabled, "enable"))
 }
 
 func TestNumaMemCompactErrorMetric(t *testing.T) {
