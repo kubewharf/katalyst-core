@@ -68,6 +68,8 @@ type numaCompactState struct {
 }
 
 type numaCompactResult struct {
+	// idleNuma marks the first compaction in an idle period; periodic retries use false.
+	idleNuma                             bool
 	costMs                               int64
 	preCompactUnusableIndex              float64
 	postCompactUnusableIndex             float64
@@ -125,16 +127,19 @@ func emitNumaMemCompactError(emitter metrics.MetricEmitter, reason string) {
 }
 
 func reportNumaMemCompactResult(emitter metrics.MetricEmitter, numaID int, result numaCompactResult) {
-	numaIDTag := metrics.MetricTag{Key: "numa_id", Val: strconv.Itoa(numaID)}
-	_ = emitter.StoreInt64(metricNameMemoryCompact, 1, metrics.MetricTypeNameRaw, numaIDTag)
-	_ = emitter.StoreInt64(metricNameMemoryCompactCost, result.costMs, metrics.MetricTypeNameRaw, numaIDTag)
+	tags := []metrics.MetricTag{
+		{Key: "numa_id", Val: strconv.Itoa(numaID)},
+		{Key: "idle_numa", Val: strconv.FormatBool(result.idleNuma)},
+	}
+	_ = emitter.StoreInt64(metricNameMemoryCompact, 1, metrics.MetricTypeNameRaw, tags...)
+	_ = emitter.StoreInt64(metricNameMemoryCompactCost, result.costMs, metrics.MetricTypeNameRaw, tags...)
 
 	if result.preCompactUnusableIndex != invalidUnusableIndex &&
 		result.postCompactUnusableIndex != invalidUnusableIndex {
 		unusableIndexDiff := result.preCompactUnusableIndex - result.postCompactUnusableIndex
 		_ = emitter.StoreFloat64(metricNameNumaMemCompactTHPUnusableIndexDiff,
 			unusableIndexDiff,
-			metrics.MetricTypeNameRaw, numaIDTag)
+			metrics.MetricTypeNameRaw, tags...)
 		general.Infof("NUMA %d memory compaction completed, cost=%dms, pre_thp_unusable_index=%.1f, post_thp_unusable_index=%.1f, diff=%.1f",
 			numaID, result.costMs, result.preCompactUnusableIndex, result.postCompactUnusableIndex,
 			unusableIndexDiff)
@@ -147,7 +152,7 @@ func reportNumaMemCompactResult(emitter metrics.MetricEmitter, numaID int, resul
 			int64(result.preCompactTHPOrderPlusFreeSize)
 		_ = emitter.StoreInt64(metricNameNumaMemCompactTHPOrderPlusFreeSizeDiffBytes,
 			freeSizeDiff,
-			metrics.MetricTypeNameRaw, numaIDTag)
+			metrics.MetricTypeNameRaw, tags...)
 		general.Infof("NUMA %d THP-order+ free memory size after compaction: pre=%dB, post=%dB, diff=%dB",
 			numaID, result.preCompactTHPOrderPlusFreeSize, result.postCompactTHPOrderPlusFreeSize,
 			freeSizeDiff)
@@ -227,7 +232,8 @@ func doNumaMemCompact(metaServer *metaserver.MetaServer, emitter metrics.MetricE
 		// Afterwards, interval is the minimum delay before another compaction. Once it expires,
 		// THP-order readiness is checked on each handler cycle until compaction is needed.
 		preCompactUnusableIndex := invalidUnusableIndex
-		if lastCompact, ok := getNumaLastCompactState(numaID); ok {
+		lastCompact, hasCompacted := getNumaLastCompactState(numaID)
+		if hasCompacted {
 			if !enablePeriodic || nowFn().Sub(lastCompact.compactAt) < interval {
 				continue
 			}
@@ -242,13 +248,6 @@ func doNumaMemCompact(metaServer *metaserver.MetaServer, emitter metrics.MetricE
 				preCompactUnusableIndex = unusableIndex
 				unusableIndexDiff := unusableIndex - lastCompact.postCompactTHPUnusableIndex
 				degraded := unusableIndexDiff > degradedThreshold
-				degradedValue := int64(0)
-				if degraded {
-					degradedValue = 1
-				}
-				_ = emitter.StoreInt64(metricNameNumaMemCompactTHPUnusableIndexDegraded, degradedValue,
-					metrics.MetricTypeNameRaw,
-					metrics.MetricTag{Key: "numa_id", Val: strconv.Itoa(numaID)})
 				general.Infof("NUMA %d THP-order unusable index degradation checked: order=%d, index=%.1f, baseline=%.1f, diff=%.1f, threshold=%.1f, degraded=%t",
 					numaID, thpOrder, unusableIndex, lastCompact.postCompactTHPUnusableIndex, unusableIndexDiff,
 					degradedThreshold, degraded)
@@ -276,8 +275,8 @@ func doNumaMemCompact(metaServer *metaserver.MetaServer, emitter metrics.MetricE
 		}
 
 		// Compact this NUMA node unless its own kcompactd is busy (R/D state). Emit the
-		// per-compaction metric (tagged with the numa_id) and record the post-compaction state. Also
-		// emit how long the compaction took.
+		// per-compaction metrics (tagged with numa_id and idle_numa) and record the post-compaction
+		// state. Also emit how long the compaction took.
 		start := nowFn()
 		if compaction.TryCompactNUMANode(numaID) {
 			didCompact = true
@@ -292,12 +291,6 @@ func doNumaMemCompact(metaServer *metaserver.MetaServer, emitter metrics.MetricE
 
 			setNumaCompactState(numaID, postCompactUnusableIndex)
 
-			if postCompactUnusableIndex != invalidUnusableIndex {
-				_ = emitter.StoreInt64(metricNameNumaMemCompactTHPUnusableIndexDegraded, 0,
-					metrics.MetricTypeNameRaw,
-					metrics.MetricTag{Key: "numa_id", Val: strconv.Itoa(numaID)})
-			}
-
 			postCompactTHPOrderPlusFreeSize, postCompactTHPOrderPlusFreeSizeErr := compaction.ReadNumaFreeMemorySizeAtOrAboveOrder(numaID, thpOrder)
 			if postCompactTHPOrderPlusFreeSizeErr != nil {
 				general.Errorf("failed to read NUMA %d post-compaction THP-order+ free memory size: %v",
@@ -306,6 +299,7 @@ func doNumaMemCompact(metaServer *metaserver.MetaServer, emitter metrics.MetricE
 			}
 
 			reportNumaMemCompactResult(emitter, numaID, numaCompactResult{
+				idleNuma:                        !hasCompacted,
 				costMs:                          costMs,
 				preCompactUnusableIndex:         preCompactUnusableIndex,
 				postCompactUnusableIndex:        postCompactUnusableIndex,
@@ -359,7 +353,8 @@ func NumaMemCompact(conf *coreconfig.Configuration,
 	if numaMemCompactConf.EnableNumaMemCompact {
 		enabledValue = 1
 	}
-	_ = emitter.StoreInt64(metricNameNumaMemCompactEnabled, enabledValue, metrics.MetricTypeNameRaw)
+	_ = emitter.StoreInt64(metricNameNumaMemCompactEnabled, enabledValue, metrics.MetricTypeNameRaw,
+		metrics.MetricTag{Key: "enable", Val: strconv.FormatBool(numaMemCompactConf.EnableNumaMemCompact)})
 
 	numaMemCompactTaskMu.Lock()
 	defer numaMemCompactTaskMu.Unlock()
