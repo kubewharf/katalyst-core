@@ -41,6 +41,9 @@ func TestNewAdminQoSOptions(t *testing.T) {
 	if options.AdvisorOptions == nil {
 		t.Errorf("AdvisorOptions is nil")
 	}
+	if options.FineGrainedResourceOptions == nil || options.FineGrainedResourceOptions.CNIOptions == nil {
+		t.Errorf("fine-grained resource CNI options are nil")
+	}
 }
 
 func TestAdminQoSOptions_AddFlags(t *testing.T) {
@@ -59,6 +62,9 @@ func TestAdminQoSOptions_AddFlags(t *testing.T) {
 	evictionFlagSet := fss.FlagSet("eviction")
 	if evictionFlagSet == nil {
 		t.Errorf("eviction flag set not found")
+	}
+	if fss.FlagSet("network_resource_plugin").Lookup("reserved-underlay-ips") == nil {
+		t.Errorf("reserved-underlay-ips flag not found")
 	}
 }
 
@@ -88,5 +94,7 @@ func TestAdminQoSOptions_ApplyTo(t *testing.T) {
 	}
 	if config.FineGrainedResourceConfiguration == nil {
 		t.Errorf("FineGrainedResourceConfiguration is nil after ApplyTo")
+	} else if config.CNIConfiguration.ReservedUnderlayIPs != 10 {
+		t.Errorf("ReservedUnderlayIPs=%d, want 10", config.CNIConfiguration.ReservedUnderlayIPs)
 	}
 }
