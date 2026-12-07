@@ -21,16 +21,19 @@ import "github.com/kubewharf/katalyst-core/pkg/config/agent/dynamic/crd"
 type FineGrainedResourceConfiguration struct {
 	*CPUBurstConfiguration
 	*CPUWeightConfiguration
+	*CNIConfiguration
 }
 
 func NewFineGrainedResourceConfiguration() *FineGrainedResourceConfiguration {
 	return &FineGrainedResourceConfiguration{
 		CPUBurstConfiguration:  NewCPUBurstConfiguration(),
 		CPUWeightConfiguration: NewCPUWeightConfiguration(),
+		CNIConfiguration:       NewCNIConfiguration(),
 	}
 }
 
 func (c *FineGrainedResourceConfiguration) ApplyConfiguration(conf *crd.DynamicConfigCRD) {
 	c.CPUBurstConfiguration.ApplyConfiguration(conf)
 	c.CPUWeightConfiguration.ApplyConfiguration(conf)
+	c.CNIConfiguration.ApplyConfiguration(conf)
 }
