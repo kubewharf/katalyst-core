@@ -27,6 +27,7 @@ import (
 	"github.com/bytedance/mockey"
 	"github.com/smartystreets/goconvey/convey"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	v1 "k8s.io/api/core/v1"
 	resource2 "k8s.io/apimachinery/pkg/api/resource"
 
@@ -140,16 +141,27 @@ func TestDynamicPolicy_getAllDirs(t *testing.T) {
 
 		advisorTestMutex.Lock()
 		defer advisorTestMutex.Unlock()
-		_ = mockey.Mock(os.ReadDir).IncludeCurrentGoRoutine().To(func(dirname string) ([]os.DirEntry, error) {
-			return []os.DirEntry{
-				mockDirEntry{"foo", true},
-				mockDirEntry{"bar", true},
-			}, nil
-		}).Build()
 
-		dirs, err := policy.getAllDirs("/fake/path")
+		dir := t.TempDir()
+		for _, name := range []string{"foo", "bar"} {
+			require.NoError(t, os.Mkdir(filepath.Join(dir, name), 0o755))
+		}
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "file"), nil, 0o600))
+
+		dirs, err := policy.getAllDirs(dir)
 		assert.NoError(t, err)
 		assert.ElementsMatch(t, dirs, []string{"foo", "bar"})
+	})
+
+	t.Run("missing path", func(t *testing.T) {
+		t.Parallel()
+
+		advisorTestMutex.Lock()
+		defer advisorTestMutex.Unlock()
+
+		dirs, err := policy.getAllDirs(filepath.Join(t.TempDir(), "missing"))
+		assert.ErrorIs(t, err, os.ErrNotExist)
+		assert.Nil(t, dirs)
 	})
 }
 
