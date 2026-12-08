@@ -22,21 +22,18 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bytedance/mockey"
 	"github.com/pkg/errors"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/klog/v2"
 
 	"github.com/kubewharf/katalyst-api/pkg/plugins/skeleton"
 	"github.com/kubewharf/katalyst-api/pkg/protocol/reporterplugin/v1alpha1"
 	"github.com/kubewharf/katalyst-core/pkg/config"
 	"github.com/kubewharf/katalyst-core/pkg/metrics"
 )
-
-var klogFatalf = klog.Fatalf
 
 func TestGenericReporterPlugin_GetReportContent(t *testing.T) {
 	t.Parallel()
@@ -656,6 +653,22 @@ func TestGenericReporterPlugin_Stop(t *testing.T) {
 func TestNewGenericReporterPlugin(t *testing.T) {
 	t.Parallel()
 
+	conf := config.NewConfiguration()
+	conf.PluginRegistrationDir = t.TempDir()
+
+	reporter, err := NewGenericReporterPlugin("test-plugin", conf, metrics.DummyMetrics{})
+	require.NoError(t, err)
+	genericReporter, ok := reporter.(*genericReporterPlugin)
+	require.True(t, ok)
+	assert.Equal(t, "test-plugin", genericReporter.name)
+	assert.NotNil(t, genericReporter.restartFunc)
+	assert.NotNil(t, genericReporter.startFunc)
+	assert.NotNil(t, genericReporter.stopFunc)
+}
+
+func TestNewGenericReporterPluginWithWrapper(t *testing.T) {
+	t.Parallel()
+
 	tests := []struct {
 		name             string
 		pluginName       string
@@ -682,35 +695,46 @@ func TestNewGenericReporterPlugin(t *testing.T) {
 	}
 
 	for _, tt := range tests {
-		mockey.PatchConvey(tt.name, t, func() {
+		tt := tt
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
 			// Arrange
 			mockEmitter := metrics.DummyMetrics{}
 			conf := config.NewConfiguration()
 			conf.PluginRegistrationDir = tt.registrationDir
 
-			mockey.Mock(skeleton.NewRegistrationPluginWrapper).To(func(plugin skeleton.GenericPlugin, pluginsRegistrationDirs []string,
+			wrapperCalls := 0
+			var wrappedPlugin skeleton.GenericPlugin
+			newWrapper := func(plugin skeleton.GenericPlugin, pluginsRegistrationDirs []string,
 				metricCallback skeleton.MetricCallback,
 			) (*skeleton.PluginRegistrationWrapper, error) {
+				wrapperCalls++
+				wrappedPlugin = plugin
+				assert.Equal(t, tt.pluginName, plugin.Name())
 				assert.Equal(t, []string{tt.registrationDir}, pluginsRegistrationDirs)
+				require.NotNil(t, metricCallback)
 				metricCallback("", 1)
 				return &skeleton.PluginRegistrationWrapper{},
 					tt.newWrapperErr
-			}).Build()
+			}
 
 			// Act
-			reporter, err := NewGenericReporterPlugin(tt.pluginName, conf, mockEmitter)
+			reporter, err := newGenericReporterPlugin(tt.pluginName, conf, mockEmitter, newWrapper)
 
 			// Assert
+			assert.Equal(t, 1, wrapperCalls)
 			if tt.expectErr {
-				assert.Error(t, err)
+				assert.ErrorIs(t, err, tt.newWrapperErr)
 				assert.Nil(t, reporter)
 			} else {
-				assert.NoError(t, err)
-				assert.NotNil(t, reporter)
+				require.NoError(t, err)
+				require.NotNil(t, reporter)
 
 				// Type assertion to access internal fields for verification
 				genericReporter, ok := reporter.(*genericReporterPlugin)
-				assert.True(t, ok)
+				require.True(t, ok)
+				assert.Same(t, wrappedPlugin, genericReporter)
 				assert.Equal(t, tt.expectPluginName, genericReporter.name)
 				assert.NotNil(t, genericReporter.restartFunc)
 				assert.NotNil(t, genericReporter.startFunc)
