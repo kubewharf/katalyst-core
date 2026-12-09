@@ -57,7 +57,7 @@ func (o *FragMemOptions) AddFlags(fss *cliflag.NamedFlagSets) {
 	fs.StringVar(&o.THPDefragPolicy, "qrm-memory-thp-defrag-policy",
 		o.THPDefragPolicy, "host THP defrag policy applied when FragMem is enabled (always/defer/defer+madvise/madvise/never); empty leaves the current policy unchanged unless configured by KCC")
 	fs.StringVar(&o.VMCompactionProactiveness, "qrm-memory-vm-compaction-proactiveness",
-		o.VMCompactionProactiveness, "vm.compaction_proactiveness (0-100), independent of FragMem enablement; empty leaves the host value unchanged unless configured by KCC. The current value is always reported as a metric")
+		o.VMCompactionProactiveness, "vm.compaction_proactiveness (0-100); AQC overrides the startup target, empty removes the target")
 }
 
 func (o *FragMemOptions) ApplyTo(c *dynamicqrm.FragMemConfiguration) error {
