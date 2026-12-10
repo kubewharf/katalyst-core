@@ -107,6 +107,11 @@ func TestEventBus(t *testing.T) {
 
 	wg.Wait()
 
+	// Publish completion does not imply that both dispatch queues have drained.
+	assert.Eventually(t, func() bool {
+		return s1.count.Load() == 400 && s2.count.Load() == 600 && s3.count.Load() == 400
+	}, 10*time.Second, time.Millisecond)
+
 	assert.Equal(t, 400, int(s1.count.Load()))
 	assert.Equal(t, 600, int(s2.count.Load()))
 	assert.Equal(t, 400, int(s3.count.Load()))

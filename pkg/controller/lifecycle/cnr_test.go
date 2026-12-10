@@ -18,6 +18,7 @@ package lifecycle
 
 import (
 	"context"
+	"reflect"
 	"testing"
 	"time"
 
@@ -31,6 +32,7 @@ import (
 	"k8s.io/utils/pointer"
 
 	nodeapis "github.com/kubewharf/katalyst-api/pkg/apis/node/v1alpha1"
+	fakeclient "github.com/kubewharf/katalyst-api/pkg/client/clientset/versioned/fake"
 	katalyst_base "github.com/kubewharf/katalyst-core/cmd/base"
 	"github.com/kubewharf/katalyst-core/cmd/katalyst-controller/app/options"
 )
@@ -130,7 +132,9 @@ func TestCNRLifecycle_Run(t *testing.T) {
 			require.NoError(t, err)
 			require.NotNil(t, conf)
 
-			cl, err := NewCNRLifecycle(context.Background(),
+			ctx, cancel := context.WithCancel(context.Background())
+			t.Cleanup(cancel)
+			cl, err := NewCNRLifecycle(ctx,
 				conf.GenericConfiguration,
 				conf.GenericControllerConfiguration,
 				conf.ControllersConfiguration.CNRLifecycleConfig,
@@ -149,17 +153,41 @@ func TestCNRLifecycle_Run(t *testing.T) {
 			genericCtx.InternalInformerFactory.Start(cl.ctx.Done())
 			go cl.Run()
 
-			cache.WaitForCacheSync(cl.ctx.Done(), cl.nodeListerSynced, cl.cnrListerSynced)
-			time.Sleep(1 * time.Second)
+			syncCtx, stopSync := context.WithTimeout(ctx, 10*time.Second)
+			defer stopSync()
+			require.True(t, cache.WaitForCacheSync(syncCtx.Done(), cl.nodeListerSynced, cl.cnrListerSynced))
+			waitForCNR := func() {
+				require.Eventually(t, func() bool {
+					got, err := cl.cnrLister.Get(tt.fields.node.Name)
+					return err == nil && reflect.DeepEqual(tt.wantCNR, got)
+				}, 10*time.Second, 10*time.Millisecond, "CNR must converge in the informer cache")
+			}
+			waitForCNR()
 
 			gotCNR, err := cl.cnrLister.Get(tt.fields.node.Name)
 			assert.NoError(t, err)
 			assert.Equal(t, tt.wantCNR, gotCNR)
 
+			var createsBefore int
+			fakeClient := cl.client.InternalClient.(*fakeclient.Clientset)
+			for _, action := range fakeClient.Actions() {
+				if action.GetVerb() == "create" && action.GetResource().Resource == "customnoderesources" {
+					createsBefore++
+				}
+			}
 			// test recreate
 			err = cl.client.InternalClient.NodeV1alpha1().CustomNodeResources().Delete(context.Background(), tt.fields.node.Name, metav1.DeleteOptions{})
 			assert.NoError(t, err)
-			time.Sleep(1 * time.Second)
+			require.Eventually(t, func() bool {
+				creates := 0
+				for _, action := range fakeClient.Actions() {
+					if action.GetVerb() == "create" && action.GetResource().Resource == "customnoderesources" {
+						creates++
+					}
+				}
+				return creates > createsBefore
+			}, 10*time.Second, 10*time.Millisecond, "deletion must trigger a new CNR create")
+			waitForCNR()
 
 			gotCNR, err = cl.cnrLister.Get(tt.fields.node.Name)
 			assert.NoError(t, err)
@@ -295,7 +323,9 @@ func TestCNRLifecycle_updateOrCreateCNR(t *testing.T) {
 			require.NoError(t, err)
 			require.NotNil(t, conf)
 
-			cl, err := NewCNRLifecycle(context.Background(),
+			ctx, cancel := context.WithCancel(context.Background())
+			t.Cleanup(cancel)
+			cl, err := NewCNRLifecycle(ctx,
 				conf.GenericConfiguration,
 				conf.GenericControllerConfiguration,
 				conf.ControllersConfiguration.CNRLifecycleConfig,
