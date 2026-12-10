@@ -21,6 +21,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/kubelet/pkg/apis/resourceplugin/v1alpha1"
 
@@ -623,9 +625,15 @@ func TestBind(t *testing.T) {
 						},
 					}
 				}(),
-				DeviceTopologyRegistry: buildNoAffinityRegistry(),
-				DeviceReq:              &v1alpha1.DeviceRequest{},
-				GPUQRMPluginConfig:     &qrm.GPUQRMPluginConfig{GPUDeviceNames: []string{"gpu"}, RDMADeviceNames: []string{"rdma"}},
+				DeviceTopologyRegistry: func() *machine.DeviceTopologyRegistry {
+					registry := buildNoAffinityRegistry()
+					topology, _ := registry.GetDeviceTopology("rdma")
+					delete(topology.Devices, "r1") // This case has one current RDMA device.
+					_ = registry.SetDeviceTopology("rdma", topology)
+					return registry
+				}(),
+				DeviceReq:          &v1alpha1.DeviceRequest{},
+				GPUQRMPluginConfig: &qrm.GPUQRMPluginConfig{GPUDeviceNames: []string{"gpu"}, RDMADeviceNames: []string{"rdma"}},
 			},
 			sortedDevices: []string{"g0", "g1", "g2"},
 			expectedResult: &allocate.AllocationResult{
@@ -899,6 +907,214 @@ func buildNoAffinityRegistry() *machine.DeviceTopologyRegistry {
 	_ = reg.SetDeviceTopology("gpu", gpuTopo)
 
 	return reg
+}
+
+func TestBindRetainedDevicesDoNotChangeInventoryRatio(t *testing.T) {
+	t.Parallel()
+	for _, retainedResource := range []string{gpuconsts.GPUDeviceType, gpuconsts.RDMADeviceType} {
+		retainedResource := retainedResource
+		t.Run(retainedResource, func(t *testing.T) {
+			t.Parallel()
+			registry := buildNumaAffinityRegistry(
+				map[string][]int{"r0": {0}, "r1": {1}, "r2": {2}, "r3": {3}},
+				map[string][]int{"g0": {0}, "g1": {1}, "g2": {2}, "g3": {3}},
+			)
+			machineState := state.AllocationResourcesMap{
+				gpuconsts.GPUDeviceType:  {"g0": {}, "g1": {}, "g2": {}, "g3": {}},
+				gpuconsts.RDMADeviceType: {"r0": preallocState("new-pod", "c"), "r1": {}, "r2": {}, "r3": {}},
+			}
+			ctx := &allocate.AllocationContext{
+				AccompanyResourceName: "rdma", ResourceName: "gpu",
+				ResourceReq:  &v1alpha1.ResourceRequest{PodUid: "new-pod", ContainerName: "c"},
+				DeviceReq:    &v1alpha1.DeviceRequest{},
+				MachineState: machineState, DeviceTopologyRegistry: registry,
+				DeviceNameToTypeMap: map[string]string{"gpu": gpuconsts.GPUDeviceType, "rdma": gpuconsts.RDMADeviceType},
+				Emitter:             metrics.DummyMetrics{},
+			}
+			strategy := &AccompanyResourceStrategy{}
+			baseline, err := strategy.Bind(ctx, []string{"g0", "g1", "g2", "g3"})
+			require.NoError(t, err)
+			require.True(t, baseline.Success)
+			require.ElementsMatch(t, []string{"g0"}, baseline.AllocatedDevices)
+
+			// Reconcile a real dropped allocation. It must remain in state for its
+			// old owner, but must not change the ratio used to admit a different pod.
+			rawName := "gpu"
+			if retainedResource == gpuconsts.RDMADeviceType {
+				rawName = "rdma"
+			}
+			previous := machineState[v1.ResourceName(retainedResource)].Clone()
+			previous["lost"] = &state.AllocationState{Allocatable: 1}
+			entries := state.PodEntries{"old-pod": {"c": {
+				TopologyAwareAllocations: map[string]state.Allocation{"lost": {Quantity: 1}},
+			}}}
+			if retainedResource == gpuconsts.RDMADeviceType {
+				entries["new-pod"] = state.ContainerEntries{"c": {
+					TopologyAwareAllocations: map[string]state.Allocation{"r0": {Quantity: 1}},
+				}}
+			}
+			generator := state.NewGenericDefaultResourceStateGenerator([]string{rawName}, registry, 1, true)
+			machineState[v1.ResourceName(retainedResource)], err = state.GenerateResourceStateFromPodEntries(entries, generator, previous)
+			require.NoError(t, err)
+			require.Len(t, machineState[v1.ResourceName(retainedResource)], 5)
+			require.Equal(t, float64(1), machineState[v1.ResourceName(retainedResource)]["lost"].Allocatable)
+			require.Equal(t, float64(1), machineState[v1.ResourceName(retainedResource)]["lost"].GetQuantityAllocated())
+
+			withRetained, err := strategy.Bind(ctx, []string{"g0", "g1", "g2", "g3"})
+			require.NoError(t, err)
+			require.True(t, withRetained.Success)
+			require.ElementsMatch(t, baseline.AllocatedDevices, withRetained.AllocatedDevices)
+			require.Contains(t, machineState[v1.ResourceName(retainedResource)], "lost")
+		})
+	}
+}
+
+func TestBindTopologyErrorReusableDevices(t *testing.T) {
+	t.Parallel()
+
+	for _, failedResource := range []string{"gpu", "rdma"} {
+		failedResource := failedResource
+		t.Run(failedResource, func(t *testing.T) {
+			t.Parallel()
+			for _, registerProvider := range []bool{false, true} {
+				registerProvider := registerProvider
+				t.Run(fmt.Sprintf("registered=%t", registerProvider), func(t *testing.T) {
+					t.Parallel()
+					tests := []struct {
+						name      string
+						ownedGPUs int
+						reusable  []string
+						wantErr   bool
+					}{
+						{name: "fully covered", ownedGPUs: 2, reusable: []string{"r0"}},
+						{name: "insufficient reuse", ownedGPUs: 4, reusable: []string{"r0"}, wantErr: true},
+						{name: "no reuse", ownedGPUs: 2, wantErr: true},
+						{name: "fractional count", ownedGPUs: 1, reusable: []string{"r0"}, wantErr: true},
+						{name: "duplicate reuse", ownedGPUs: 4, reusable: []string{"r0", "r0"}, wantErr: true},
+					}
+					for _, tc := range tests {
+						tc := tc
+						t.Run(tc.name, func(t *testing.T) {
+							t.Parallel()
+							registry := machine.NewDeviceTopologyRegistry(metrics.DummyMetrics{})
+							machineState := state.AllocationResourcesMap{
+								gpuconsts.GPUDeviceType:  {},
+								gpuconsts.RDMADeviceType: {},
+							}
+							for _, resource := range []struct {
+								name, stateName, prefix string
+								count                   int
+							}{
+								{"gpu", gpuconsts.GPUDeviceType, "g", 8},
+								{"rdma", gpuconsts.RDMADeviceType, "r", 4},
+							} {
+								topology := &machine.DeviceTopology{Devices: map[string]machine.DeviceInfo{}}
+								for i := 0; i < resource.count; i++ {
+									id := fmt.Sprintf("%s%d", resource.prefix, i)
+									topology.Devices[id] = machine.DeviceInfo{}
+									device := &state.AllocationState{Allocatable: 1}
+									if resource.name == "gpu" && i < tc.ownedGPUs {
+										device = preallocState("p", "c")
+									}
+									machineState[v1.ResourceName(resource.stateName)][id] = device
+								}
+								if resource.name != failedResource || registerProvider {
+									registry.RegisterDeviceTopologyProvider(resource.name, machine.NewDeviceTopologyProvider())
+								}
+								if resource.name != failedResource {
+									require.NoError(t, registry.SetDeviceTopology(resource.name, topology))
+								}
+							}
+							ctx := &allocate.AllocationContext{
+								AccompanyResourceName: "gpu", ResourceName: "rdma",
+								ResourceReq: &v1alpha1.ResourceRequest{PodUid: "p", ContainerName: "c"},
+								DeviceReq: &v1alpha1.DeviceRequest{
+									DeviceRequest: 1, ReusableDevices: tc.reusable,
+								},
+								MachineState: machineState, DeviceTopologyRegistry: registry,
+								DeviceNameToTypeMap: map[string]string{"gpu": gpuconsts.GPUDeviceType, "rdma": gpuconsts.RDMADeviceType},
+								Emitter:             metrics.DummyMetrics{},
+							}
+							result, err := NewAccompanyResourceStrategy().Bind(ctx, []string{"r0", "r1", "r2", "r3"})
+							if tc.wantErr {
+								require.Error(t, err)
+								require.Nil(t, result)
+								require.Contains(t, err.Error(), "failed to get device topology")
+								require.Contains(t, err.Error(), failedResource)
+								if registerProvider {
+									require.Contains(t, err.Error(), "not initialized")
+								} else {
+									require.Contains(t, err.Error(), "no device topology provider")
+								}
+								return
+							}
+							// The fallback returns only reusable devices, never available ones.
+							require.NoError(t, err)
+							require.True(t, result.Success)
+							require.ElementsMatch(t, tc.reusable, result.AllocatedDevices)
+						})
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestBindAvailableTopologyDoesNotUseReuseFallback(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name        string
+		gpuCount    int
+		rdmaCount   int
+		reusable    []string
+		wantDevices []string
+		wantErr     bool
+	}{
+		{name: "live ratio needs additional device", gpuCount: 4, rdmaCount: 4, reusable: []string{"r0"}, wantDevices: []string{"r0", "r1"}},
+		{name: "live fractional count still fails", gpuCount: 3, rdmaCount: 4, reusable: []string{"r0", "r1", "r2"}, wantErr: true},
+		{name: "initialized empty topology keeps existing behavior", reusable: []string{"r0"}, wantDevices: []string{}},
+	}
+	for _, tc := range tests {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			gpuNUMAs, rdmaNUMAs := map[string][]int{}, map[string][]int{}
+			for i := 0; i < tc.gpuCount; i++ {
+				gpuNUMAs[fmt.Sprintf("g%d", i)] = []int{0}
+			}
+			for i := 0; i < tc.rdmaCount; i++ {
+				rdmaNUMAs[fmt.Sprintf("r%d", i)] = []int{0}
+			}
+			// The stale state ratio requires one RDMA; the live ratio governs Bind.
+			machineState := state.AllocationResourcesMap{
+				gpuconsts.GPUDeviceType: {
+					"g0": preallocState("p", "c"), "g1": preallocState("p", "c"),
+					"g2": {}, "g3": {}, "g4": {}, "g5": {}, "g6": {}, "g7": {},
+				},
+				gpuconsts.RDMADeviceType: {"r0": {}, "r1": {}, "r2": {}, "r3": {}},
+			}
+			ctx := &allocate.AllocationContext{
+				AccompanyResourceName: "gpu", ResourceName: "rdma",
+				ResourceReq: &v1alpha1.ResourceRequest{PodUid: "p", ContainerName: "c"},
+				DeviceReq: &v1alpha1.DeviceRequest{
+					DeviceRequest: 1, ReusableDevices: tc.reusable,
+				},
+				MachineState: machineState, DeviceTopologyRegistry: buildNumaAffinityRegistry(rdmaNUMAs, gpuNUMAs),
+				DeviceNameToTypeMap: map[string]string{"gpu": gpuconsts.GPUDeviceType, "rdma": gpuconsts.RDMADeviceType},
+				Emitter:             metrics.DummyMetrics{},
+			}
+			result, err := NewAccompanyResourceStrategy().Bind(ctx, []string{"r0", "r1"})
+			if tc.wantErr {
+				require.Error(t, err)
+				require.Contains(t, err.Error(), "not a whole number")
+				return
+			}
+			require.NoError(t, err)
+			require.True(t, result.Success)
+			require.ElementsMatch(t, tc.wantDevices, result.AllocatedDevices)
+		})
+	}
 }
 
 // buildNumaAffinityRegistry builds a registry where RDMA and GPU devices have affinity based on NUMA nodes
