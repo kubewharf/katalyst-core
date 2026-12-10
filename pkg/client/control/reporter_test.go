@@ -715,8 +715,7 @@ func TestNewGenericReporterPluginWithWrapper(t *testing.T) {
 				assert.Equal(t, []string{tt.registrationDir}, pluginsRegistrationDirs)
 				require.NotNil(t, metricCallback)
 				metricCallback("", 1)
-				return &skeleton.PluginRegistrationWrapper{},
-					tt.newWrapperErr
+				return &skeleton.PluginRegistrationWrapper{}, tt.newWrapperErr
 			}
 
 			// Act

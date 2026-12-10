@@ -3358,7 +3358,6 @@ func TestHandleAdvisorResp(t *testing.T) {
 	flagSet := flag.NewFlagSet("test", flag.ExitOnError)
 	klog.InitFlags(flagSet)
 	_ = flagSet.Parse([]string{"--v", "6"})
-	defer klog.InitFlags(nil)
 
 	as := require.New(t)
 	cpuTopology, err := machine.GenerateDummyCPUTopology(16, 2, 4)
@@ -4354,6 +4353,7 @@ func TestNewAndStartDynamicPolicy(t *testing.T) {
 		GenericConfiguration: &generic.GenericConfiguration{},
 		AgentConfiguration: &configagent.AgentConfiguration{
 			GenericAgentConfiguration: &configagent.GenericAgentConfiguration{
+				BaseConfiguration:       &global.BaseConfiguration{},
 				QRMAdvisorConfiguration: &global.QRMAdvisorConfiguration{},
 				GenericQRMPluginConfiguration: &qrmconfig.GenericQRMPluginConfiguration{
 					StateDirectoryConfiguration: &statedirectory.StateDirectoryConfiguration{
@@ -6093,9 +6093,12 @@ func TestSwitchBetweenAPIs(t *testing.T) {
 				as := require.New(t)
 
 				getAdviceCalledChan := make(chan struct{})
+				getAdviceStartedChan := make(chan struct{})
+				var firstGetAdvice sync.Once
 				implementedGetAdviceCall := memoryAdvisorServer.
 					On("GetAdvice", mock.Anything, mock.Anything).
 					Run(func(args mock.Arguments) {
+						firstGetAdvice.Do(func() { close(getAdviceStartedChan) })
 						select {
 						case getAdviceCalledChan <- struct{}{}:
 						default:
@@ -6106,6 +6109,13 @@ func TestSwitchBetweenAPIs(t *testing.T) {
 				err := dynamicPolicy.Start()
 				as.NoError(err)
 				defer dynamicPolicy.Stop()
+
+				// Startup includes checkpoint socket readiness before the first RPC.
+				select {
+				case <-getAdviceStartedChan:
+				case <-time.After(10 * time.Second):
+					t.Fatalf("GetAdvice not started by plugin")
+				}
 
 				// Ensure GetAdvice is called periodically
 				for i := 0; i < 5; i++ {
