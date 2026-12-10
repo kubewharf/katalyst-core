@@ -193,7 +193,7 @@ require (
 
 replace (
 	github.com/cyphar/filepath-securejoin => github.com/cyphar/filepath-securejoin v0.4.1
-	github.com/kubewharf/katalyst-api => github.com/JustinChengLZ/katalyst-api v0.0.0-20261130041032-24451b9c4d03
+	github.com/kubewharf/katalyst-api => github.com/JustinChengLZ/katalyst-api v0.0.0-20261210125031-a8cd9959fb5c
 	github.com/opencontainers/runc => github.com/opencontainers/runc v1.2.5
 	github.com/opencontainers/selinux => github.com/opencontainers/selinux v1.11.1
 	k8s.io/api => k8s.io/api v0.35.9

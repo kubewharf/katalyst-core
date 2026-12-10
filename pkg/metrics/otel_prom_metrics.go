@@ -20,6 +20,8 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"sync"
+	"time"
 
 	prometheusclient "github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
@@ -27,6 +29,7 @@ import (
 	"go.opentelemetry.io/otel/exporters/prometheus"
 	"go.opentelemetry.io/otel/metric"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"k8s.io/klog/v2"
 
 	"github.com/kubewharf/katalyst-core/pkg/config/generic"
@@ -40,34 +43,97 @@ const (
 )
 
 type openTelemetryPrometheusMetricsEmitter struct {
-	provider *sdkmetric.MeterProvider
-	meter    metric.Meter
+	provider  *sdkmetric.MeterProvider
+	meter     metric.Meter
+	producer  *deltaMetricProducer
+	gcTimeout time.Duration
+	runOnce   sync.Once
+}
+
+// deltaMetricProducer supplies the application reader's observations to the
+// Prometheus exporter without maintaining a second cumulative aggregation.
+type deltaMetricProducer struct {
+	reader         *sdkmetric.ManualReader
+	mu             sync.Mutex
+	lastCollection time.Time
+}
+
+var _ sdkmetric.Producer = (*deltaMetricProducer)(nil)
+
+func rawMetricTemporality(kind sdkmetric.InstrumentKind) metricdata.Temporality {
+	if kind == sdkmetric.InstrumentKindGauge {
+		return metricdata.DeltaTemporality
+	}
+	return metricdata.CumulativeTemporality
+}
+
+func (p *deltaMetricProducer) Produce(ctx context.Context) ([]metricdata.ScopeMetrics, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var rm metricdata.ResourceMetrics
+	if err := p.reader.Collect(ctx, &rm); err != nil {
+		return nil, err
+	}
+	p.lastCollection = time.Now()
+	return rm.ScopeMetrics, nil
+}
+
+// Collect and discard pending Gauges if HTTP collection has been idle.
+// Counters remain cumulative; discarded observations are not replayed.
+func (p *deltaMetricProducer) collectIfIdle(ctx context.Context, cutoff time.Time) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.lastCollection.After(cutoff) {
+		return nil
+	}
+	var rm metricdata.ResourceMetrics
+	if err := p.reader.Collect(ctx, &rm); err != nil {
+		return err
+	}
+	p.lastCollection = time.Now()
+	return nil
 }
 
 var _ MetricEmitter = &openTelemetryPrometheusMetricsEmitter{}
 
 // NewOpenTelemetryPrometheusMetricsEmitter implement a MetricEmitter use open-telemetry sdk.
-func NewOpenTelemetryPrometheusMetricsEmitter(_ *generic.MetricsConfiguration, pathName PrometheusMetricPathName,
+func NewOpenTelemetryPrometheusMetricsEmitter(metricsConf *generic.MetricsConfiguration, pathName PrometheusMetricPathName,
 	mux *http.ServeMux,
 ) (MetricEmitter, error) {
+	if metricsConf == nil {
+		metricsConf = generic.NewMetricsConfiguration()
+	}
+	if metricsConf.EmitterPrometheusGCTimeout <= 0 {
+		return nil, fmt.Errorf("metrics require a positive GC timeout")
+	}
+	reader := sdkmetric.NewManualReader(sdkmetric.WithTemporalitySelector(rawMetricTemporality))
+	producer := &deltaMetricProducer{reader: reader, lastCollection: time.Now()}
 	registry := prometheusclient.NewRegistry()
 	exporter, err := prometheus.New(
 		prometheus.WithRegisterer(registry),
+		prometheus.WithProducer(producer),
+		// The exporter's reader forwards Producer data only. Do not create a
+		// cumulative copy of the application instruments in this pipeline.
+		prometheus.WithAggregationSelector(func(sdkmetric.InstrumentKind) sdkmetric.Aggregation {
+			return sdkmetric.AggregationDrop{}
+		}),
 		prometheus.WithoutCounterSuffixes(),
 		prometheus.WithoutScopeInfo(),
 		prometheus.WithoutTargetInfo(),
 	)
 	if err != nil {
+		_ = reader.Shutdown(context.Background())
 		return nil, fmt.Errorf("failed to initialize prometheus exporter: %w", err)
 	}
 
-	provider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(exporter))
-	mux.Handle(string(pathName), promhttp.HandlerFor(registry, promhttp.HandlerOpts{}))
-
+	provider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader), sdkmetric.WithReader(exporter))
 	p := &openTelemetryPrometheusMetricsEmitter{
-		provider: provider,
-		meter:    provider.Meter(""),
+		provider:  provider,
+		meter:     provider.Meter(""),
+		producer:  producer,
+		gcTimeout: metricsConf.EmitterPrometheusGCTimeout,
 	}
+	mux.Handle(string(pathName), promhttp.HandlerFor(registry, promhttp.HandlerOpts{}))
 
 	return p, nil
 }
@@ -93,7 +159,25 @@ func (p *openTelemetryPrometheusMetricsEmitter) WithTags(
 	return newMetricTagWrapper.WithTags(unit, commonTags...)
 }
 
-func (p *openTelemetryPrometheusMetricsEmitter) Run(_ context.Context) {}
+func (p *openTelemetryPrometheusMetricsEmitter) Run(ctx context.Context) {
+	p.runOnce.Do(func() {
+		go func() {
+			ticker := time.NewTicker(min(time.Minute, p.gcTimeout))
+			defer ticker.Stop()
+			defer func() { _ = p.provider.Shutdown(context.Background()) }()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					if err := p.producer.collectIfIdle(ctx, time.Now().Add(-p.gcTimeout)); err != nil {
+						klog.Warningf("collect idle metrics: %v", err)
+					}
+				}
+			}
+		}()
+	})
+}
 
 func (p *openTelemetryPrometheusMetricsEmitter) storeInt64(
 	key string, val int64, emitType MetricTypeName, tags map[string]string,
