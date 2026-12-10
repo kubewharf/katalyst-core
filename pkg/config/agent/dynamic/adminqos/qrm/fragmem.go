@@ -52,8 +52,8 @@ func validateTHPDefragPolicy(policy apiconfig.THPDefragPolicy) error {
 	}
 }
 
-// ParseVMCompactionProactiveness parses an optional startup target.
-// An empty value leaves the host value unchanged unless configured by AQC.
+// ParseVMCompactionProactiveness parses an optional configured target.
+// Nil removes the configured target; no target is synthesized.
 func ParseVMCompactionProactiveness(input string) (*int64, error) {
 	if input == "" {
 		return nil, nil
@@ -84,9 +84,8 @@ type FragMemConfiguration struct {
 	// THPDefragPolicy is applied when non-empty and EnableFragMem is true, independently of THP mode tuning.
 	// An empty policy leaves the host's current defrag policy unchanged.
 	THPDefragPolicy apiconfig.THPDefragPolicy
-	// VMCompactionProactiveness sets vm.compaction_proactiveness in [0, 100],
-	// independently of EnableFragMem. Nil preserves the host value;
-	// the actual value is reported regardless.
+	// VMCompactionProactiveness is the configured target without an active lease.
+	// An explicit zero is valid; nil leaves the host value unchanged.
 	VMCompactionProactiveness *int64
 }
 
