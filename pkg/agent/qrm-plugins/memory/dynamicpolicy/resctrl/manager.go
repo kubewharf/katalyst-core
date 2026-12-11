@@ -32,6 +32,7 @@ import (
 
 	qrmresctrlmanager "github.com/kubewharf/katalyst-core/pkg/agent/qrm-plugins/resctrl"
 	qrmresctrl "github.com/kubewharf/katalyst-core/pkg/config/agent/qrm/resctrl"
+	"github.com/kubewharf/katalyst-core/pkg/consts"
 	"github.com/kubewharf/katalyst-core/pkg/util/general"
 	resctrlutil "github.com/kubewharf/katalyst-core/pkg/util/resctrl"
 )
@@ -266,7 +267,9 @@ func (m *managerImpl) isFileEmpty(root, name string) bool {
 }
 
 func isClosDir(entry os.DirEntry) bool {
-	return entry.IsDir() && !sets.NewString("info", "mon_data", resctrlutil.MonGroupsDir).Has(entry.Name())
+	// NodeAction owns the Pod groups even when QRM disables RDT.
+	return entry.IsDir() && !strings.HasPrefix(entry.Name(), consts.RoleGroupPrefix) &&
+		!sets.NewString("info", "mon_data", resctrlutil.MonGroupsDir).Has(entry.Name())
 }
 
 func (m *managerImpl) createClosLocked(closID string) (string, error) {

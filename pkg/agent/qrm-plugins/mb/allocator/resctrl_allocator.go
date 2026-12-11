@@ -66,6 +66,9 @@ func (r *resctrlAllocator) getResctrlControlGroups() ([]string, error) {
 	for _, fileInfo := range fileInfos {
 		if fileInfo.IsDir() {
 			subFolder := fileInfo.Name()
+			if strings.HasPrefix(subFolder, consts.RoleGroupPrefix) {
+				continue
+			}
 			schemataFile := filepath.Join(consts.DefaultResctrlRootDir, subFolder, fileSchemata)
 			ok, _ := afero.Exists(r.fs, schemataFile)
 			if ok {
@@ -120,6 +123,9 @@ func (r *resctrlAllocator) Allocate(ctx context.Context, plan *plan.MBPlan) erro
 }
 
 func (r *resctrlAllocator) allocateGroupPlan(group string, ccdPlan plan.GroupCCDPlan) error {
+	if strings.HasPrefix(group, consts.RoleGroupPrefix) {
+		return nil // the role API is the only writer of this group's bandwidth
+	}
 	if err := validatePath(group); err != nil {
 		return errors.Wrap(err, fmt.Sprintf("invalid group name %q", group))
 	}

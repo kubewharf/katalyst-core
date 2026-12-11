@@ -433,6 +433,11 @@ func TestManagerImpl_ReconcileClosCleansInactivePodsAndStaleClos(t *testing.T) {
 	err = os.WriteFile(filepath.Join(tmpDir, "shared-empty", cpus), []byte(""), 0o644)
 	assert.NoError(t, err)
 
+	// An empty Pod group must survive until NodeAction releases its owner.
+	rolePath := filepath.Join(tmpDir, "katalyst-role.p1.group0")
+	require.NoError(t, os.Mkdir(rolePath, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(rolePath, tasks), nil, 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(rolePath, cpus), []byte("0"), 0o644))
 	activeUIDs := sets.NewString(activePod)
 	err = m.ReconcileClos(ClosReconcileState{ActivePodUIDs: activeUIDs})
 	assert.NoError(t, err)
@@ -445,6 +450,8 @@ func TestManagerImpl_ReconcileClosCleansInactivePodsAndStaleClos(t *testing.T) {
 	// Inactive should be gone
 	_, err = os.Stat(inactivePath)
 	assert.True(t, os.IsNotExist(err))
+
+	require.DirExists(t, rolePath)
 
 	// shared-empty should be gone
 	_, err = os.Stat(filepath.Join(tmpDir, "shared-empty"))
@@ -885,7 +892,8 @@ func TestManagerImpl_CreateAndReconcileClosInvalidateLifecycleTransitions(t *tes
 func TestManagerDisableRDTRemovesAllNonSkippedClos(t *testing.T) {
 	t.Parallel()
 	root := t.TempDir()
-	for _, closID := range []string{"dedicated", "external"} {
+	role := "katalyst-role.p1.group0"
+	for _, closID := range []string{"dedicated", "external", role} {
 		require.NoError(t, os.Mkdir(filepath.Join(root, closID), 0o755))
 	}
 	externalMonGroup := filepath.Join(root, "dedicated", resctrlutil.MonGroupsDir, resctrlutil.PodDirPrefix+"external-pod")
@@ -902,6 +910,7 @@ func TestManagerDisableRDTRemovesAllNonSkippedClos(t *testing.T) {
 
 	require.NoDirExists(t, filepath.Join(root, "dedicated"))
 	require.NoDirExists(t, filepath.Join(root, "external"))
+	require.DirExists(t, filepath.Join(root, role))
 	require.NoDirExists(t, externalMonGroup)
 }
 

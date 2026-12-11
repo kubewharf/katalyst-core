@@ -27,6 +27,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 
 	"github.com/kubewharf/katalyst-core/pkg/agent/qrm-plugins/mb/plan"
+	"github.com/kubewharf/katalyst-core/pkg/consts"
 	"github.com/kubewharf/katalyst-core/pkg/util/external/rdt"
 )
 
@@ -54,6 +55,20 @@ func (f *fakeRDTManager) RunClosResourceUpdate(_ string, update func() (bool, er
 func (f *fakeRDTManager) InvalidateClos(string) {}
 
 var _ rdt.RDTManager = &fakeRDTManager{}
+
+func TestRoleGroupSurvivesMBResetAndAllocate(t *testing.T) {
+	rdt := &fakeRDTManager{}
+	r := &resctrlAllocator{fs: afero.NewMemMapFs(), rdtManager: rdt}
+	group := consts.RoleGroupPrefix + "p1.group0"
+	require.NoError(t, afero.WriteFile(r.fs, consts.DefaultResctrlRootDir+"/"+group+"/schemata", []byte("MB:1=45\n"), 0o644))
+	resetPlan, err := r.getResetPlan(sets.NewInt(1))
+	require.NoError(t, err)
+	require.NotContains(t, resetPlan.MBGroups, group)
+	require.NoError(t, r.Reset(context.Background(), sets.NewInt(1)))
+	require.Contains(t, rdt.mbaCalls, "/")
+	require.NoError(t, r.Allocate(context.Background(), &plan.MBPlan{MBGroups: map[string]plan.GroupCCDPlan{group: {1: 4500}}}))
+	require.NotContains(t, rdt.mbaCalls, group)
+}
 
 func Test_isValidPath(t *testing.T) {
 	t.Parallel()

@@ -391,7 +391,8 @@ func (m *cpuListManager) resctrlCPUMaskWordCount() (int, error) {
 var reservedResctrlRootEntries = sets.NewString("info", "mon_data", resctrlutil.MonGroupsDir)
 
 func isClosDir(entry os.DirEntry) bool {
-	return entry.IsDir() && !reservedResctrlRootEntries.Has(entry.Name())
+	// This list also drives CAT resets; NodeAction owns its Pod groups.
+	return entry.IsDir() && !strings.HasPrefix(entry.Name(), consts.RoleGroupPrefix) && !reservedResctrlRootEntries.Has(entry.Name())
 }
 
 func formatCPUListMaskWords(words []uint32) string {

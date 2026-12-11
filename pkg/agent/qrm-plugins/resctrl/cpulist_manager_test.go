@@ -241,7 +241,7 @@ func (c *testClosResourceCoordinator) getClosMu(closID string) *sync.Mutex {
 func TestIsClosDirExcludesReservedRootEntries(t *testing.T) {
 	t.Parallel()
 	root := t.TempDir()
-	for _, name := range []string{"info", "mon_data", resctrlutil.MonGroupsDir, "clos0", "clos1"} {
+	for _, name := range []string{"info", "mon_data", resctrlutil.MonGroupsDir, "clos0", "clos1", "katalyst-role.p1.group0"} {
 		require.NoError(t, os.Mkdir(filepath.Join(root, name), 0o755))
 	}
 	require.NoError(t, os.WriteFile(filepath.Join(root, "a_regular_file"), nil, 0o644))
@@ -253,6 +253,7 @@ func TestIsClosDirExcludesReservedRootEntries(t *testing.T) {
 	for _, e := range entries {
 		got[e.Name()] = isClosDir(e)
 	}
+	require.False(t, got["katalyst-role.p1.group0"])
 	require.True(t, got["clos0"], "clos0 should be recognized as a CLOS dir")
 	require.True(t, got["clos1"], "clos1 should be recognized as a CLOS dir")
 	for _, reserved := range []string{"info", "mon_data", resctrlutil.MonGroupsDir} {
