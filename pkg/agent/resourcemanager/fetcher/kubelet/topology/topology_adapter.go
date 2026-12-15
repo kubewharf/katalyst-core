@@ -756,7 +756,7 @@ func (p *topologyAdapterImpl) getZoneAttributes(allocatableResources *podresv1.A
 
 	// generate the attributes of numa zone node
 	for numaNode := range p.numaSocketZoneNodeMap {
-		zoneAttributes[numaNode] = p.generateNumaNodeAttr(numaNode)
+		zoneAttributes[numaNode] = util.MergeAttributes(zoneAttributes[numaNode], p.generateNumaNodeAttr(numaNode))
 	}
 
 	// generate the attributes of cache group zone node.
