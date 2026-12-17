@@ -59,3 +59,13 @@ Node 5, zone   Normal
 	require.False(t, nodes[5].MinValid)
 	require.Equal(t, uint64(42), nodes[2].Free, "keep the existing nr_free_pages reading when both counters are present")
 }
+
+func TestNormalZoneLowValidity(t *testing.T) {
+	infos, err := parseNormalZoneInfo([]byte("Node 0, zone Normal\n  pages free 0\n  min 0\n  low 0\nNode 1, zone Normal\n  pages free 0\n  min 0\nNode 2, zone Normal\n  pages free 0\n  low invalid\n"))
+	require.NoError(t, err)
+	nodes := IndexNormalZoneInfoByNode(infos)
+	require.True(t, nodes[0].LowValid, "parsed zero is a valid raw watermark")
+	require.True(t, nodes[0].MinValid)
+	require.False(t, nodes[1].LowValid, "missing low")
+	require.False(t, nodes[2].LowValid, "malformed low")
+}

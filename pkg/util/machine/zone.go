@@ -36,6 +36,8 @@ type NormalZoneInfo struct {
 	// MinValid reports successful parsing of Min, including a valid zero.
 	// An unknown min watermark cannot establish free-below-min pressure.
 	MinValid bool
+	// LowValid distinguishes a parsed zero watermark from a missing value.
+	LowValid bool
 	// SlabReclaimable is nr_slab_reclaimable in pages for the entire NUMA node.
 	// It comes from the per-node stats in /proc/zoneinfo, not the Normal zone.
 	SlabReclaimable uint64
@@ -103,7 +105,8 @@ func parseNormalZoneInfo(zoneInfoData []byte) ([]NormalZoneInfo, error) {
 				min, err := strconv.ParseUint(parts[1], 10, 64)
 				zone.Min, zone.MinValid = min, err == nil
 			case "low":
-				zone.Low = StringToUint64(parts[1])
+				low, err := strconv.ParseUint(parts[1], 10, 64)
+				zone.Low, zone.LowValid = low, err == nil
 			case "high":
 				zone.High = StringToUint64(parts[1])
 			case "nr_zone_inactive_file":

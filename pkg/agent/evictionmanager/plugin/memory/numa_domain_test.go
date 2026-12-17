@@ -21,7 +21,6 @@ import (
 	"errors"
 	"fmt"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/require"
 	v1 "k8s.io/api/core/v1"
@@ -78,19 +77,19 @@ func TestNumaEvictionUsesSustainedPressureAndDomainAvailableMemory(t *testing.T)
 	}
 	p.metaServer.SetPodFetcher(fetcher)
 	sample := func(free uint64) numaZoneSample {
-		return numaZoneSample{Free: free, Min: 10, MinValid: true, Low: 100, FileInactive: 100}
+		return numaZoneSample{Free: free, Min: 10, MinValid: true, Low: 100, LowValid: true, FileInactive: 100}
 	}
 	check := func(free0, free1, free2, free3 uint64, calls, action0, action1 int) {
 		t.Helper()
-		p.snapshot = &numaZoneSnapshot{sampledAt: time.Now(), ok: true, samples: map[int]numaZoneSample{
+		setNumaTestSnapshot(p, map[int]numaZoneSample{
 			0: sample(free0), 1: sample(free1), 2: sample(free2), 3: sample(free3),
-		}}
+		})
 		resp, err := p.ThresholdMet(context.Background(), &pluginapi.GetThresholdMetRequest{})
 		require.NoError(t, err)
 		require.Equal(t, calls, fetcher.calls)
 		require.Zero(t, fetcher.strictReads, "domain evaluation must not force a kubelet refresh")
-		require.Equal(t, action0, p.numaActionMap[0])
-		require.Equal(t, action1, p.numaActionMap[1])
+		require.Equal(t, action0, p.state.plan.decisions[0].action)
+		require.Equal(t, action1, p.state.plan.decisions[1].action)
 		want := pluginapi.ThresholdMetType_NOT_MET
 		if action0 != actionNoop || action1 != actionNoop {
 			want = pluginapi.ThresholdMetType_HARD_MET
@@ -107,7 +106,7 @@ func TestNumaEvictionUsesSustainedPressureAndDomainAvailableMemory(t *testing.T)
 	fetcher.err = errors.New("inventory unavailable")
 	check(1, 30, 150, 150, 4, actionEviction, actionNoop)
 	cfg.NumaSafeAvailableEvictionGateEnabled = false
-	check(30, 30, 150, 150, 4, actionEviction, actionEviction)
+	check(30, 30, 150, 150, 4, actionNoop, actionNoop)
 }
 
 func TestNumaEvictionKeepsEmergencyIndependentOfLow(t *testing.T) {
@@ -121,12 +120,12 @@ func TestNumaEvictionKeepsEmergencyIndependentOfLow(t *testing.T) {
 	}{
 		{
 			name: "gate disabled with valid zero threshold", threshold: 0,
-			sample: numaZoneSample{Free: 100, Min: 10, MinValid: true, Low: 50},
+			sample: numaZoneSample{Free: 100, Min: 10, MinValid: true, Low: 50, LowValid: true},
 			want:   pluginapi.ThresholdMetType_NOT_MET,
 		},
 		{
 			name: "recovered watermarks with residual count", threshold: 1, initialCount: 5,
-			sample: numaZoneSample{Free: 100, Min: 10, MinValid: true, Low: 50},
+			sample: numaZoneSample{Free: 100, Min: 10, MinValid: true, Low: 50, LowValid: true},
 			want:   pluginapi.ThresholdMetType_NOT_MET,
 		},
 		{
@@ -144,21 +143,21 @@ func TestNumaEvictionKeepsEmergencyIndependentOfLow(t *testing.T) {
 			require.NoError(t, err)
 			p.memGuardPages, p.memGapPages, p.memLowReservePages = 0, 0, 0
 			for _, numaID := range p.metaServer.CPUDetails.NUMANodes().ToSliceNoSortInt() {
-				p.numaFreeBelowWatermarkTimesMap[numaID] = tc.initialCount
+				p.state.pressureCounts[numaID] = tc.initialCount
 			}
-			p.snapshot = &numaZoneSnapshot{sampledAt: time.Now(), ok: true, samples: map[int]numaZoneSample{
+			setNumaTestSnapshot(p, map[int]numaZoneSample{
 				0: tc.sample, 1: tc.sample, 2: tc.sample, 3: tc.sample,
-			}}
+			})
 			fetcher := &numaDomainTestFetcher{err: errors.New("unexpected inventory access")}
 			p.metaServer.SetPodFetcher(fetcher)
 			resp, err := p.ThresholdMet(context.Background(), nil)
 			require.NoError(t, err)
 			require.Equal(t, tc.want, resp.MetType)
 			hasAction := false
-			for _, action := range p.numaActionMap {
-				hasAction = hasAction || action != actionNoop
+			for _, decision := range p.state.plan.decisions {
+				hasAction = hasAction || decision.action != actionNoop
 			}
-			require.Equal(t, hasAction, p.isUnderNumaPressure, "pressure must reflect the final action map")
+			require.Equal(t, hasAction, p.state.hasAction(), "pressure must reflect the final action map")
 			require.Zero(t, fetcher.calls)
 		})
 	}
@@ -214,8 +213,11 @@ func TestNumaDomainUsesTargetLowAndStrictDiscountedLimit(t *testing.T) {
 		domainMissing bool
 		want          int
 	}{
-		{0, false, actionReclaimedEviction}, {0.5, false, actionNoop}, {1, false, actionNoop},
-		{0.25, false, actionReclaimedEviction}, {0, true, actionNoop},
+		{0, false, actionReclaimedEviction},
+		{0.5, false, actionNoop},
+		{1, false, actionNoop},
+		{0.25, false, actionReclaimedEviction},
+		{0, true, actionNoop},
 	} {
 		t.Run(fmt.Sprintf("factor=%g/missing=%t", tc.factor, tc.domainMissing), func(t *testing.T) {
 			p, err := makeNumaPressureEvictionPlugin(makeConf())
@@ -223,18 +225,19 @@ func TestNumaDomainUsesTargetLowAndStrictDiscountedLimit(t *testing.T) {
 			p.metaServer.SetPodFetcher(&pod.PodFetcherStub{PodList: []*v1.Pod{
 				domainTestPod(apiconsts.PodAnnotationQoSLevelDedicatedCores, "0,1"),
 			}})
-			p.numaActionMap[0] = actionReclaimedEviction
-			p.numaWatermarkSnapshotMap[0] = &numaWatermarkSnapshot{free: 40, min: 10, low: 100}
+			p.state.plan.decisions[0] = numaEvictionDecision{
+				action: actionReclaimedEviction, watermark: &numaWatermarkSnapshot{valid: true, free: 40, min: 10, low: 100},
+			}
 			samples := map[int]numaZoneSample{
-				0: {Free: 40, Low: 100, FileInactive: 100},
-				1: {Free: 100, Low: 25, SlabReclaimable: 20},
+				0: {Free: 40, Low: 100, LowValid: true, FileInactive: 100},
+				1: {Free: 100, Low: 25, LowValid: true, SlabReclaimable: 20},
 				// NUMAs 2 and 3 have no samples, but are outside the domain.
 			}
 			if tc.domainMissing {
 				delete(samples, 1)
 			}
 			p.applyNumaDomainGate(context.Background(), machine.NewCPUSet(0, 1, 2, 3), samples, tc.factor)
-			require.Equal(t, tc.want, p.numaActionMap[0])
+			require.Equal(t, tc.want, p.state.plan.decisions[0].action)
 		})
 	}
 }

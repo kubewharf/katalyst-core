@@ -274,8 +274,14 @@ func TestNumaSafeReclaimableFactor(t *testing.T) {
 		input *float64
 		want  float64
 	}{
-		{nil, 0.5}, {float64Ptr(0), 0}, {float64Ptr(0.25), 0.25}, {float64Ptr(1), 1},
-		{float64Ptr(-0.1), 0.5}, {float64Ptr(1.1), 0.5}, {float64Ptr(math.NaN()), 0.5}, {float64Ptr(math.Inf(1)), 0.5},
+		{nil, 0.5},
+		{float64Ptr(0), 0},
+		{float64Ptr(0.25), 0.25},
+		{float64Ptr(1), 1},
+		{float64Ptr(-0.1), 0.5},
+		{float64Ptr(1.1), 0.5},
+		{float64Ptr(math.NaN()), 0.5},
+		{float64Ptr(math.Inf(1)), 0.5},
 	} {
 		cfg := newMemoryPressureNumaSafeAvailableDynamicConfig(nil, nil, nil, nil)
 		mem := cfg.AdminQoSConfiguration.Spec.Config.EvictionConfig.MemoryPressureEvictionConfig

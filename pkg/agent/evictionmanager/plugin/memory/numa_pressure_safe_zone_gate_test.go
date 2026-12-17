@@ -553,7 +553,7 @@ func TestNumaMemoryPressurePlugin_SafeZoneGateStatelessDefault(t *testing.T) {
 	plugin.emitter = em
 
 	// No ThresholdMet ran: the snapshot map is empty (stateless after restart).
-	assert.Empty(t, plugin.numaWatermarkSnapshotMap)
+	assert.Empty(t, plugin.state.plan.decisions)
 
 	// Default dynamic config: disabled, zero ratio -> closed, no skip.
 	skip, reason := plugin.decideReclaimedMemorySafeZoneGate(safeZoneGateTestNumaID, nil, nil,
@@ -649,9 +649,10 @@ func TestNumaMemoryPressurePlugin_GetTopEvictionPods_SafeZoneGate(t *testing.T) 
 
 			// Set this case's action and watermark snapshot on the isolated plugin.
 			plugin.Lock()
-			plugin.isUnderNumaPressure = true
-			plugin.numaActionMap = map[int]int{safeZoneGateTestNumaID: tt.action}
-			plugin.numaWatermarkSnapshotMap = map[int]*numaWatermarkSnapshot{safeZoneGateTestNumaID: tt.snap}
+			plugin.state.plan.decisions = map[int]numaEvictionDecision{
+				safeZoneGateTestNumaID: {action: tt.action, watermark: tt.snap},
+			}
+			seedNumaTestPlan(plugin)
 			plugin.Unlock()
 
 			resp, err := plugin.GetTopEvictionPods(context.TODO(), &pluginapi.GetTopEvictionPodsRequest{
@@ -711,9 +712,10 @@ func TestNumaMemoryPressurePlugin_SafeZoneGateConcurrent(t *testing.T) {
 			defer wg.Done()
 			for j := 0; j < 10; j++ {
 				plugin.Lock()
-				plugin.isUnderNumaPressure = true
-				plugin.numaActionMap = map[int]int{safeZoneGateTestNumaID: actionReclaimedEviction}
-				plugin.numaWatermarkSnapshotMap = map[int]*numaWatermarkSnapshot{safeZoneGateTestNumaID: safeZoneGateSafeSnap}
+				plugin.state.plan.decisions = map[int]numaEvictionDecision{
+					safeZoneGateTestNumaID: {action: actionReclaimedEviction, watermark: safeZoneGateSafeSnap},
+				}
+				seedNumaTestPlan(plugin)
 				plugin.Unlock()
 
 				_, _ = plugin.GetTopEvictionPods(context.TODO(), &pluginapi.GetTopEvictionPodsRequest{

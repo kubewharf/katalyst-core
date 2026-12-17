@@ -56,6 +56,7 @@ func (f *scenarioSnapshotFetcher) GetNode(ctx context.Context) (*v1.Node, error)
 	n, _, err := f.GetNodeSnapshot(ctx)
 	return n, err
 }
+
 func (f *scenarioSnapshotFetcher) GetNodeSnapshot(ctx context.Context) (*v1.Node, time.Time, error) {
 	if f.called != nil {
 		f.called <- struct{}{}
@@ -66,6 +67,7 @@ func (f *scenarioSnapshotFetcher) GetNodeSnapshot(ctx context.Context) (*v1.Node
 	}
 	return f.node, f.observed, f.err
 }
+
 func scenarioProvider(t *testing.T) (*nodeMetricTags, *scenarioSnapshotFetcher, *clocktesting.FakeClock) {
 	t.Helper()
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
@@ -77,6 +79,7 @@ func scenarioProvider(t *testing.T) (*nodeMetricTags, *scenarioSnapshotFetcher, 
 	p.clock = fc
 	return p, f, fc
 }
+
 func TestNodeMetricTagsFreshnessAndChanges(t *testing.T) {
 	t.Parallel()
 	p, f, fc := scenarioProvider(t)
@@ -117,6 +120,7 @@ func TestNodeMetricTagsFreshnessAndChanges(t *testing.T) {
 	p.refresh(context.Background())
 	require.Equal(t, "C", metricTagsToMap(p.snapshot())["node_scenario"])
 }
+
 func TestNodeMetricTagsRejectInvalidObservation(t *testing.T) {
 	t.Parallel()
 	p, f, fc := scenarioProvider(t)
@@ -137,6 +141,7 @@ func TestNodeMetricTagsRejectInvalidObservation(t *testing.T) {
 	p.refresh(context.Background())
 	require.Equal(t, "A", metricTagsToMap(p.snapshot())["node_scenario"])
 }
+
 func TestNodeMetricTagsCancelBlockedFetchAndNoIOOnRead(t *testing.T) {
 	t.Parallel()
 	p, f, _ := scenarioProvider(t)
@@ -255,6 +260,7 @@ func (e *scenarioEmitter) StoreInt64(k string, _ int64, _ metrics.MetricTypeName
 	e.records = append(e.records, scenarioMetric{k, metricTagsToMap(tags)})
 	return nil
 }
+
 func (e *scenarioEmitter) StoreFloat64(string, float64, metrics.MetricTypeName, ...metrics.MetricTag) error {
 	return nil
 }
@@ -308,6 +314,7 @@ func TestVictimNodeMetricBatchFrozenThroughSync(t *testing.T) {
 	}
 	require.Equal(t, 1, count)
 }
+
 func TestVictimNodeMetricAllDryRunPaths(t *testing.T) {
 	t.Parallel()
 	conf := config.NewConfiguration()

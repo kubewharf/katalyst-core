@@ -882,3 +882,68 @@ func TestMetricsPodToEvictAddsPodMetricAnnotations(t *testing.T) {
 	assert.Equal(t, apiconsts.PodSaleModeSpot, tagMap["pod_anno_"+apiconsts.PodAnnotationSaleModeKey])
 	assert.Equal(t, UserUnknown, tagMap["pod_anno_missing.annotation"])
 }
+
+// This fixture verifies the manager contract that NUMA plans rely on: selection
+// consumes a successful threshold from this round, never the previous one.
+type roundContractEndpoint struct {
+	pluginSkeleton
+	calls        []string
+	met          bool
+	thresholdErr error
+	victim       *v1.Pod
+}
+
+func (p *roundContractEndpoint) GetEvictPods(context.Context, *pluginapi.GetEvictPodsRequest) (*pluginapi.GetEvictPodsResponse, error) {
+	p.calls = append(p.calls, "get")
+	return &pluginapi.GetEvictPodsResponse{}, nil
+}
+
+func (p *roundContractEndpoint) ThresholdMet(context.Context, *pluginapi.GetThresholdMetRequest) (*pluginapi.ThresholdMetResponse, error) {
+	p.calls = append(p.calls, "threshold")
+	if p.thresholdErr != nil {
+		return nil, p.thresholdErr
+	}
+	met := pluginapi.ThresholdMetType_NOT_MET
+	if p.met {
+		met = pluginapi.ThresholdMetType_HARD_MET
+	}
+	return &pluginapi.ThresholdMetResponse{MetType: met}, nil
+}
+
+func (p *roundContractEndpoint) GetTopEvictionPods(context.Context, *pluginapi.GetTopEvictionPodsRequest) (*pluginapi.GetTopEvictionPodsResponse, error) {
+	p.calls = append(p.calls, "top")
+	return &pluginapi.GetTopEvictionPodsResponse{TargetPods: []*v1.Pod{p.victim}}, nil
+}
+
+func TestEvictionManagerUsesCurrentRoundThreshold(t *testing.T) {
+	for _, dryRun := range []bool{false, true} {
+		t.Run(fmt.Sprintf("dryRun=%t", dryRun), func(t *testing.T) {
+			mgr := makeEvictionManager(t)
+			ep := &roundContractEndpoint{met: true, victim: pods[0]}
+			mgr.endpoints = map[string]endpointpkg.Endpoint{"round-contract": ep}
+			if dryRun {
+				mgr.conf.GetDynamicConfiguration().DryRun = []string{"round-contract"}
+			}
+			collector, err := mgr.collectEvictionResult(context.Background(), pods)
+			assert.NoError(t, err)
+			assert.Equal(t, []string{"get", "threshold", "top"}, ep.calls)
+			assert.Equal(t, !dryRun, len(collector.getForceEvictPods()) > 0)
+			for _, failed := range []bool{false, true} {
+				ep.calls = nil
+				ep.met = false
+				if failed {
+					ep.thresholdErr = fmt.Errorf("threshold unavailable")
+				}
+				collector, err = mgr.collectEvictionResult(context.Background(), pods)
+				if failed {
+					assert.Error(t, err)
+				} else {
+					assert.NoError(t, err)
+				}
+				assert.Equal(t, []string{"get", "threshold"}, ep.calls)
+				assert.Empty(t, collector.getForceEvictPods())
+				assert.Empty(t, mgr.thresholdsFirstObservedAt, "old threshold must not survive recovery or failure")
+			}
+		})
+	}
+}

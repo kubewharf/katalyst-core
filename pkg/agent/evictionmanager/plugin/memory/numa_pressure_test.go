@@ -109,13 +109,13 @@ func TestNumaMemoryPressurePlugin_ThresholdMet(t *testing.T) {
 	}
 
 	tests := []struct {
-		name                    string
-		numaFree                map[int]float64
-		wantMetType             pluginapi.ThresholdMetType
-		wantEvictionScope       string
-		wantCondition           *pluginapi.Condition
-		wantIsUnderNumaPressure bool
-		wantNumaAction          map[int]int
+		name              string
+		numaFree          map[int]float64
+		wantMetType       pluginapi.ThresholdMetType
+		wantEvictionScope string
+		wantCondition     *pluginapi.Condition
+		wantUnderPressure bool
+		wantNumaAction    map[int]int
 	}{
 		{
 			name: "numa0 above watermark, numa1 above watermark",
@@ -123,10 +123,10 @@ func TestNumaMemoryPressurePlugin_ThresholdMet(t *testing.T) {
 				0: 20 * 1024 * 1024 * 1024,
 				1: 25 * 1024 * 1024 * 1024,
 			},
-			wantMetType:             pluginapi.ThresholdMetType_NOT_MET,
-			wantEvictionScope:       "",
-			wantCondition:           nil,
-			wantIsUnderNumaPressure: false,
+			wantMetType:       pluginapi.ThresholdMetType_NOT_MET,
+			wantEvictionScope: "",
+			wantCondition:     nil,
+			wantUnderPressure: false,
 			wantNumaAction: map[int]int{
 				0: actionNoop,
 				1: actionNoop,
@@ -140,10 +140,10 @@ func TestNumaMemoryPressurePlugin_ThresholdMet(t *testing.T) {
 				0: 1 * 1024 * 1024 * 1024,
 				1: 2 * 1024 * 1024 * 1024,
 			},
-			wantMetType:             pluginapi.ThresholdMetType_NOT_MET,
-			wantEvictionScope:       "",
-			wantCondition:           nil,
-			wantIsUnderNumaPressure: false,
+			wantMetType:       pluginapi.ThresholdMetType_NOT_MET,
+			wantEvictionScope: "",
+			wantCondition:     nil,
+			wantUnderPressure: false,
 			wantNumaAction: map[int]int{
 				0: actionNoop,
 				1: actionNoop,
@@ -157,10 +157,10 @@ func TestNumaMemoryPressurePlugin_ThresholdMet(t *testing.T) {
 				0: 1 * 1024 * 1024 * 1024,
 				1: 2 * 1024 * 1024 * 1024,
 			},
-			wantMetType:             pluginapi.ThresholdMetType_HARD_MET,
-			wantEvictionScope:       EvictionScopeNumaMemory,
-			wantCondition:           nil,
-			wantIsUnderNumaPressure: true,
+			wantMetType:       pluginapi.ThresholdMetType_HARD_MET,
+			wantEvictionScope: EvictionScopeNumaMemory,
+			wantCondition:     nil,
+			wantUnderPressure: true,
 			wantNumaAction: map[int]int{
 				0: actionReclaimedEviction,
 				1: actionReclaimedEviction,
@@ -174,10 +174,10 @@ func TestNumaMemoryPressurePlugin_ThresholdMet(t *testing.T) {
 				0: 1 * 1024 * 1024 * 1024,
 				1: 10 * 1024 * 1024 * 1024,
 			},
-			wantMetType:             pluginapi.ThresholdMetType_HARD_MET,
-			wantEvictionScope:       EvictionScopeNumaMemory,
-			wantCondition:           nil,
-			wantIsUnderNumaPressure: true,
+			wantMetType:       pluginapi.ThresholdMetType_HARD_MET,
+			wantEvictionScope: EvictionScopeNumaMemory,
+			wantCondition:     nil,
+			wantUnderPressure: true,
 			wantNumaAction: map[int]int{
 				0: actionEviction,
 				1: actionNoop,
@@ -191,10 +191,10 @@ func TestNumaMemoryPressurePlugin_ThresholdMet(t *testing.T) {
 				0: 1 * 1024 * 1024 * 1024,
 				1: 2 * 1024 * 1024 * 1024,
 			},
-			wantMetType:             pluginapi.ThresholdMetType_HARD_MET,
-			wantEvictionScope:       EvictionScopeNumaMemory,
-			wantCondition:           nil,
-			wantIsUnderNumaPressure: true,
+			wantMetType:       pluginapi.ThresholdMetType_HARD_MET,
+			wantEvictionScope: EvictionScopeNumaMemory,
+			wantCondition:     nil,
+			wantUnderPressure: true,
 			wantNumaAction: map[int]int{
 				0: actionEviction,
 				1: actionReclaimedEviction,
@@ -208,10 +208,10 @@ func TestNumaMemoryPressurePlugin_ThresholdMet(t *testing.T) {
 				0: 1 * 1024 * 1024 * 1024,
 				1: 2 * 1024 * 1024 * 1024,
 			},
-			wantMetType:             pluginapi.ThresholdMetType_HARD_MET,
-			wantEvictionScope:       EvictionScopeNumaMemory,
-			wantCondition:           nil,
-			wantIsUnderNumaPressure: true,
+			wantMetType:       pluginapi.ThresholdMetType_HARD_MET,
+			wantEvictionScope: EvictionScopeNumaMemory,
+			wantCondition:     nil,
+			wantUnderPressure: true,
 			wantNumaAction: map[int]int{
 				0: actionEviction,
 				1: actionEviction,
@@ -225,10 +225,10 @@ func TestNumaMemoryPressurePlugin_ThresholdMet(t *testing.T) {
 				0: 10 * 1024 * 1024 * 1024,
 				1: 2 * 1024 * 1024 * 1024,
 			},
-			wantMetType:             pluginapi.ThresholdMetType_HARD_MET,
-			wantEvictionScope:       EvictionScopeNumaMemory,
-			wantCondition:           nil,
-			wantIsUnderNumaPressure: true,
+			wantMetType:       pluginapi.ThresholdMetType_HARD_MET,
+			wantEvictionScope: EvictionScopeNumaMemory,
+			wantCondition:     nil,
+			wantUnderPressure: true,
 			wantNumaAction: map[int]int{
 				0: actionNoop,
 				1: actionEviction,
@@ -254,8 +254,10 @@ func TestNumaMemoryPressurePlugin_ThresholdMet(t *testing.T) {
 			assert.Equal(t, tt.wantCondition, metResp.Condition)
 		}
 
-		assert.Equal(t, tt.wantIsUnderNumaPressure, plugin.isUnderNumaPressure)
-		assert.Equal(t, tt.wantNumaAction, plugin.numaActionMap)
+		assert.Equal(t, tt.wantUnderPressure, plugin.state.hasAction())
+		for numaID, action := range tt.wantNumaAction {
+			assert.Equal(t, action, plugin.state.plan.decisions[numaID].action)
+		}
 	}
 }
 
@@ -332,76 +334,69 @@ func TestNumaMemoryPressurePlugin_GetTopEvictionPods(t *testing.T) {
 	}
 
 	tests := []struct {
-		name                string
-		isUnderNumaPressure bool
-		numaAction          map[int]int
-		wantEvictPodSet     sets.String
+		name            string
+		decisions       map[int]numaEvictionDecision
+		wantEvictPodSet sets.String
 	}{
 		{
-			isUnderNumaPressure: false,
-			numaAction: map[int]int{
-				0: actionNoop,
-				1: actionNoop,
-				2: actionNoop,
-				3: actionNoop,
+			decisions: map[int]numaEvictionDecision{
+				0: {action: actionNoop, watermark: &numaWatermarkSnapshot{valid: true}},
+				1: {action: actionNoop, watermark: &numaWatermarkSnapshot{valid: true}},
+				2: {action: actionNoop, watermark: &numaWatermarkSnapshot{valid: true}},
+				3: {action: actionNoop, watermark: &numaWatermarkSnapshot{valid: true}},
 			},
 			wantEvictPodSet: sets.String{},
 		},
 		{
-			isUnderNumaPressure: true,
-			numaAction: map[int]int{
-				0: actionEviction,
-				1: actionNoop,
-				2: actionNoop,
-				3: actionNoop,
+			decisions: map[int]numaEvictionDecision{
+				0: {action: actionEviction, watermark: &numaWatermarkSnapshot{valid: true}},
+				1: {action: actionNoop, watermark: &numaWatermarkSnapshot{valid: true}},
+				2: {action: actionNoop, watermark: &numaWatermarkSnapshot{valid: true}},
+				3: {action: actionNoop, watermark: &numaWatermarkSnapshot{valid: true}},
 			},
 			wantEvictPodSet: sets.NewString("pod-2"),
 		},
 		{
-			isUnderNumaPressure: true,
-			numaAction: map[int]int{
-				0: actionNoop,
-				1: actionReclaimedEviction,
-				2: actionNoop,
-				3: actionNoop,
+			decisions: map[int]numaEvictionDecision{
+				0: {action: actionNoop, watermark: &numaWatermarkSnapshot{valid: true}},
+				1: {action: actionReclaimedEviction, watermark: &numaWatermarkSnapshot{valid: true}},
+				2: {action: actionNoop, watermark: &numaWatermarkSnapshot{valid: true}},
+				3: {action: actionNoop, watermark: &numaWatermarkSnapshot{valid: true}},
 			},
 			wantEvictPodSet: sets.NewString("pod-1"),
 		},
 		{
-			isUnderNumaPressure: true,
-			numaAction: map[int]int{
-				0: actionReclaimedEviction,
-				1: actionReclaimedEviction,
-				2: actionNoop,
-				3: actionNoop,
+			decisions: map[int]numaEvictionDecision{
+				0: {action: actionReclaimedEviction, watermark: &numaWatermarkSnapshot{valid: true}},
+				1: {action: actionReclaimedEviction, watermark: &numaWatermarkSnapshot{valid: true}},
+				2: {action: actionNoop, watermark: &numaWatermarkSnapshot{valid: true}},
+				3: {action: actionNoop, watermark: &numaWatermarkSnapshot{valid: true}},
 			},
 			wantEvictPodSet: sets.NewString("pod-1", "pod-2"),
 		},
 		{
-			isUnderNumaPressure: true,
-			numaAction: map[int]int{
-				0: actionEviction,
-				1: actionEviction,
-				2: actionNoop,
-				3: actionNoop,
+			decisions: map[int]numaEvictionDecision{
+				0: {action: actionEviction, watermark: &numaWatermarkSnapshot{valid: true}},
+				1: {action: actionEviction, watermark: &numaWatermarkSnapshot{valid: true}},
+				2: {action: actionNoop, watermark: &numaWatermarkSnapshot{valid: true}},
+				3: {action: actionNoop, watermark: &numaWatermarkSnapshot{valid: true}},
 			},
 			wantEvictPodSet: sets.NewString("pod-1", "pod-2"),
 		},
 		{
-			isUnderNumaPressure: true,
-			numaAction: map[int]int{
-				0: actionNoop,
-				1: actionNoop,
-				2: actionEviction,
-				3: actionEviction,
+			decisions: map[int]numaEvictionDecision{
+				0: {action: actionNoop, watermark: &numaWatermarkSnapshot{valid: true}},
+				1: {action: actionNoop, watermark: &numaWatermarkSnapshot{valid: true}},
+				2: {action: actionEviction, watermark: &numaWatermarkSnapshot{valid: true}},
+				3: {action: actionEviction, watermark: &numaWatermarkSnapshot{valid: true}},
 			},
 			wantEvictPodSet: sets.NewString(),
 		},
 	}
 
 	for _, tt := range tests {
-		plugin.isUnderNumaPressure = tt.isUnderNumaPressure
-		plugin.numaActionMap = tt.numaAction
+		plugin.state.plan.decisions = tt.decisions
+		seedNumaTestPlan(plugin)
 		resp, err := plugin.GetTopEvictionPods(context.TODO(), &pluginapi.GetTopEvictionPodsRequest{
 			ActivePods:    bePods,
 			TopN:          1,

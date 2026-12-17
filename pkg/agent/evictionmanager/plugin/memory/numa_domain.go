@@ -101,8 +101,8 @@ func numaDomainPages(domain machine.CPUSet, samples map[int]numaZoneSample) (fre
 		return 0, 0, false
 	}
 	for _, numaID := range domain.ToSliceNoSortInt() {
-		sample := samples[numaID]
-		if sample.Low == 0 {
+		sample, present := samples[numaID]
+		if !present || !sample.LowValid {
 			return 0, 0, false
 		}
 		free += sample.Free
@@ -113,9 +113,9 @@ func numaDomainPages(domain machine.CPUSet, samples map[int]numaZoneSample) (fre
 
 func (n *NumaMemoryPressurePlugin) applyNumaDomainGate(ctx context.Context, nodes machine.CPUSet, samples map[int]numaZoneSample, factor float64) {
 	var candidates []int
-	for numaID, action := range n.numaActionMap {
-		snapshot := n.numaWatermarkSnapshotMap[numaID]
-		if action != actionNoop && snapshot.free >= snapshot.min {
+	for numaID, decision := range n.state.plan.decisions {
+		snapshot := decision.watermark
+		if decision.action != actionNoop && snapshot.free >= snapshot.min {
 			candidates = append(candidates, numaID)
 		}
 	}
@@ -138,8 +138,8 @@ func (n *NumaMemoryPressurePlugin) applyNumaDomainGate(ctx context.Context, node
 	if err != nil {
 		general.Warningf("cannot evaluate NUMA domain available memory: %v", err)
 	}
-
 	for _, numaID := range candidates {
+		decision := n.state.plan.decisions[numaID]
 		reason := unavailableReason
 		domain := domains[numaID]
 		if reason == "" {
@@ -149,7 +149,7 @@ func (n *NumaMemoryPressurePlugin) applyNumaDomainGate(ctx context.Context, node
 			} else {
 				available := float64(free) + factor*float64(reclaimable)
 				// Use the pressured NUMA's effective low for the entire domain.
-				low := float64(domain.Size()) * float64(n.numaWatermarkSnapshotMap[numaID].low)
+				low := float64(domain.Size()) * float64(decision.watermark.low)
 				reason = numaDomainReasonSufficientAvailableMemory
 				if available < low {
 					reason = numaDomainReasonInsufficientAvailableMemory
@@ -161,7 +161,9 @@ func (n *NumaMemoryPressurePlugin) applyNumaDomainGate(ctx context.Context, node
 			}
 		}
 		if reason != numaDomainReasonInsufficientAvailableMemory {
-			n.numaActionMap[numaID] = actionNoop
+			// Finalize this detection before publication. Suppressing an action
+			// does not erase sustained local pressure counts or create a new round.
+			delete(n.state.plan.decisions, numaID)
 		}
 		_ = n.emitter.StoreInt64(numaDomainResultMetric, 1, metrics.MetricTypeNameCount,
 			metrics.MetricTag{Key: metricsTagKeyNumaID, Val: strconv.Itoa(numaID)},

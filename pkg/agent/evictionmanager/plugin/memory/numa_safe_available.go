@@ -17,110 +17,147 @@ limitations under the License.
 package memory
 
 import (
+	"context"
+	"sync"
 	"time"
 
+	"github.com/kubewharf/katalyst-core/pkg/util/general"
 	"github.com/kubewharf/katalyst-core/pkg/util/machine"
 )
 
-// numaZoneSample is one immutable read of a NUMA node's Normal zone. Values are
-// in pages, matching /proc/zoneinfo.
+type numaZoneSampler struct {
+	readMutex      sync.Mutex
+	snapshotMutex  sync.RWMutex
+	latestSnapshot *numaZoneSnapshot
+	reader         func() []machine.NormalZoneInfo
+}
+
+func (s *numaZoneSampler) latest() *numaZoneSnapshot {
+	s.snapshotMutex.RLock()
+	defer s.snapshotMutex.RUnlock()
+	return s.latestSnapshot
+}
+
+func (s *numaZoneSampler) clear() {
+	s.snapshotMutex.Lock()
+	defer s.snapshotMutex.Unlock()
+	s.latestSnapshot = nil
+}
+
+// Values are pages, matching the Normal zone in /proc/zoneinfo. Validity bits
+// distinguish a parsed zero watermark from an unavailable value.
 type numaZoneSample struct {
-	Free uint64
-	Min  uint64
-	// MinValid preserves whether Min was parsed successfully, including zero.
+	Free            uint64
+	Min             uint64
 	MinValid        bool
 	Low             uint64
+	LowValid        bool
 	FileInactive    uint64
 	SlabReclaimable uint64
 }
 
-// numaZoneSnapshot is published by the sampler and never mutated afterwards.
+// Samples are immutable after publication. They are inputs to ThresholdMet,
+// not live authorization for an already finalized eviction plan.
 type numaZoneSnapshot struct {
-	sampledAt time.Time
+	startedAt time.Time
 	ok        bool
 	samples   map[int]numaZoneSample
 }
 
-// sampleNumaZoneInfo reads /proc/zoneinfo once and publishes a new snapshot.
-// Only the sampler performs this I/O in steady state; the decision path reuses
-// the published snapshot so a burst can be observed between two sync rounds.
-func (n *NumaMemoryPressurePlugin) sampleNumaZoneInfo() {
-	infos := machine.GetNormalZoneInfo(hostZoneInfoFile)
-	byNode := machine.IndexNormalZoneInfoByNode(infos)
+func (s *numaZoneSnapshot) fresh(period time.Duration) bool {
+	return s != nil && s.ok && s.withinWindow(period)
+}
 
+func (s *numaZoneSnapshot) withinWindow(period time.Duration) bool {
+	// Age from read start: completing a slow read must not make old input fresh.
+	return s != nil && !s.startedAt.IsZero() && time.Since(s.startedAt) < 2*period
+}
+
+// Background sampling and synchronous cache refresh share the complete read /
+// publish lock, so a slow earlier read cannot overwrite a newer publication.
+func (s *numaZoneSampler) read(ctx context.Context) {
+	s.readMutex.Lock()
+	defer s.readMutex.Unlock()
+	if ctx.Err() != nil {
+		return
+	}
+	startedAt := time.Now()
+	reader := s.reader
+	if reader == nil {
+		reader = func() []machine.NormalZoneInfo { return machine.GetNormalZoneInfo(hostZoneInfoFile) }
+	}
+	byNode := machine.IndexNormalZoneInfoByNode(reader())
 	samples := make(map[int]numaZoneSample, len(byNode))
 	for numaID, info := range byNode {
 		if !info.FreeValid {
 			continue
 		}
 		samples[numaID] = numaZoneSample{
-			Free:            info.Free,
-			Min:             info.Min,
-			MinValid:        info.MinValid,
-			Low:             info.Low,
-			FileInactive:    info.FileInactive,
-			SlabReclaimable: info.SlabReclaimable,
+			Free: info.Free, Min: info.Min, MinValid: info.MinValid,
+			Low: info.Low, LowValid: info.LowValid,
+			FileInactive: info.FileInactive, SlabReclaimable: info.SlabReclaimable,
 		}
 	}
-
-	n.snapshotMutex.Lock()
-	n.snapshot = &numaZoneSnapshot{sampledAt: time.Now(), ok: len(samples) > 0, samples: samples}
-	n.snapshotMutex.Unlock()
-}
-
-// currentNumaSamples returns the newest samples, sampling synchronously when no
-// fresh snapshot is available.
-func (n *NumaMemoryPressurePlugin) currentNumaSamples() map[int]numaZoneSample {
-	n.snapshotMutex.RLock()
-	snapshot := n.snapshot
-	n.snapshotMutex.RUnlock()
-
-	if snapshot != nil && snapshot.ok && time.Since(snapshot.sampledAt) < 2*n.samplePeriod() {
-		return snapshot.samples
+	snapshot := &numaZoneSnapshot{startedAt: startedAt, ok: len(samples) > 0, samples: samples}
+	s.snapshotMutex.Lock()
+	if ctx.Err() == nil {
+		s.latestSnapshot = snapshot
 	}
-
-	n.sampleNumaZoneInfo()
-
-	n.snapshotMutex.RLock()
-	defer n.snapshotMutex.RUnlock()
-	return n.snapshot.samples
+	s.snapshotMutex.Unlock()
 }
 
-// samplePeriod returns the sampling period the sampler should use next. The fast
-// period applies while any NUMA node is reported as under pressure.
+// Requires the plugin Mutex. Counts advance per eviction-manager detection,
+// not per background sample; a still-fresh cached sample may serve several rounds.
+func (n *NumaMemoryPressurePlugin) currentNumaSnapshot(period time.Duration) *numaZoneSnapshot {
+	if snapshot := n.sampler.latest(); snapshot.fresh(period) {
+		return snapshot
+	}
+	ctx := context.Background()
+	if n.lifecycle.run != nil {
+		ctx = n.lifecycle.run.ctx
+	}
+	n.sampler.read(ctx)
+	if snapshot := n.sampler.latest(); snapshot != nil {
+		return snapshot
+	}
+	return &numaZoneSnapshot{}
+}
+
+// Requires the plugin Mutex. Cadence follows the last finalized action set;
+// changing cadence does not shorten the lifetime of that round's decisions.
 func (n *NumaMemoryPressurePlugin) samplePeriod() time.Duration {
 	conf := n.dynamicConfig.GetDynamicConfiguration()
-	normal := conf.NumaSafeAvailableNormalSamplePeriod
-	fast := conf.NumaSafeAvailableFastSamplePeriod
-
-	n.pressureMutex.RLock()
-	underPressure := n.isUnderNumaPressure
-	n.pressureMutex.RUnlock()
-
-	if underPressure && fast > 0 {
-		return fast
+	if n.state.hasAction() && conf.NumaSafeAvailableFastSamplePeriod > 0 {
+		return conf.NumaSafeAvailableFastSamplePeriod
 	}
-	if normal > 0 {
-		return normal
+	if conf.NumaSafeAvailableNormalSamplePeriod > 0 {
+		return conf.NumaSafeAvailableNormalSamplePeriod
 	}
 	return time.Second
 }
 
-// runNumaSampler samples zoneinfo continuously until the plugin is stopped.
-func (n *NumaMemoryPressurePlugin) runNumaSampler() {
-	for {
-		if n.IsStopped() {
-			return
+func (n *NumaMemoryPressurePlugin) runNumaSampler(ctx context.Context) {
+	for ctx.Err() == nil {
+		n.Lock()
+		enabled := n.dynamicConfig.GetDynamicConfiguration().EnableNumaLevelEviction
+		idle := n.state.delegated || !enabled
+		period := n.samplePeriod()
+		n.Unlock()
+		if !idle {
+			n.sampler.read(ctx)
 		}
-
-		n.sampleNumaZoneInfo()
-		time.Sleep(n.samplePeriod())
+		// Detection owns health for the active path, including metrics fallback.
+		// An intentionally skipped detector is healthy without a Core driver call.
+		// The sampler never clears counts or edits the current round's plan.
+		if idle && ctx.Err() == nil {
+			_ = general.UpdateHealthzStateByError(n.Name(), nil)
+		}
+		timer := time.NewTimer(period)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
 	}
-}
-
-// setUnderPressure records whether any NUMA node is currently under pressure.
-func (n *NumaMemoryPressurePlugin) setUnderPressure(underPressure bool) {
-	n.pressureMutex.Lock()
-	defer n.pressureMutex.Unlock()
-	n.isUnderNumaPressure = underPressure
 }
