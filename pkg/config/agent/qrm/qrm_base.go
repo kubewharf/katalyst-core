@@ -29,6 +29,9 @@ type GenericQRMPluginConfiguration struct {
 	UseKubeletReservedConfig bool
 	// PodAnnotationKeptKeys indicates pod annotation keys will be kept in qrm state
 	PodAnnotationKeptKeys []string
+	// ResourceDeclarationAnnotationKey identifies the pod resource declaration used by QRM plugins.
+	// An empty key disables declaration-based processing.
+	ResourceDeclarationAnnotationKey string
 	// PodLabelKeptKeys indicates pod label keys will be kept in qrm state
 	PodLabelKeptKeys []string
 	// MainContainerAnnotationKey the annotation key indicates the name of main container

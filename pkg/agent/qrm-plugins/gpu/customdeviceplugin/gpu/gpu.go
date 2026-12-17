@@ -18,6 +18,7 @@ package gpu
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 
 	v1 "k8s.io/api/core/v1"
@@ -30,7 +31,9 @@ import (
 	gpuconsts "github.com/kubewharf/katalyst-core/pkg/agent/qrm-plugins/gpu/consts"
 	"github.com/kubewharf/katalyst-core/pkg/agent/qrm-plugins/gpu/customdeviceplugin"
 	"github.com/kubewharf/katalyst-core/pkg/agent/qrm-plugins/gpu/state"
+	"github.com/kubewharf/katalyst-core/pkg/agent/qrm-plugins/gpu/strategy/allocate"
 	"github.com/kubewharf/katalyst-core/pkg/agent/qrm-plugins/gpu/strategy/allocate/manager"
+	"github.com/kubewharf/katalyst-core/pkg/agent/qrm-plugins/gpu/strategy/allocate/strategies/accompanyresource"
 	gpuutil "github.com/kubewharf/katalyst-core/pkg/agent/qrm-plugins/gpu/util"
 	qrmutil "github.com/kubewharf/katalyst-core/pkg/agent/qrm-plugins/util"
 	"github.com/kubewharf/katalyst-core/pkg/util/general"
@@ -180,7 +183,12 @@ func (p *GPUDevicePlugin) GetAssociatedDeviceTopologyHints(
 			return nil, fmt.Errorf("failed to get gpu topology: %w", err)
 		}
 
-		hints = p.generateDeviceTopologyHints(targetDeviceReq, gpuTopology, resReq, qosLevel)
+		// Build the NUMA cache once and reuse it across this request's hint masks.
+		transformer, err := p.newHintTransformer(resReq, req.DeviceName)
+		if err != nil {
+			return nil, err
+		}
+		hints = p.generateDeviceTopologyHints(targetDeviceReq, gpuTopology, resReq, qosLevel, transformer)
 	}
 
 	if len(hints) == 0 {
@@ -188,6 +196,47 @@ func (p *GPUDevicePlugin) GetAssociatedDeviceTopologyHints(
 	}
 
 	return p.buildAssociatedDeviceHintsResponse(req, hints), nil
+}
+
+// newHintTransformer enables same-NUMA RDMA ownership checks only for shared accompany requests.
+func (p *GPUDevicePlugin) newHintTransformer(
+	req *pluginapi.ResourceRequest,
+	resourceName string,
+) (allocate.Transformer, error) {
+	// Read only retained annotations; an absent key leaves normal GPU hinting unchanged.
+	declarationKey := p.Conf.ResourceDeclarationAnnotationKey
+	conf := p.Conf.GPUQRMPluginConfig
+	if conf == nil || !conf.EnableHybridAccompanyResourceAllocation ||
+		declarationKey == "" ||
+		!gpuutil.IsSharedDeviceAllocationRequested(req.Annotations, conf.AccompanyResourceSharedAnnotationKey) {
+		return nil, nil
+	}
+	declaration := req.Annotations[declarationKey]
+	if declaration == "" {
+		return nil, nil
+	}
+
+	var resources map[string]map[string]struct {
+		AccompanyResourceName string `json:"accompanyResourceName"`
+	}
+	if err := json.Unmarshal([]byte(declaration), &resources); err != nil {
+		return nil, fmt.Errorf("invalid resource declaration: %w", err)
+	}
+	// A declaration in another container must not affect this container's hints.
+	var targetResource string
+	for _, deviceName := range conf.RDMADeviceNames {
+		if resources[req.ContainerName][deviceName].AccompanyResourceName != resourceName {
+			continue
+		}
+		if targetResource != "" && targetResource != deviceName {
+			return nil, fmt.Errorf("multiple RDMA resources accompany %s in container %s", resourceName, req.ContainerName)
+		}
+		targetResource = deviceName
+	}
+	if targetResource == "" {
+		return nil, nil
+	}
+	return accompanyresource.NewNUMAAffinityTransformer(p.DeviceTopologyRegistry, resourceName, targetResource)
 }
 
 func (p *GPUDevicePlugin) generateHintsFromAllocation(allocationInfo *state.AllocationInfo) []*pluginapi.TopologyHint {
@@ -238,6 +287,7 @@ func (p *GPUDevicePlugin) generateDeviceTopologyHints(
 	gpuTopology *machine.DeviceTopology,
 	resReq *pluginapi.ResourceRequest,
 	qosLevel string,
+	transformer allocate.Transformer,
 ) []*pluginapi.TopologyHint {
 	request := int(deviceReq.DeviceRequest)
 	available := sets.NewString(deviceReq.AvailableDevices...)
@@ -324,6 +374,7 @@ func (p *GPUDevicePlugin) generateDeviceTopologyHints(
 			Preferred: false,
 		}
 
+		// This is a hint dry run: the filter checks RDMA ownership, then returns GPU candidates.
 		result, err := manager.AllocateDevicesUsingStrategy(
 			resReq,
 			&deviceReqCopy,
@@ -336,6 +387,9 @@ func (p *GPUDevicePlugin) generateDeviceTopologyHints(
 			deviceReq.DeviceName,
 			"",
 			p.GetDeviceNameToTypeMap(),
+			func(ctx *allocate.AllocationContext) {
+				ctx.Transformer = transformer
+			},
 		)
 
 		if err != nil || !result.Success {

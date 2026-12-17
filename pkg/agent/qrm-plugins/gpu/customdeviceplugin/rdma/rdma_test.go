@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"sync"
 	"testing"
 
 	cadvisorapi "github.com/google/cadvisor/info/v1"
@@ -37,6 +38,7 @@ import (
 	"github.com/kubewharf/katalyst-core/pkg/agent/qrm-plugins/gpu/baseplugin"
 	gpuconsts "github.com/kubewharf/katalyst-core/pkg/agent/qrm-plugins/gpu/consts"
 	"github.com/kubewharf/katalyst-core/pkg/agent/qrm-plugins/gpu/state"
+	"github.com/kubewharf/katalyst-core/pkg/agent/qrm-plugins/gpu/strategy/allocate/manager"
 	"github.com/kubewharf/katalyst-core/pkg/agent/qrm-plugins/gpu/strategy/allocate/strategies/accompanyresource"
 	gpuutil "github.com/kubewharf/katalyst-core/pkg/agent/qrm-plugins/gpu/util"
 	"github.com/kubewharf/katalyst-core/pkg/config"
@@ -103,7 +105,18 @@ func generateTestGenericContext(t *testing.T, conf *config.Configuration) *agent
 	return agentCtx
 }
 
+var testStrategyManagerOnce sync.Once
+
 func makeTestBasePlugin(t *testing.T, configure ...func(*config.Configuration)) *baseplugin.BasePlugin {
+	// Mixed-mode tests share the process-wide manager. Register the hybrid filter
+	// once before any fixture initializes it; each fixture still selects its own chain.
+	testStrategyManagerOnce.Do(func() {
+		strategyConf := config.NewConfiguration()
+		strategyConf.EnableHybridAccompanyResourceAllocation = true
+		strategyConf.GPUDeviceNames = []string{"test-gpu"}
+		strategyConf.RDMADeviceNames = []string{"test-rdma"}
+		manager.GetGlobalStrategyManager(strategyConf.GPUQRMPluginConfig)
+	})
 	conf := generateTestConfiguration(t)
 	for _, apply := range configure {
 		apply(conf)
@@ -583,6 +596,7 @@ func TestRDMADevicePlugin_HybridConfiguration(t *testing.T) {
 				gpuOptions.AccompanyResourceSharedAnnotationKey = sharedAnnotationKey
 				if tt.useBinding {
 					gpuOptions.GPUStrategyOptions.CustomBindingStrategy = map[string]string{"test-rdma": accompanyresource.StrategyNameAccompanyResource}
+					gpuOptions.GPUStrategyOptions.CustomFilteringStrategies = map[string]string{"test-rdma": "canonical/" + accompanyresource.StrategyNameAccompanyResource}
 				}
 				require.NoError(t, gpuOptions.ApplyTo(conf.GPUQRMPluginConfig))
 				qrmOptions := qrmoptions.NewGenericQRMPluginOptions()
@@ -726,6 +740,7 @@ func TestRDMADevicePlugin_HybridClassicTopologyMixedAllocations(t *testing.T) {
 						gpuOptions.EnableHybridAccompanyResourceAllocation = true
 						gpuOptions.AccompanyResourceSharedAnnotationKey = sharedAnnotationKey
 						gpuOptions.GPUStrategyOptions.CustomBindingStrategy = map[string]string{"test-rdma": accompanyresource.StrategyNameAccompanyResource}
+						gpuOptions.GPUStrategyOptions.CustomFilteringStrategies = map[string]string{"test-rdma": "canonical/" + accompanyresource.StrategyNameAccompanyResource}
 						require.NoError(t, gpuOptions.ApplyTo(conf.GPUQRMPluginConfig))
 						qrmOptions := qrmoptions.NewGenericQRMPluginOptions()
 						qrmOptions.PodAnnotationKeptKeys = []string{sharedAnnotationKey}

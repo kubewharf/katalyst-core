@@ -61,44 +61,6 @@ func resourceStateWithOwners(annotationKey string, annotationValues ...string) *
 	return &state.AllocationState{PodEntries: podEntries}
 }
 
-func TestGetSharedResourceAllocationCandidates(t *testing.T) {
-	t.Parallel()
-
-	const annotationKey = "example.com/shared"
-	resourceState := state.AllocationMap{
-		"r0": nil,
-		"r1": resourceStateWithOwners(annotationKey, "true"),
-		"r2": resourceStateWithOwners(annotationKey, "false"),
-		"r3": resourceStateWithOwners(annotationKey, "true", "false"),
-		"r4": resourceStateWithOwners(annotationKey, "true"),
-	}
-	resourceTopology := &machine.DeviceTopology{
-		Devices: map[string]machine.DeviceInfo{
-			"r1": {Health: v1alpha1.Healthy},
-			"r4": {Health: v1alpha1.Unhealthy},
-		},
-	}
-	eligible := sets.NewString("r4", "r3", "r2", "r1", "r0")
-	available := sets.NewString("r0", "r2", "r3")
-
-	assert.Equal(t, []string{"r1", "r0"}, getSharedResourceAllocationCandidates(
-		eligible,
-		resourceState,
-		resourceTopology,
-		available,
-		sets.NewString(),
-		annotationKey,
-	))
-	assert.Equal(t, []string{"r0"}, getSharedResourceAllocationCandidates(
-		eligible,
-		resourceState,
-		resourceTopology,
-		available,
-		sets.NewString("r1"),
-		annotationKey,
-	))
-}
-
 func TestBindSharedRespectsFilteredFreeDevices(t *testing.T) {
 	t.Parallel()
 
@@ -145,7 +107,7 @@ func TestBindSharedRespectsFilteredFreeDevices(t *testing.T) {
 		DeviceNameToTypeMap: map[string]string{"gpu": gpuconsts.GPUDeviceType, "rdma": gpuconsts.RDMADeviceType},
 	}
 	strategy := allocation.NewGenericAllocationStrategy("rdma", nil,
-		[]allocate.FilteringStrategy{canonical.NewCanonicalStrategy()},
+		[]allocate.FilteringStrategy{canonical.NewCanonicalStrategy(), NewAccompanyResourceStrategy()},
 		noop.NewNoopSortingStrategy(), NewAccompanyResourceStrategy())
 	filtered, err := canonical.NewCanonicalStrategy().Filter(ctx, ctx.DeviceReq.AvailableDevices)
 	require.NoError(t, err)
@@ -431,7 +393,10 @@ func TestBindHybridReusesSharedDeviceWhenNoDeviceIsAvailable(t *testing.T) {
 		},
 	}
 
-	result, err := NewAccompanyResourceStrategy().Bind(ctx, nil)
+	strategy := NewAccompanyResourceStrategy()
+	filtered, err := strategy.Filter(ctx, nil)
+	require.NoError(t, err)
+	result, err := strategy.Bind(ctx, filtered)
 
 	assert.NoError(t, err)
 	assert.Equal(t, []string{"r0"}, result.AllocatedDevices)
@@ -484,7 +449,7 @@ func TestBindHybridExclusiveChecksAvailableDeviceCount(t *testing.T) {
 	assert.False(t, result.Success)
 }
 
-func TestBindExclusiveUsesCanonicalAffinityDeviceOnlyInHybridMode(t *testing.T) {
+func TestBindExclusiveUsesCanonicalAffinityDeviceInBothModes(t *testing.T) {
 	t.Parallel()
 
 	const annotationKey = "example.com/shared"
@@ -499,9 +464,9 @@ func TestBindExclusiveUsesCanonicalAffinityDeviceOnlyInHybridMode(t *testing.T) 
 			expected:     []string{},
 		},
 		{
-			name:         "feature disabled preserves existing affinity allocation",
+			name:         "feature disabled also uses canonical affinity mapping",
 			enableHybrid: false,
-			expected:     []string{"r1"},
+			expected:     []string{},
 		},
 	}
 
@@ -605,7 +570,7 @@ func TestBindHybridExclusiveRoundsUpFractionalDemand(t *testing.T) {
 	assert.Equal(t, []string{"r0"}, result.AllocatedDevices)
 }
 
-func TestAllocateSharedAffinityDevicesReturnsPartialAllocation(t *testing.T) {
+func TestAllocateAffinityDevicesReturnsPartialAllocation(t *testing.T) {
 	t.Parallel()
 
 	ctx := &allocate.AllocationContext{
@@ -628,7 +593,7 @@ func TestAllocateSharedAffinityDevicesReturnsPartialAllocation(t *testing.T) {
 		},
 	}
 
-	result, err := NewAccompanyResourceStrategy().allocateSharedAffinityDevices(
+	result, err := NewAccompanyResourceStrategy().allocateAffinityDevices(
 		ctx,
 		[]string{"g0", "g1"},
 		map[string]map[string]machine.DeviceIDs{
@@ -639,7 +604,7 @@ func TestAllocateSharedAffinityDevicesReturnsPartialAllocation(t *testing.T) {
 		[]string{"r0"},
 		sets.NewString(),
 		2,
-		string(gpuconsts.RDMADeviceType),
+		"gpu",
 	)
 
 	assert.NoError(t, err)
@@ -909,7 +874,7 @@ func TestBind(t *testing.T) {
 			},
 		},
 		{
-			name: "multi-priority: fallback to lower priority for single rdma",
+			name: "multi-priority: does not substitute lower-priority devices",
 			ctx: &allocate.AllocationContext{
 				AccompanyResourceName: "rdma",
 				ResourceName:          "gpu",
@@ -935,14 +900,14 @@ func TestBind(t *testing.T) {
 				DeviceReq:          &v1alpha1.DeviceRequest{},
 				GPUQRMPluginConfig: &qrm.GPUQRMPluginConfig{GPUDeviceNames: []string{"gpu"}, RDMADeviceNames: []string{"rdma"}},
 			},
-			sortedDevices: []string{"1", "2"}, // exclude "0" to force fallback
+			sortedDevices: []string{"1", "2"}, // mapped device "0" is unavailable
 			expectedResult: &allocate.AllocationResult{
-				AllocatedDevices: []string{"1"},
+				AllocatedDevices: []string{},
 				Success:          true,
 			},
 		},
 		{
-			name: "multi-priority: mix across rdma devices with fallback",
+			name: "multi-priority: binds only available mapped devices",
 			ctx: &allocate.AllocationContext{
 				AccompanyResourceName: "rdma",
 				ResourceName:          "gpu",
@@ -974,9 +939,9 @@ func TestBind(t *testing.T) {
 				DeviceReq:          &v1alpha1.DeviceRequest{},
 				GPUQRMPluginConfig: &qrm.GPUQRMPluginConfig{GPUDeviceNames: []string{"gpu"}, RDMADeviceNames: []string{"rdma"}},
 			},
-			sortedDevices: []string{"1", "2"}, // exclude "0" to force r0 to pick priority-1 device
+			sortedDevices: []string{"1", "2"}, // mapped device "0" is unavailable
 			expectedResult: &allocate.AllocationResult{
-				AllocatedDevices: sets.NewString("1", "2").UnsortedList(),
+				AllocatedDevices: []string{"2"},
 				Success:          true,
 			},
 		},
@@ -1041,7 +1006,7 @@ func TestBind(t *testing.T) {
 			},
 		},
 		{
-			name: "affinity missing for a preallocated device returns error",
+			name: "missing accompany mapping preserves valid allocation",
 			ctx: &allocate.AllocationContext{
 				AccompanyResourceName: "rdma",
 				ResourceName:          "gpu",
@@ -1058,7 +1023,7 @@ func TestBind(t *testing.T) {
 						},
 					}
 				}(),
-				// Provide affinity only for r0 so r1 is missing in returned map (forces error path)
+				// Only r0 has an affinity mapping; the missing r1 mapping must not discard it.
 				DeviceTopologyRegistry: buildMultiPriorityAffinityRegistry(map[string]map[int][]string{
 					"r0": {0: {"g0"}},
 					// r1 intentionally omitted
@@ -1066,11 +1031,11 @@ func TestBind(t *testing.T) {
 				DeviceReq:          &v1alpha1.DeviceRequest{},
 				GPUQRMPluginConfig: &qrm.GPUQRMPluginConfig{GPUDeviceNames: []string{"gpu"}, RDMADeviceNames: []string{"rdma"}},
 			},
-			sortedDevices: []string{"g0", "g1"},
-			expectedErr:   true,
+			sortedDevices:  []string{"g0", "g1"},
+			expectedResult: &allocate.AllocationResult{AllocatedDevices: []string{"g0"}, Success: true},
 		},
 		{
-			name: "ratio>1 distributes across accompany devices (limit=1 per device)",
+			name: "ratio>1 binds mapped targets across accompany devices",
 			ctx: &allocate.AllocationContext{
 				AccompanyResourceName: "rdma",
 				ResourceName:          "gpu",
@@ -1268,13 +1233,13 @@ func TestBind(t *testing.T) {
 			},
 		},
 		{
-			name: "ratio 1/2 with affinity: allocate two from one accompany device",
+			name: "ratio 1/2 with affinity: returns one mapped target as partial allocation",
 			ctx: &allocate.AllocationContext{
 				AccompanyResourceName: "rdma",
 				ResourceName:          "gpu",
 				ResourceReq:           &v1alpha1.ResourceRequest{PodUid: "p", ContainerName: "c"},
 				MachineState: func() state.AllocationResourcesMap {
-					// 1 rdma, 2 gpu -> ratio = 1/2 -> need 2 allocations; per-device limit = int(1/(1/2)) = 2
+					// 1 rdma, 2 gpu: demand is two, but each accompany device resolves to one target.
 					return state.AllocationResourcesMap{
 						gpuconsts.RDMADeviceType: {
 							"r0": preallocState("p", "c"),
@@ -1293,12 +1258,12 @@ func TestBind(t *testing.T) {
 			},
 			sortedDevices: []string{"g0", "g1"},
 			expectedResult: &allocate.AllocationResult{
-				AllocatedDevices: sets.NewString("g0", "g1").UnsortedList(),
+				AllocatedDevices: []string{"g0"},
 				Success:          true,
 			},
 		},
 		{
-			name: "ratio 2/3 with affinity: need 3 but limit 1 per device -> success with partial allocation",
+			name: "ratio 2/3 with affinity: deduplicates mapped targets and returns partial allocation",
 			ctx: &allocate.AllocationContext{
 				AccompanyResourceName: "rdma",
 				ResourceName:          "gpu",
@@ -1328,11 +1293,11 @@ func TestBind(t *testing.T) {
 			expectedResult: &allocate.AllocationResult{
 				Success: true,
 			},
-			expectedAllocatedDeviceCandidates: []string{"g0", "g1", "g2"},
-			expectedAllocatedDeviceCount:      2,
+			expectedAllocatedDeviceCandidates: []string{"g0"},
+			expectedAllocatedDeviceCount:      1,
 		},
 		{
-			name: "ratio 2/5 with affinity: need 5 but total per-device capacity 4 -> success with partial allocation",
+			name: "ratio 2/5 with affinity: returns two mapped targets as partial allocation",
 			ctx: &allocate.AllocationContext{
 				AccompanyResourceName: "rdma",
 				ResourceName:          "gpu",
@@ -1364,8 +1329,8 @@ func TestBind(t *testing.T) {
 			expectedResult: &allocate.AllocationResult{
 				Success: true,
 			},
-			expectedAllocatedDeviceCandidates: []string{"g0", "g1", "g2", "g3", "g4"},
-			expectedAllocatedDeviceCount:      4,
+			expectedAllocatedDeviceCandidates: []string{"g0", "g3"},
+			expectedAllocatedDeviceCount:      2,
 		},
 		{
 			name: "fractional ratio returns error",
@@ -1434,7 +1399,7 @@ func TestBind(t *testing.T) {
 			},
 		},
 		{
-			name: "ratio 1/3 with affinity: allocate all from one accompany device",
+			name: "ratio 1/3 with affinity: returns one mapped target as partial allocation",
 			ctx: &allocate.AllocationContext{
 				AccompanyResourceName: "rdma",
 				ResourceName:          "gpu",
@@ -1460,7 +1425,7 @@ func TestBind(t *testing.T) {
 			},
 			sortedDevices: []string{"g0", "g1", "g2"},
 			expectedResult: &allocate.AllocationResult{
-				AllocatedDevices: sets.NewString("g0", "g1", "g2").UnsortedList(),
+				AllocatedDevices: []string{"g0"},
 				Success:          true,
 			},
 		},
