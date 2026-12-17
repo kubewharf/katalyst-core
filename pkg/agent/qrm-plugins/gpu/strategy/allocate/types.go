@@ -26,6 +26,19 @@ import (
 	"github.com/kubewharf/katalyst-core/pkg/util/machine"
 )
 
+// Transformer converts device IDs between resources and maps processed results back to the original resource.
+type Transformer interface {
+	// GetTransformedResourceName returns the resource represented by transformed device IDs.
+	GetTransformedResourceName() string
+	// Transform transforms device IDs from one resource to another.
+	// Returns a list of transformed device IDs.
+	Transform(ctx *AllocationContext, devices []string) ([]string, error)
+	// PostTransform maps the transformed device IDs back to the original resource.
+	// Optionally contains the original device IDs.
+	// Returns a list of original device IDs.
+	PostTransform(ctx *AllocationContext, originalDevices, transformedDevices []string) ([]string, error)
+}
+
 // AllocationContext contains all the information needed for GPU allocation
 type AllocationContext struct {
 	ResourceReq            *pluginapi.ResourceRequest
@@ -40,6 +53,8 @@ type AllocationContext struct {
 	ResourceName           string
 	AccompanyResourceName  string
 	DeviceNameToTypeMap    map[string]string
+	// Transformer is used for transforming device IDs of a certain resource to device IDs of another resource.
+	Transformer Transformer
 }
 
 // AllocationResult contains the result of GPU allocation

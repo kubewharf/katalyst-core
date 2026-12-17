@@ -40,6 +40,7 @@ func AllocateDevicesUsingStrategy(
 	machineState state.AllocationResourcesMap,
 	qosLevel, resourceName, accompanyResourceName string,
 	deviceNameToTypeMap map[string]string,
+	options ...func(*allocate.AllocationContext),
 ) (*allocate.AllocationResult, error) {
 	// Get hint nodes
 	hintNodes, err := machine.NewCPUSetUint64(deviceReq.GetHint().GetNodes()...)
@@ -64,6 +65,10 @@ func AllocateDevicesUsingStrategy(
 		ResourceName:           resourceName,
 		AccompanyResourceName:  accompanyResourceName,
 		DeviceNameToTypeMap:    deviceNameToTypeMap,
+	}
+
+	for _, option := range options {
+		option(ctx)
 	}
 
 	// Get the global strategy manager and perform allocation

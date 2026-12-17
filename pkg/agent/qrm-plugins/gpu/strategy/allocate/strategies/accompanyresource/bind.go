@@ -18,12 +18,10 @@ package accompanyresource
 
 import (
 	"fmt"
-	"math"
 
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
 
-	"github.com/kubewharf/katalyst-core/pkg/agent/qrm-plugins/gpu/state"
 	"github.com/kubewharf/katalyst-core/pkg/agent/qrm-plugins/gpu/strategy/allocate"
 	"github.com/kubewharf/katalyst-core/pkg/agent/qrm-plugins/gpu/strategy/allocate/strategies"
 	"github.com/kubewharf/katalyst-core/pkg/agent/qrm-plugins/gpu/util"
@@ -47,8 +45,7 @@ const (
 	metricNameNotEnoughAllocatedDevicesAccompanyBind = "not_enough_allocated_devices_accompany_bind"
 )
 
-// Bind tries to allocate devices by maximizing affinity with the accompany resource devices, making sure that it is
-// allocated proportionally to the accompany resource.
+// Bind selects mapped targets from filtered candidates in every mode; hybrid controls sharing and rounding.
 func (s *AccompanyResourceStrategy) Bind(ctx *allocate.AllocationContext, sortedDevices []string) (*allocate.AllocationResult, error) {
 	general.InfoS("accompany device strategy binding called",
 		"available devices", sortedDevices)
@@ -57,17 +54,18 @@ func (s *AccompanyResourceStrategy) Bind(ctx *allocate.AllocationContext, sorted
 		ctx.GPUQRMPluginConfig != nil &&
 		ctx.GPUQRMPluginConfig.EnableHybridAccompanyResourceAllocation
 
-	// device allocation is shared when hybrid allocation is enabled and the pod has the shared annotation key.
-	requestSharedDeviceAllocation := enableHybridAccompanyResourceAllocation &&
-		ctx.ResourceReq != nil &&
-		util.IsSharedDeviceAllocationRequested(
-			ctx.ResourceReq.Annotations,
-			ctx.GPUQRMPluginConfig.AccompanyResourceSharedAnnotationKey,
-		)
+	requestSharedDeviceAllocation := isSharedDeviceAllocationRequested(ctx)
 
+	// Count reusable devices once; only shared requests may bypass the capacity check.
+	bindingCandidates := sortedDevices
+	if ctx != nil && ctx.DeviceReq != nil {
+		bindingCandidates = sets.NewString(sortedDevices...).Union(
+			sets.NewString(ctx.DeviceReq.ReusableDevices...),
+		).List()
+	}
 	valid, errMsg := strategies.IsBindingContextValid(
 		ctx,
-		sortedDevices,
+		bindingCandidates,
 		requestSharedDeviceAllocation,
 	)
 	if !valid {
@@ -116,14 +114,14 @@ func (s *AccompanyResourceStrategy) Bind(ctx *allocate.AllocationContext, sorted
 		}, fmt.Errorf("invalid resource %s in state", resourceName)
 	}
 
-	// On topology errors, use the old ratio only for fully covered reuse.
+	// On topology errors, use retained inventory only for fully covered reuse.
 	reuseDevicesOnTopologyError := func(topologyErr error) (*allocate.AllocationResult, error) {
 		if allocatedDevices.Len() > 0 {
-			ratio := machineState.GetRatioOfAccompanyResourceToTargetResource(
-				accompanyResourceNameInState, resourceNameInState,
-			)
 			required, err := machineState.CalculateTargetDevicesToAllocate(
-				ratio, len(accompanyAllocatedDeviceIDs), enableHybridAccompanyResourceAllocation,
+				len(machineState[v1.ResourceName(accompanyResourceNameInState)]),
+				len(machineState[v1.ResourceName(resourceNameInState)]),
+				len(accompanyAllocatedDeviceIDs),
+				enableHybridAccompanyResourceAllocation,
 			)
 			if err == nil && allocatedDevices.Len() >= required {
 				return &allocate.AllocationResult{
@@ -144,9 +142,9 @@ func (s *AccompanyResourceStrategy) Bind(ctx *allocate.AllocationContext, sorted
 	if err != nil {
 		return reuseDevicesOnTopologyError(fmt.Errorf("failed to get device topology for resource %s: %w", resourceName, err))
 	}
-	accompanyResourceToDeviceRatio := getCurrentDeviceRatio(accompanyTopology, targetTopology)
 	devicesToAllocate, err := machineState.CalculateTargetDevicesToAllocate(
-		accompanyResourceToDeviceRatio,
+		len(accompanyTopology.Devices),
+		len(targetTopology.Devices),
 		len(accompanyAllocatedDeviceIDs),
 		enableHybridAccompanyResourceAllocation,
 	)
@@ -188,37 +186,7 @@ func (s *AccompanyResourceStrategy) Bind(ctx *allocate.AllocationContext, sorted
 		}, nil
 	}
 
-	// Shared requests may reuse shared devices outside kubelet's available set.
-	if requestSharedDeviceAllocation {
-		return s.allocateSharedAffinityDevices(
-			ctx,
-			accompanyAllocatedDeviceIDs,
-			affinityDevices,
-			priorityDimensions,
-			sortedDevices,
-			allocatedDevices,
-			devicesToAllocate,
-			resourceNameInState,
-		)
-	}
-
-	// Hybrid exclusive requests use the same canonical affinity-device mapping as
-	// shared requests and topology reporting, but only allocate available devices.
-	if enableHybridAccompanyResourceAllocation {
-		return s.allocateHybridExclusiveAffinityDevices(
-			ctx,
-			accompanyAllocatedDeviceIDs,
-			affinityDevices,
-			priorityDimensions,
-			sortedDevices,
-			allocatedDevices,
-			devicesToAllocate,
-			accompanyResourceName,
-		)
-	}
-
-	// Exclusive requests allocate only from kubelet's available devices.
-	return s.allocateExclusiveAffinityDevices(
+	return s.allocateAffinityDevices(
 		ctx,
 		accompanyAllocatedDeviceIDs,
 		affinityDevices,
@@ -226,23 +194,12 @@ func (s *AccompanyResourceStrategy) Bind(ctx *allocate.AllocationContext, sorted
 		sortedDevices,
 		allocatedDevices,
 		devicesToAllocate,
-		accompanyResourceToDeviceRatio,
 		accompanyResourceName,
 	)
 }
 
-// getCurrentDeviceRatio returns the inventory ratio from the supplied topologies.
-func getCurrentDeviceRatio(accompanyTopology, targetTopology *machine.DeviceTopology) float64 {
-	if len(targetTopology.Devices) == 0 {
-		return 0
-	}
-	return float64(len(accompanyTopology.Devices)) / float64(len(targetTopology.Devices))
-}
-
-// allocateHybridExclusiveAffinityDevices allocates only the affinity
-// device resolved for each accompany device when that device is available.
-// There should only be one affinity device for each accompany resource.
-func (s *AccompanyResourceStrategy) allocateHybridExclusiveAffinityDevices(
+// allocateAffinityDevices binds mapped targets in the filtered candidate order.
+func (s *AccompanyResourceStrategy) allocateAffinityDevices(
 	ctx *allocate.AllocationContext,
 	allocatedAccompanyResourceIDs []string,
 	affinityByAccompanyResource map[string]map[string]machine.DeviceIDs,
@@ -259,11 +216,12 @@ func (s *AccompanyResourceStrategy) allocateHybridExclusiveAffinityDevices(
 		priorityDimensions,
 	)
 
-	available := sets.NewString(sortedDevices...)
-	for _, deviceID := range affinityDeviceIDs.List() {
-		if available.Has(deviceID) {
-			selected.Insert(deviceID)
+	// Keep the candidate order from filtering and sorting; do not substitute unmapped devices.
+	for _, deviceID := range sortedDevices {
+		if !affinityDeviceIDs.Has(deviceID) {
+			continue
 		}
+		selected.Insert(deviceID)
 		if selected.Len() >= devicesToAllocate {
 			return &allocate.AllocationResult{
 				AllocatedDevices: selected.List(),
@@ -278,144 +236,6 @@ func (s *AccompanyResourceStrategy) allocateHybridExclusiveAffinityDevices(
 		devicesToAllocate,
 		accompanyResourceName,
 	)
-}
-
-// allocateExclusiveAffinityDevices is responsible for exclusive allocation for only currently available target devices.
-// This strategy is not able to have pods share devices.
-// For each accompany device, it searches affinity groups in priority order and applies
-// a ratio-based limit to distribute target devices across the accompany devices.
-func (s *AccompanyResourceStrategy) allocateExclusiveAffinityDevices(
-	ctx *allocate.AllocationContext,
-	allocatedAccompanyDeviceIDs []string,
-	affinityByDevice map[string]map[string]machine.DeviceIDs,
-	priorityDimensions []string,
-	sortedDevices []string,
-	selected sets.String,
-	devicesToAllocate int,
-	accompanyResourceToDeviceRatio float64,
-	accompanyResourceName string,
-) (*allocate.AllocationResult, error) {
-	// sortedDevices contains devices that are not already allocated.
-	available := sets.NewString(sortedDevices...)
-
-	// The ratio determines how many target devices one accompany device may receive.
-	// For example, a ratio of 0.5 permits two target devices per accompany device.
-	perAccompanyLimit := 1
-	if accompanyResourceToDeviceRatio > 0 {
-		perAccompanyLimit = int(math.Max(1/accompanyResourceToDeviceRatio, 1))
-	}
-
-	// Allocate targets for each accompany device before moving to the next one.
-	for _, accompanyID := range allocatedAccompanyDeviceIDs {
-		var allocatedForCurrent int
-		affinityForDevice, ok := affinityByDevice[accompanyID]
-		if !ok {
-			return &allocate.AllocationResult{
-				Success:      false,
-				ErrorMessage: fmt.Sprintf("accompany resource not found %s in affinity devices map, accompanyDeviceId: %s", accompanyResourceName, accompanyID),
-			}, fmt.Errorf("accompany resource not found %s in affinity devices map, accompanyDeviceId: %s", accompanyResourceName, accompanyID)
-		}
-
-	PriorityLoop:
-		// Earlier dimensions represent stronger affinity.
-		for _, dimName := range priorityDimensions {
-			deviceIDs, ok := affinityForDevice[dimName]
-			if !ok {
-				continue
-			}
-			for _, deviceID := range deviceIDs {
-				if !available.Has(deviceID) || selected.Has(deviceID) {
-					continue
-				}
-
-				allocatedForCurrent++
-				selected.Insert(deviceID)
-				if selected.Len() >= devicesToAllocate {
-					general.InfoS("Successfully bound devices",
-						"podNamespace", ctx.ResourceReq.PodNamespace,
-						"podName", ctx.ResourceReq.PodName,
-						"containerName", ctx.ResourceReq.ContainerName,
-						"allocatedDevices", selected.List())
-
-					return &allocate.AllocationResult{AllocatedDevices: selected.UnsortedList(), Success: true}, nil
-				}
-
-				// Stop allocating for this accompany device once its proportional share is met.
-				if allocatedForCurrent >= perAccompanyLimit {
-					break PriorityLoop
-				}
-			}
-		}
-	}
-
-	// Return the partial allocation and do not reject the pod.
-	return partialAllocationResult(
-		ctx,
-		selected.UnsortedList(),
-		devicesToAllocate,
-		accompanyResourceName,
-	)
-}
-
-// allocateSharedAffinityDevices reuses affinity devices owned only by shared pods
-// before consuming free devices from the filtered available set.
-func (s *AccompanyResourceStrategy) allocateSharedAffinityDevices(
-	ctx *allocate.AllocationContext,
-	allocatedAccompanyResourceIDs []string,
-	affinityByAccompanyResource map[string]map[string]machine.DeviceIDs,
-	priorityDimensions []string,
-	sortedDevices []string,
-	selected sets.String,
-	devicesToAllocate int,
-	resourceNameInState string,
-) (*allocate.AllocationResult, error) {
-	// Resolve the affinity devices selected for the allocated accompany devices.
-	// This uses the same deterministic mapping exposed by topology reporting.
-	affinityDeviceIDs := resolveAffinityDeviceIDsForAccompanyResources(
-		ctx,
-		allocatedAccompanyResourceIDs,
-		affinityByAccompanyResource,
-		priorityDimensions,
-	)
-
-	resourceTopology, err := ctx.DeviceTopologyRegistry.GetDeviceTopology(ctx.ResourceName)
-	if err != nil {
-		return failedAllocationResult(fmt.Errorf(
-			"failed to get device topology for resource %s: %w",
-			ctx.ResourceName,
-			err,
-		))
-	}
-
-	// Existing devices that are allocated to other shared pods are preferred over free devices.
-	// This is to maximize bin-packing and reduce resource fragmentation.
-	candidates := getSharedResourceAllocationCandidates(
-		affinityDeviceIDs,
-		ctx.MachineState[v1.ResourceName(resourceNameInState)],
-		resourceTopology,
-		sets.NewString(sortedDevices...),
-		selected,
-		ctx.GPUQRMPluginConfig.AccompanyResourceSharedAnnotationKey,
-	)
-
-	remaining := devicesToAllocate - selected.Len()
-	// Preserve best-effort behavior when affinity or ownership constraints leave
-	// fewer candidates than requested.
-	if len(candidates) < remaining {
-		selected.Insert(candidates...)
-		return partialAllocationResult(
-			ctx,
-			selected.List(),
-			devicesToAllocate,
-			ctx.AccompanyResourceName,
-		)
-	}
-
-	selected.Insert(candidates[:remaining]...)
-	return &allocate.AllocationResult{
-		AllocatedDevices: selected.List(),
-		Success:          true,
-	}, nil
 }
 
 // resolveAffinityDeviceIDsForAccompanyResources resolves target devices using the configured priority dimensions.
@@ -446,77 +266,6 @@ func resolveAffinityDeviceIDsForAccompanyResources(
 	return affinityDeviceIDs
 }
 
-// getSharedResourceAllocationCandidates returns shared devices before free devices.
-// This is because shared devices are preferred over free devices.
-// This is to maximize bin-packing and reduce resource fragmentation.
-func getSharedResourceAllocationCandidates(
-	eligible sets.String,
-	resourceState state.AllocationMap,
-	resourceTopology *machine.DeviceTopology,
-	available sets.String,
-	selected sets.String,
-	annotationKey string,
-) []string {
-	shared := sets.NewString()
-	free := sets.NewString()
-
-	for _, resourceID := range eligible.List() {
-		if selected.Has(resourceID) {
-			continue
-		}
-
-		switch classifyResourceOwnership(resourceState[resourceID], annotationKey) {
-		case resourceShared:
-			// Skip unhealthy devices.
-			if healthy, ok := resourceTopology.IsDeviceHealthy(resourceID); ok && healthy {
-				shared.Insert(resourceID)
-			}
-		case resourceFree:
-			if available.Has(resourceID) {
-				free.Insert(resourceID)
-			}
-		case resourceExclusive:
-			// Never mix shared and exclusive owners on one device.
-		}
-	}
-
-	return append(shared.List(), free.List()...)
-}
-
-type resourceOwnership int
-
-const (
-	resourceFree resourceOwnership = iota
-	resourceShared
-	resourceExclusive
-)
-
-// classifyResourceOwnership treats a device as shared only when every owner opted in.
-// Any exclusive or unknown owner makes the whole device exclusive.
-func classifyResourceOwnership(
-	allocationState *state.AllocationState,
-	annotationKey string,
-) resourceOwnership {
-	if allocationState == nil {
-		return resourceFree
-	}
-
-	hasOwner := false
-	for _, containerEntries := range allocationState.PodEntries {
-		for _, allocationInfo := range containerEntries {
-			hasOwner = true
-			if allocationInfo == nil ||
-				!util.IsSharedDeviceAllocationRequested(allocationInfo.Annotations, annotationKey) {
-				return resourceExclusive
-			}
-		}
-	}
-	if !hasOwner {
-		return resourceFree
-	}
-	return resourceShared
-}
-
 func failedAllocationResult(err error) (*allocate.AllocationResult, error) {
 	return &allocate.AllocationResult{
 		Success:      false,
@@ -524,8 +273,8 @@ func failedAllocationResult(err error) (*allocate.AllocationResult, error) {
 	}, err
 }
 
-// partialAllocationResult reports insufficient capacity and returns the devices
-// selected by either the exclusive or hybrid allocation model. A metric is also emitted.
+// partialAllocationResult reports insufficient capacity and returns the selected
+// devices. A metric is also emitted.
 func partialAllocationResult(
 	ctx *allocate.AllocationContext,
 	allocatedDevices []string,
