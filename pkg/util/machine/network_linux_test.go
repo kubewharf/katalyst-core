@@ -3522,3 +3522,22 @@ func Test_netnsExit(t *testing.T) {
 		})
 	})
 }
+
+// Test_getInterfaceIndexFillsHardwareAddr verifies that getInterfaceIndex copies
+// the interface MAC address into InterfaceInfo.HardwareAddr alongside the ifindex.
+func Test_getInterfaceIndexFillsHardwareAddr(t *testing.T) {
+	PatchConvey("Test getInterfaceIndex fills HardwareAddr", t, func() {
+		target := net.Interface{
+			Index:        2,
+			Name:         "test-nic",
+			HardwareAddr: net.HardwareAddr{0x02, 0x00, 0x00, 0x00, 0x00, 0x01},
+		}
+		Mock(net.InterfaceByName).Return(&target, nil).Build()
+
+		info := &InterfaceInfo{Name: target.Name}
+		getInterfaceIndex("", info)
+
+		So(info.IfIndex, ShouldEqual, target.Index)
+		So([]byte(info.HardwareAddr), ShouldResemble, []byte(target.HardwareAddr))
+	})
+}
