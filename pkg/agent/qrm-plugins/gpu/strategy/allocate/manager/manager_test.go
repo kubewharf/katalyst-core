@@ -20,6 +20,9 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/kubewharf/katalyst-core/pkg/agent/qrm-plugins/gpu/strategy/allocate/strategies/accompanyresource"
 
 	"github.com/kubewharf/katalyst-core/pkg/agent/qrm-plugins/gpu/strategy/allocate/strategies/canonical"
 	"github.com/kubewharf/katalyst-core/pkg/agent/qrm-plugins/gpu/strategy/allocate/strategies/virtual_gpu"
@@ -59,4 +62,35 @@ func TestStrategyManager(t *testing.T) {
 	// Test getting default strategy for non-existent resource
 	strategyName = manager.GetStrategyForResource("non-existent-resource")
 	assert.Equal(t, "default", strategyName)
+}
+
+func TestAccompanyResourceFilterRegistration(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		cfg  *qrm.GPUQRMPluginConfig
+		want bool
+	}{
+		{name: "nil config"},
+		{name: "disabled", cfg: &qrm.GPUQRMPluginConfig{}},
+		{name: "enabled", cfg: &qrm.GPUQRMPluginConfig{EnableHybridAccompanyResourceAllocation: true}, want: true},
+	}
+	for _, tt := range tests {
+		tt := tt
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			manager := NewStrategyManager(tt.cfg)
+			registerDefaultStrategies(manager)
+			_, err := manager.GetFilteringStrategy(accompanyresource.StrategyNameAccompanyResource)
+			if tt.want {
+				require.NoError(t, err)
+			} else {
+				require.Error(t, err)
+			}
+			_, err = manager.GetBindingStrategy(accompanyresource.StrategyNameAccompanyResource)
+			require.NoError(t, err)
+		})
+	}
 }
