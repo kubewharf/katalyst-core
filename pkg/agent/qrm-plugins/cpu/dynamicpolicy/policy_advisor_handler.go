@@ -1240,6 +1240,7 @@ const (
 	fakeNUMABlockClassActualReclaim fakeNUMABlockClass = iota
 	fakeNUMABlockClassNormalShare
 	fakeNUMABlockClassIsolation
+	fakeNUMABlockClassSharedReclaim
 	fakeNUMABlockClassAmbiguous
 )
 
@@ -1253,13 +1254,14 @@ func classifyFakeNUMABlock(block *advisorapi.BlockInfo) fakeNUMABlockClass {
 		hasShare     bool
 		hasIsolation bool
 	)
-	for poolName := range block.OwnerPoolEntryMap {
+	for ownerPoolName := range block.OwnerPoolEntryMap {
+		poolName, _ := resourcepackage.UnwrapOwnerPoolName(ownerPoolName)
 		switch {
 		case poolName == commonstate.PoolNameReclaim:
 			hasReclaim = true
 		case commonstate.IsIsolationPool(poolName) || commonstate.IsShareNUMABindingPool(poolName):
 			hasIsolation = true
-		case poolName == commonstate.PoolNameDedicated:
+		case poolName == "" || commonstate.GetPoolType(poolName) != commonstate.PoolNameShare:
 			return fakeNUMABlockClassAmbiguous
 		default:
 			hasShare = true
@@ -1267,6 +1269,8 @@ func classifyFakeNUMABlock(block *advisorapi.BlockInfo) fakeNUMABlockClass {
 	}
 
 	switch {
+	case hasReclaim && hasShare && !hasIsolation:
+		return fakeNUMABlockClassSharedReclaim
 	case hasReclaim && !hasShare && !hasIsolation:
 		return fakeNUMABlockClassActualReclaim
 	case hasShare && !hasReclaim && !hasIsolation:
@@ -1279,7 +1283,7 @@ func classifyFakeNUMABlock(block *advisorapi.BlockInfo) fakeNUMABlockClass {
 }
 
 func getSingleNormalSharePoolName(block *advisorapi.BlockInfo) (string, bool) {
-	if classifyFakeNUMABlock(block) != fakeNUMABlockClassNormalShare {
+	if classifyFakeNUMABlock(block) != fakeNUMABlockClassNormalShare || len(block.OwnerPoolEntryMap) != 1 {
 		return "", false
 	}
 
@@ -2115,8 +2119,11 @@ func (p *DynamicPolicy) generateLegacyBlockCPUSetWithDynamicConfig(
 
 	// Phase 2 for FakedNUMAID
 	if blocks, ok := numaToBlocks[commonstate.FakedNUMAID]; ok {
-		var normalShareBlocks, isolationBlocks, reclaimBlocks []*advisorapi.BlockInfo
+		var normalShareBlocks, isolationBlocks, reclaimBlocks, sharedReclaimBlocks []*advisorapi.BlockInfo
 		for _, block := range blocks {
+			if _, allocated := blockCPUSet[block.BlockId]; allocated {
+				continue
+			}
 			switch classifyFakeNUMABlock(block) {
 			case fakeNUMABlockClassNormalShare:
 				normalShareBlocks = append(normalShareBlocks, block)
@@ -2124,14 +2131,47 @@ func (p *DynamicPolicy) generateLegacyBlockCPUSetWithDynamicConfig(
 				isolationBlocks = append(isolationBlocks, block)
 			case fakeNUMABlockClassActualReclaim:
 				reclaimBlocks = append(reclaimBlocks, block)
+			case fakeNUMABlockClassSharedReclaim:
+				if !resp.AllowSharedCoresOverlapReclaimedCores {
+					return nil, fmt.Errorf("shared and reclaim share block %s while overlap is disabled", block.BlockId)
+				}
+				sharedReclaimBlocks = append(sharedReclaimBlocks, block)
 			default:
 				return nil, fmt.Errorf("ambiguous fake numa block: %v", block)
 			}
 		}
 		reclaimBlocksMap[commonstate.FakedNUMAID] = reclaimBlocks
 
+		// Allocate joint owners first: package/frozen eligibility is narrower
+		// than ordinary shared eligibility and must not be consumed by it.
+		aliasAvailable := availableCPUs.Clone()
+		if !frozenReclaim.cpus.IsEmpty() {
+			aliasAvailable = nodeRemainingCPUs.Intersection(frozenReclaim.cpus)
+		}
+		entries := frozenReclaim.entries
+		if entries == nil {
+			entries = p.state.GetPodEntries()
+		}
+		aliases, err := p.allocateLegacySharedReclaimAliasBlocks(
+			sharedReclaimBlocks, aliasAvailable.Difference(globalNonReclaimableCPUSet),
+			rpPinnedCPUSet, reclaimPoolCPUSet(entries))
+		if err != nil {
+			return nil, err
+		}
+		for blockID, cpus := range aliases {
+			blockCPUSet[blockID] = cpus
+			availableCPUs = availableCPUs.Difference(cpus)
+			nodeRemainingCPUs = nodeRemainingCPUs.Difference(cpus)
+		}
+
+		sharedAvailable := availableCPUs.Clone()
+		if !frozenReclaim.cpus.IsEmpty() && len(sharedReclaimBlocks) != 0 {
+			// This is only an independent-shared candidate constraint, not a
+			// removal from the remaining reclaim capacity.
+			sharedAvailable = sharedAvailable.Difference(frozenReclaim.cpus)
+		}
 		err = p.allocateAdvisorSourceBlocksForCarveWithConstraint(
-			normalShareBlocks, isolationBlocks, blockCPUSet, &availableCPUs, &nodeRemainingCPUs,
+			normalShareBlocks, isolationBlocks, blockCPUSet, &sharedAvailable, &nodeRemainingCPUs,
 			globalNonReclaimableCPUSet, sourceBlockByPool, frozenReclaim)
 		if err != nil {
 			return nil, err
@@ -2140,17 +2180,24 @@ func (p *DynamicPolicy) generateLegacyBlockCPUSetWithDynamicConfig(
 		emptyNUMA := machine.NewCPUSet()
 		err = p.allocateShareBlocksWithConstraint(
 			commonstate.FakedNUMAID, isolationBlocks, blockCPUSet, emptyNUMA,
-			&nodeRemainingCPUs, &availableCPUs, rpPinnedCPUSet, allPinnedCPUSets,
+			&nodeRemainingCPUs, &sharedAvailable, rpPinnedCPUSet, allPinnedCPUSets,
 			nil, sourceBlockByPool, frozenReclaim)
 		if err != nil {
 			return nil, err
 		}
 
 		err = p.allocateFakeNUMANormalShareBlocksWithConstraint(
-			normalShareBlocks, blockCPUSet, &availableCPUs, &nodeRemainingCPUs,
+			normalShareBlocks, blockCPUSet, &sharedAvailable, &nodeRemainingCPUs,
 			globalNonReclaimableCPUSet, frozenReclaim)
 		if err != nil {
 			return nil, err
+		}
+
+		// Shared allocation changes nodeRemainingCPUs, while its local candidate
+		// exclusion must not remove free frozen CPUs from subsequent reclaim.
+		availableCPUs = availableCPUs.Intersection(nodeRemainingCPUs)
+		if !frozenReclaim.cpus.IsEmpty() && len(sharedReclaimBlocks) != 0 {
+			availableCPUs = availableCPUs.Intersection(frozenReclaim.cpus)
 		}
 
 		general.InfoS("generateBlockCPUSet variables after allocateShareBlocks for FakedNUMAID",
@@ -2167,6 +2214,61 @@ func (p *DynamicPolicy) generateLegacyBlockCPUSetWithDynamicConfig(
 	}
 
 	return blockCPUSet, nil
+}
+
+// allocateLegacySharedReclaimAliasBlocks assigns the joint fake-NUMA blocks that
+// carry both a shared owner and a reclaim owner. Each such block is one demand
+// regardless of how many owners it lists.
+//
+// Placement is all-or-nothing: it first replays the historical tiered preference
+// so an already-converged layout stays unchanged, and if that greedy order cannot
+// satisfy every alias it discards the partial result and recomputes the whole
+// alias set with the existing bounded disjoint-partition solver. The returned map
+// is therefore either the complete greedy layout or the complete solver layout,
+// never a mixture, and callers must only consume it when err is nil.
+func (p *DynamicPolicy) allocateLegacySharedReclaimAliasBlocks(
+	blocks []*advisorapi.BlockInfo,
+	available machine.CPUSet,
+	pinnedByPackage map[string]machine.CPUSet,
+	previousReclaim machine.CPUSet,
+) (advisorapi.BlockCPUSet, error) {
+	demands := make([]partitionDemand, 0, len(blocks))
+	for _, block := range blocks {
+		eligible := available.Clone()
+		for owner := range block.OwnerPoolEntryMap {
+			pool, packageName := resourcepackage.UnwrapOwnerPoolName(owner)
+			if pool != commonstate.PoolNameReclaim && packageName != "" && !pinnedByPackage[packageName].IsEmpty() {
+				eligible = eligible.Intersection(pinnedByPackage[packageName])
+			}
+		}
+		quantity, err := general.CovertUInt64ToInt(block.Result)
+		if err != nil {
+			return nil, err
+		}
+		demands = append(demands, partitionDemand{
+			key: block.BlockId, quantity: quantity, eligible: eligible,
+			preferred: previousReclaim, class: advisorBlockClassShared,
+		})
+	}
+	result := advisorapi.NewBlockCPUSet()
+	remaining := available.Clone()
+	for _, demand := range demands {
+		cpus, _, err := p.takeByTieredPreferredCPUs(
+			demand.eligible.Intersection(remaining), []machine.CPUSet{previousReclaim}, demand.quantity)
+		if err != nil {
+			if len(demands) == 1 {
+				return nil, fmt.Errorf("allocate shared/reclaim block %s: %w", demand.key, err)
+			}
+			assignments, solveErr := solveDisjointPartitions(demands, p.machine.machineInfo.CPUTopology)
+			if solveErr != nil {
+				return nil, fmt.Errorf("allocate shared/reclaim blocks: %w", solveErr)
+			}
+			return assignments, nil
+		}
+		result[demand.key] = cpus
+		remaining = remaining.Difference(cpus)
+	}
+	return result, nil
 }
 
 func (p *DynamicPolicy) preallocateLegacyHardReclaim(
