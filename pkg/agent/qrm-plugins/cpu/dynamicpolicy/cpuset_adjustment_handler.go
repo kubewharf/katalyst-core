@@ -94,14 +94,16 @@ type advisorPartition struct {
 }
 
 type advisorPostCommitTarget struct {
-	walState                      advisorWALState
-	preCommitRevision             uint64
-	prepared                      bool
-	abortPending                  bool
-	publicationPending            bool
-	applyMarkerPending            bool
-	cleanupPending                bool
-	writerFenceReleased           bool
+	walState            advisorWALState
+	preCommitRevision   uint64
+	prepared            bool
+	abortPending        bool
+	publicationPending  bool
+	applyMarkerPending  bool
+	cleanupPending      bool
+	writerFenceReleased bool
+	// A later read-only retry cannot erase effects from an earlier failed attempt.
+	deferredHandoffDenied         bool
 	previousTarget                *advisorPostCommitTarget
 	applied                       bool
 	checkpointVersion             int
@@ -392,8 +394,9 @@ func (c *advisorPostCommitCheckpointCodec) New() checkpointutils.CheckpointCodec
 // mirroring the legacy loadAdvisorPostCommitTarget reconstruction.
 func (c *advisorPostCommitCheckpointCodec) toTarget() *advisorPostCommitTarget {
 	target := &advisorPostCommitTarget{
-		checkpointVersion: c.version,
-		revision:          c.revision,
+		checkpointVersion:     c.version,
+		deferredHandoffDenied: true, // pre-crash physical effects are unknown
+		revision:              c.revision,
 		partition: advisorPartition{
 			entries:                 c.response.Entries,
 			allowSharedOverlap:      c.response.AllowSharedCoresOverlapReclaimedCores,
@@ -548,6 +551,7 @@ func (p *DynamicPolicy) runCPUSetAdjustmentHandlers(ctx context.Context, modes .
 		ctx = context.WithValue(ctx, cpuSetAdjustmentExecutionLeaseContextKey{}, executionLease)
 	}
 
+	allowDeferredHandoff := true
 	for {
 		var topology *machine.CPUTopology
 		if p.machine.machineInfo != nil {
@@ -623,14 +627,21 @@ func (p *DynamicPolicy) runCPUSetAdjustmentHandlers(ctx context.Context, modes .
 
 		p.Unlock()
 		var roundErr error
-		for _, name := range names {
+		for index, name := range names {
 			if err := handlers[name](ctx, handlerCtx); err != nil {
+				var deferred *bulkhead.TopologyDeferredError
+				if errors.As(err, &deferred) {
+					copy := *deferred
+					copy.WithoutEffects = copy.WithoutEffects && index == 0 && allowDeferredHandoff
+					err = &copy
+				}
 				roundErr = fmt.Errorf("run cpuset adjustment handler %q: %w", name, err)
 				break
 			}
 		}
 		p.Lock()
 		if roundInvalidated {
+			allowDeferredHandoff = false
 			if ctx.Err() == nil {
 				continue
 			}
@@ -1811,6 +1822,7 @@ func (p *DynamicPolicy) reconcileAdvisorPostCommitTarget(
 		if mode != cpusetutil.CPUSetAdjustmentModeRetry {
 			p.markAdvisorApplyFailed(target.revision)
 		}
+		target.deferredHandoffDenied = true
 		return fmt.Errorf("apply migration checkpoint transition failed: %w", err)
 	}
 	if current, err := p.advisorPostCommitTargetStatus(target); err != nil {
@@ -1851,8 +1863,15 @@ func (p *DynamicPolicy) reconcileAdvisorPostCommitTarget(
 	// stuck threshold. Retain the target and WAL for background physical replay.
 	// Never release here when headroom/cgroup application also failed: those are
 	// independent incomplete stages and must preserve the serialization fence.
+	var deferred *bulkhead.TopologyDeferredError
+	verifiedReadOnly := errors.As(adjustmentErr, &deferred) && deferred.WithoutEffects
+	if !verifiedReadOnly || headroomErr != nil || cgroupErr != nil {
+		target.deferredHandoffDenied = true
+	}
+	deferredSafe := verifiedReadOnly && !target.deferredHandoffDenied &&
+		target.walState != advisorWALPending && ctx.Err() == nil
 	deadlineErr := headroomErr == nil && cgroupErr == nil &&
-		checkpointutils.IsTopologyConvergenceDeadline(adjustmentErr)
+		(checkpointutils.IsTopologyConvergenceDeadline(adjustmentErr) || deferredSafe)
 	if deadlineErr {
 		p.adjustment.cpuSetAdjustmentRetryMu.Lock()
 		released := p.releaseAdvisorPostCommitWriterFenceLocked(target)

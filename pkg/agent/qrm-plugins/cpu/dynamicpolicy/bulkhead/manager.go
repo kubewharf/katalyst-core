@@ -132,6 +132,16 @@ func (e *NonConvergedError) Error() string {
 // terminal admission rejection.
 var ErrTopologyDeferred = errors.New("bulkhead topology deferred zero-write hold")
 
+// TopologyDeferredError retains the defer identity without assuming all defers
+// had no effects. Unknown plugins and partial rounds cannot grant handoff.
+type TopologyDeferredError struct {
+	Note           string
+	WithoutEffects bool
+}
+
+func (e *TopologyDeferredError) Error() string { return ErrTopologyDeferred.Error() + ": " + e.Note }
+func (e *TopologyDeferredError) Unwrap() error { return ErrTopologyDeferred }
+
 const (
 	metricBulkheadHandlerResult                = "bulkhead_handler_result"
 	metricBulkheadViewChanged                  = "bulkhead_view_changed"
@@ -821,7 +831,7 @@ func (m *Manager) processApplyPlugin(
 		if outcome.Level == bulkheadapi.ConvergenceLevelDeferred {
 			acc.topologyStopped = true
 			emitBulkheadPluginResult(handlerCtx.Emitter, "cpuset_adjustment", p.Name(), "deferred", outcome.Note)
-			return fmt.Errorf("bulkhead topology %w: %s", ErrTopologyDeferred, outcome.Note)
+			return &TopologyDeferredError{Note: outcome.Note, WithoutEffects: outcome.DeferredWithoutEffects && !acc.anyAdjusted}
 		}
 		// Rebuild desired intent after topology Apply so a result cannot be
 		// accepted, or authorize dependent side effects, after state changed.
