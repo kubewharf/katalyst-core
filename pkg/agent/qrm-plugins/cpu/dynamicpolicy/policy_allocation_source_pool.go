@@ -515,9 +515,8 @@ func (p *DynamicPolicy) validReservedOwnExact(candidate, atomicDonorClosure mach
 	return err == nil && complete.Equals(candidate)
 }
 
-// generateProportionalPoolsCPUSetInPlaceWithTiers mirrors
-// generateProportionalPoolsCPUSetInPlace but consumes ordered preference tiers
-// (own history first) when the proportional requests can be satisfied disjointly.
+// generateProportionalPoolsCPUSetInPlaceWithTiers consumes ordered preference
+// tiers (own history first) when proportional requests fit disjointly.
 // If available CPUs cannot satisfy even one CPU per pool, it preserves the legacy
 // shared-available behavior.
 func (p *DynamicPolicy) generateProportionalPoolsCPUSetInPlaceWithTiers(
