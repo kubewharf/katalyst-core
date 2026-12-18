@@ -185,17 +185,19 @@ func (coreCgroupClient) Version(context.Context) CgroupVersion {
 	return CgroupVersionV1
 }
 
-func (coreCgroupClient) ReadCPUSet(_ context.Context, rel string) (machine.CPUSet, error) {
-	stats, err := cgmanager.GetCPUSetWithRelativePath(rel)
+func (c coreCgroupClient) ReadCPUSet(ctx context.Context, rel string) (machine.CPUSet, error) {
+	if err := ctx.Err(); err != nil {
+		return machine.NewCPUSet(), err
+	}
+	// A configured mask may be empty (inheritance). Leave effective-mask and
+	// memory-node reads to callers that need those separate observations.
+	raw, err := c.ReadCgroupFile(ctx, rel, "cpuset.cpus")
 	if err != nil {
 		return machine.NewCPUSet(), fmt.Errorf("read cpuset @ %s: %w", rel, err)
 	}
-	if stats == nil {
-		return machine.NewCPUSet(), nil
-	}
-	cs, err := machine.Parse(stats.CPUs)
+	cs, err := machine.Parse(strings.TrimSpace(string(raw)))
 	if err != nil {
-		return machine.NewCPUSet(), fmt.Errorf("parse cpuset %q @ %s: %w", stats.CPUs, rel, err)
+		return machine.NewCPUSet(), fmt.Errorf("parse cpuset %q @ %s: %w", raw, rel, err)
 	}
 	return cs, nil
 }

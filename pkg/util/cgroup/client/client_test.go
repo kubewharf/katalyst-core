@@ -19,12 +19,67 @@ package client
 import (
 	"context"
 	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	cgcommon "github.com/kubewharf/katalyst-core/pkg/util/cgroup/common"
 )
+
+func TestCoreCgroupClientReadCPUSetDoesNotRequireUnrelatedFiles(t *testing.T) {
+	t.Parallel()
+
+	// The mount point is process-global; keep this fixture out of parallel readers.
+	const childEnv = "KATALYST_CGROUP_READ_CPUSET_TEST"
+	if os.Getenv(childEnv) != t.Name() {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^"+t.Name()+"$", "-test.v")
+		cmd.Env = append(os.Environ(), childEnv+"="+t.Name())
+		output, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("isolated cgroup read: %v\n%s", err, output)
+		}
+		return
+	}
+	old := cgcommon.CgroupFSMountPoint
+	cgcommon.CgroupFSMountPoint = t.TempDir()
+	t.Cleanup(func() { cgcommon.CgroupFSMountPoint = old })
+	root := cgcommon.GetKubernetesAbsCgroupPath(cgcommon.CgroupSubsysCPUSet, "pod")
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "cpuset.cpus"), []byte("2-3\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, err := (coreCgroupClient{}).ReadCPUSet(context.Background(), "pod")
+	if err != nil || got.String() != "2-3" {
+		t.Fatalf("CPU-only read=%s err=%v", got, err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "cpuset.cpus"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, err = (coreCgroupClient{}).ReadCPUSet(context.Background(), "pod")
+	if err != nil || !got.IsEmpty() {
+		t.Fatalf("empty configured cpuset=%s err=%v", got, err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	got, err = (coreCgroupClient{}).ReadCPUSet(ctx, "missing")
+	if !errors.Is(err, context.Canceled) || !got.IsEmpty() {
+		t.Fatalf("canceled read=%s err=%v", got, err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "cpuset.cpus"), []byte("invalid"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, err = (coreCgroupClient{}).ReadCPUSet(context.Background(), "pod")
+	if err == nil || !got.IsEmpty() {
+		t.Fatalf("invalid CPU accepted=%s err=%v", got, err)
+	}
+}
 
 func TestNewCgroupClient_ReturnsCachedClient(t *testing.T) {
 	t.Parallel()
