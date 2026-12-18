@@ -212,6 +212,7 @@ func SplitPlanForAdmission(plan *PhasePlan, in AdmissionSafetyInput) (required, 
 			}
 		}
 		exactTarget, requiredSource := in.AdmissionSourceCPUSetByRel[operation.Rel]
+		explicitSource := requiredSource
 		if !requiredSource && !explicitlyDeferred {
 			for parent := operation.ParentRel; parent != "" && parent != "."; parent = filepath.Dir(parent) {
 				if cpus, ok := in.AdmissionSourceCPUSetByRel[parent]; ok {
@@ -228,6 +229,11 @@ func SplitPlanForAdmission(plan *PhasePlan, in AdmissionSafetyInput) (required, 
 		case !dependencyRelease.IsEmpty():
 			// Exact source/ancestor targets also depend on releasing CPUs not
 			// requested by pending. Include their non-empty relocation growth.
+			classes[i] = operationClass{required: true, requirement: OperationAdmissionSafetyRepair}
+		case explicitSource && !explicitlyDeferred && operation.Direction == WriteGrow &&
+			!addedCPUs.IsEmpty() && addedCPUs.IsSubsetOf(exactTarget):
+			// Growth can be compiled against the snapshot after source drain.
+			// At that point no leaving CPUs remain to identify the relocation.
 			classes[i] = operationClass{required: true, requirement: OperationAdmissionSafetyRepair}
 		case operation.Direction == WriteShrink &&
 			sourceOwnedPendingDrain:

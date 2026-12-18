@@ -313,6 +313,9 @@ type CoordinatorInput struct {
 	// RequiredIdentityByRel binds preflight classification to every coordinator
 	// snapshot before that snapshot can authorize a hierarchy write or replan.
 	RequiredIdentityByRel map[string]CgroupIdentity
+	// OccupancyShrinkCPUSetByRel authorizes only a subset of fresh explicit
+	// occupancy, never growth or ownership transfer.
+	OccupancyShrinkCPUSetByRel map[string]machine.CPUSet
 	// ExpectedAbsentRels binds preflight absence classification to every
 	// coordinator snapshot before that snapshot can authorize a hierarchy write.
 	ExpectedAbsentRels  map[string]struct{}
@@ -593,6 +596,7 @@ func (c TopologyCoordinator) buildNormalRoundState(
 	round.pendingRequiredByRel = model.CloneCPUSetMap(pendingRequiredByRel)
 	round.protectedByRel = model.CloneCPUSetMap(in.ProtectedCPUSetByRel)
 	round.requiredIdentityByRel = cloneIdentityMap(in.RequiredIdentityByRel)
+	round.occupancyShrinkByRel = model.CloneCPUSetMap(in.OccupancyShrinkCPUSetByRel)
 	round.expectedAbsentRels = cloneRelSet(in.ExpectedAbsentRels)
 	round.snapshotSource = newCompleteSnapshotSource(snapshotDriver, in.DAG, budget, in.TraversalBoundaries)
 	if !allowEmptyTarget {
@@ -1181,6 +1185,7 @@ type coordinatorRound struct {
 	pendingRequiredByRel   map[string]machine.CPUSet
 	protectedByRel         map[string]machine.CPUSet
 	requiredIdentityByRel  map[string]CgroupIdentity
+	occupancyShrinkByRel   map[string]machine.CPUSet
 	expectedAbsentRels     map[string]struct{}
 	cpuDetails             machine.CPUDetails
 	reservedCPUs           machine.CPUSet
@@ -1553,6 +1558,27 @@ func (r *coordinatorRound) preparePlanningSnapshot(
 	if snapshot == nil {
 		return nil, errors.New("topology planning snapshot is nil")
 	}
+	// Deferred leaves below a repair fence keep their independently safe current
+	// mask, not the ancestor's union. Pin once from the first complete snapshot;
+	// subsequent observations must not silently change the compiled target.
+	if len(r.occupancyShrinkByRel) != 0 {
+		for rel, desired := range r.deferredByRel {
+			if _, pinned := r.dynamicByRel[rel]; pinned {
+				continue
+			}
+			for parent := filepath.Dir(rel); parent != "."; parent = filepath.Dir(parent) {
+				if _, repair := r.occupancyShrinkByRel[parent]; repair {
+					entry, exists := snapshot.Entries[rel]
+					retained := entry.CPUs.Intersection(entry.ConfiguredCPUs)
+					if !exists || retained.IsEmpty() || !entry.CPUs.IsSubsetOf(desired) || !entry.ConfiguredCPUs.IsSubsetOf(desired) {
+						return nil, fmt.Errorf("admission deferred leaf %q lost retained ownership", rel)
+					}
+					r.dynamicByRel[rel] = retained
+					break
+				}
+			}
+		}
+	}
 	materialized := materializeTargets(
 		r.dag, snapshot, r.allowEmptyTarget, r.semanticTargetByRel)
 	r.targetByRel = materialized.PhysicalByRel
@@ -1620,6 +1646,60 @@ func (r *coordinatorRound) validatePreflightObservations(ctx context.Context, sn
 				Resource:  "preflight_identity",
 				Current:   current,
 				Target:    fmt.Sprintf("%v", required),
+			}
+		}
+	}
+	for rel, target := range r.dynamicByRel {
+		desired, deferred := r.deferredByRel[rel]
+		if !deferred {
+			continue
+		}
+		entry, exists := snapshot.Entries[rel]
+		if !exists || !target.IsSubsetOf(entry.CPUs) || !target.IsSubsetOf(entry.ConfiguredCPUs) {
+			return fmt.Errorf("admission deferred leaf %q no longer covers retained target %s", rel, target.String())
+		}
+		if !target.IsSubsetOf(desired) && (!target.Equals(entry.CPUs) || !target.Equals(entry.ConfiguredCPUs)) {
+			return fmt.Errorf("admission deferred leaf %q changed its owner-proven retained mask %s", rel, target.String())
+		}
+	}
+	for rel, target := range r.occupancyShrinkByRel {
+		entry, ok := snapshot.Entries[rel]
+		if !ok || target.IsEmpty() || !target.IsSubsetOf(entry.CPUs) ||
+			!target.IsSubsetOf(entry.ConfiguredCPUs) {
+			// Lost shrink eligibility is not a replan permit: rebuilding without
+			// the mandatory repair could turn this source into deferred cleanup.
+			return fmt.Errorf("admission occupancy shrink %q no longer covers target %s (current %s configured %s)",
+				rel, target.String(), entry.CPUs.String(), entry.ConfiguredCPUs.String())
+		}
+	}
+	if len(r.occupancyShrinkByRel) != 0 {
+		for rel, entry := range snapshot.Entries {
+			if _, exact := r.occupancyShrinkByRel[rel]; exact {
+				continue
+			}
+			if _, declared := r.dynamicByRel[rel]; declared {
+				continue // declared siblings retain their independent transfer contract
+			}
+			for parent := filepath.Dir(rel); parent != "."; parent = filepath.Dir(parent) {
+				if fence, pinned := r.dynamicByRel[parent]; pinned {
+					if _, deferred := r.deferredByRel[parent]; deferred {
+						if fence.IsEmpty() || !fence.IsSubsetOf(entry.CPUs) || !fence.IsSubsetOf(entry.ConfiguredCPUs) {
+							return fmt.Errorf("admission deferred descendant %q would grow to retained target %s", rel, fence.String())
+						}
+						break
+					}
+				}
+				if fence, ok := r.occupancyShrinkByRel[parent]; ok {
+					if !fence.IsSubsetOf(entry.CPUs) || !fence.IsSubsetOf(entry.ConfiguredCPUs) {
+						return fmt.Errorf("admission occupancy descendant %q would grow to Pod envelope %s", rel, fence.String())
+					}
+					break
+				}
+				// Match finalCPUSetForRel: a nearer explicit sibling target,
+				// not the Pod union, owns this descendant's transition.
+				if _, declared := r.dynamicByRel[parent]; declared {
+					break
+				}
 			}
 		}
 	}
