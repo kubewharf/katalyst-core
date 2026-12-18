@@ -18,6 +18,7 @@ package utils
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 
@@ -45,4 +46,43 @@ func TestIsTopologyConvergenceDeadline(t *testing.T) {
 			require.Equal(t, tc.want, IsTopologyConvergenceDeadline(tc.err))
 		})
 	}
+}
+
+func TestClassifyTopologyFailure(t *testing.T) {
+	t.Parallel()
+
+	deadline := &topology.AdjustmentBudgetExceededError{
+		Replans: 0, MaxReplans: 3, PhysicalWrites: 0, MaxWrites: 64,
+		Reason:  topology.ErrAdjustmentDeadlineExceeded,
+		Cause:   context.DeadlineExceeded,
+		Elapsed: 5e6, Budget: 5e6,
+	}
+	code, detail := ClassifyTopologyFailure(fmt.Errorf("wrap: %w", deadline))
+	require.Equal(t, TopologyFailureCodeDeadlineExceeded, code)
+	require.Contains(t, detail, "replans=0/3")
+	require.Contains(t, detail, "elapsed=5ms")
+	require.Contains(t, detail, "budget=5ms")
+
+	replan := &topology.AdjustmentBudgetExceededError{
+		Replans: 3, MaxReplans: 3, PhysicalWrites: 9, MaxWrites: 64,
+		Reason: topology.ErrAdjustmentReplanBudgetExceeded,
+	}
+	code, detail = ClassifyTopologyFailure(replan)
+	require.Equal(t, TopologyFailureCodeReplanExceeded, code)
+	require.Contains(t, detail, "replans=3/3")
+	require.Contains(t, detail, "physical_writes=9")
+
+	stale := &topology.PlanStaleError{Rel: "kubepods/pod-x", Resource: "identity", Current: "absent", Target: "old"}
+	code, detail = ClassifyTopologyFailure(stale)
+	require.Equal(t, TopologyFailureCodePlanStale, code)
+	require.Contains(t, detail, "rel=kubepods/pod-x")
+	require.Contains(t, detail, "resource=identity")
+
+	code, detail = ClassifyTopologyFailure(errors.New("unrelated topology text"))
+	require.Equal(t, TopologyFailureCodeOther, code)
+	require.Empty(t, detail)
+
+	code, detail = ClassifyTopologyFailure(nil)
+	require.Equal(t, TopologyFailureCodeNone, code)
+	require.Empty(t, detail)
 }
