@@ -26,7 +26,9 @@ import (
 	"golang.org/x/time/rate"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/wait"
+	runtimeapi "k8s.io/cri-api/pkg/apis/runtime/v1"
 	"k8s.io/klog/v2"
+	"k8s.io/kubernetes/pkg/kubelet/types"
 
 	"github.com/kubewharf/katalyst-core/pkg/config/agent/global"
 	"github.com/kubewharf/katalyst-core/pkg/config/agent/metaserver"
@@ -104,7 +106,7 @@ type KubeletPodCacheSyncEventRegistrar interface {
 
 type podFetcherImpl struct {
 	kubeletPodFetcher    KubeletPodFetcher
-	runtimePodFetcher    RuntimePodFetcher
+	runtimePodFetcher    *runtimePodFetcherImpl
 	kataContainerFetcher *KataContainerFetcher
 
 	kubeletPodsCache               map[string]*v1.Pod
@@ -143,13 +145,13 @@ func NewPodFetcher(
 	baseConf *global.BaseConfiguration, podConf *metaserver.PodConfiguration,
 	emitter metrics.MetricEmitter, cgroupRootPaths []string,
 ) (PodFetcher, error) {
-	runtimePodFetcher, err := NewRuntimePodFetcher(baseConf)
+	runtimePodFetcher, err := newRuntimePodFetcher(baseConf)
 	if err != nil {
 		klog.Errorf("init runtime pod fetcher failed: %v", err)
-		runtimePodFetcher = nil
+		initializeRuntimeCgroupPathHandlers(nil)
+	} else {
+		initializeRuntimeCgroupPathHandlers(runtimePodFetcher)
 	}
-
-	initializeRuntimeCgroupPathHandlers(runtimePodFetcher)
 
 	return &podFetcherImpl{
 		kubeletPodFetcher:            NewKubeletPodFetcher(baseConf),
@@ -254,22 +256,26 @@ func (w *podFetcherImpl) IsContainerRunningInRuntime(
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	pods, err := w.runtimePodFetcher.GetPods(false)
+	if podUID == "" || containerName == "" || containerID == "" {
+		return false, fmt.Errorf("runtime container identity is incomplete")
+	}
+	containers, err := w.runtimePodFetcher.listContainers(&runtimeapi.ContainerFilter{
+		Id:            containerID,
+		State:         &runtimeapi.ContainerStateValue{State: runtimeapi.ContainerState_CONTAINER_RUNNING},
+		LabelSelector: map[string]string{types.KubernetesPodUIDLabel: podUID},
+	})
 	if err != nil {
 		return false, fmt.Errorf("list running runtime containers: %w", err)
 	}
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	for _, pod := range pods {
-		if pod == nil || string(pod.UID) != podUID {
-			continue
-		}
-		for _, container := range pod.Containers {
-			if container != nil && container.Id == containerID &&
-				container.Metadata != nil && container.Metadata.Name == containerName {
-				return true, nil
-			}
+	for _, container := range containers {
+		if container != nil && container.Id == containerID &&
+			container.State == runtimeapi.ContainerState_CONTAINER_RUNNING &&
+			container.Labels[types.KubernetesPodUIDLabel] == podUID &&
+			container.Metadata != nil && container.Metadata.Name == containerName {
+			return true, nil
 		}
 	}
 	return false, nil
