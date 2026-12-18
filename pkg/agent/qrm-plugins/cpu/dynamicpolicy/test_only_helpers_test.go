@@ -44,7 +44,7 @@ func (p *DynamicPolicy) adjustPoolsAndIsolatedEntriesWithRampUpFloor(
 	return p.adjustPoolsAndIsolatedEntriesWithRampUpFloorForModeAtRevision(
 		context.Background(), poolsQuantityMap, isolatedQuantityMap, entries, machineState, persistCheckpoint,
 		explicitRampUpFloor, runCPUSetHandlers, p.state.GetRevision(),
-		defaultShareMaterializationNormal, p.config.dynamicConfig.GetDynamicConfiguration())
+		defaultShareMaterializationNormal, p.config.dynamicConfig.GetDynamicConfiguration(), false)
 }
 
 // publishAdvisorPostCommitTargetInMemory swaps the published advisor

@@ -4120,7 +4120,7 @@ func TestAdjustPoolsAndIsolatedEntriesUsesFrozenAttemptConfiguration(t *testing.
 		false,
 		p.state.GetRevision(),
 		defaultShareMaterializationNormal,
-		attemptConf,
+		attemptConf, false,
 	)
 	require.ErrorContains(t, err,
 		`insufficient capacity for owned pool "share-numa0" in numa 0: requested 6 cpus, allocated 4`)
