@@ -502,11 +502,11 @@ func BuildCPUSetPartitionView(state cpustate.ReadonlyState, topology *machine.CP
 			view.DesiredReclaimEffective.String(), view.ReclaimEffective.String(), view.Dedicated.String(),
 			view.Isolation.String(), view.Reserve.String(), opts.HardPartitionEnabled, allowOverlap)
 	}
-	rebuildDesiredPoolOwners(view, podEntries)
+	rebuildDesiredPoolOwners(view, podEntries, topology)
 	return view, pendingSharedProjection
 }
 
-func rebuildDesiredPoolOwners(view *model.DesiredView, podEntries cpustate.PodEntries) {
+func rebuildDesiredPoolOwners(view *model.DesiredView, podEntries cpustate.PodEntries, topology *machine.CPUTopology) {
 	view.PoolOwners = map[model.CPUSetPoolIdentity]model.DesiredPoolOwner{}
 	recordDesiredPoolOwner(
 		view.PoolOwners,
@@ -543,6 +543,22 @@ func rebuildDesiredPoolOwners(view *model.DesiredView, podEntries cpustate.PodEn
 				allocation.ContainerName,
 				allocation.AllocationResult,
 			)
+			if allocation.CheckDedicatedNUMABindingNUMAExclusive() && topology != nil {
+				owner := view.PoolOwners[identity]
+				for numaID := range allocation.TopologyAwareAssignments {
+					owner.ExclusiveCPUSet = owner.ExclusiveCPUSet.Union(topology.CPUDetails.CPUsInNUMANodes(numaID))
+				}
+				// Match the existing exclusive-domain fallback for older checkpoints.
+				if len(allocation.TopologyAwareAssignments) == 0 {
+					for _, numaID := range topology.CPUDetails.NUMANodes().ToSliceNoSortInt() {
+						numaCPUs := topology.CPUDetails.CPUsInNUMANodes(numaID)
+						if !allocation.AllocationResult.Intersection(numaCPUs).IsEmpty() {
+							owner.ExclusiveCPUSet = owner.ExclusiveCPUSet.Union(numaCPUs)
+						}
+					}
+				}
+				view.PoolOwners[identity] = owner
+			}
 		}
 	}
 }
@@ -555,7 +571,10 @@ func LeafPoolIdentityForAllocation(allocation *cpustate.AllocationInfo) (model.C
 	if allocation == nil {
 		return model.CPUSetPoolIdentity{}, false
 	}
-	if allocation.RampUp && allocation.CheckSharedNUMABinding() {
+	if allocation.RampUp && (allocation.CheckSharedNUMABinding() ||
+		(allocation.CheckShared() && allocation.OwnerPoolName == commonstate.EmptyOwnerPoolName)) {
+		// A temporary allocation has no steady pool capacity, even when its
+		// request names a pool that already has resident allocations.
 		return model.CPUSetPoolIdentity{}, false
 	}
 

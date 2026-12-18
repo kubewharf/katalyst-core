@@ -1692,6 +1692,56 @@ func TestFourSharedPendingNoUUE(t *testing.T) {
 	}
 }
 
+// SMT closure protects the partition, not another business owner's threads.
+func TestShadowLogicalOwnershipBeforeSMTClosure(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name         string
+		pending      machine.CPUSet
+		otherPending bool
+		exclusive    bool
+		wantHold     bool
+	}{
+		{name: "sibling_only", pending: machine.NewCPUSet(8)},
+		{name: "exclusive_numa", pending: machine.NewCPUSet(8), exclusive: true, wantHold: true},
+		{name: "logical_overlap", pending: machine.NewCPUSet(8, 24), wantHold: true},
+		{name: "other_owner_also_pending", pending: machine.NewCPUSet(24), otherPending: true, wantHold: true},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			topo := make4NUMASMTTopology()
+			base := baseR3View(t)
+			base.Dedicated = machine.NewCPUSet(24)
+			base.PoolOwners[model.CPUSetPoolIdentity{Kind: model.CPUSetPoolKindDedicated, PodName: "other"}] = model.DesiredPoolOwner{
+				ProofPodUID: "other", ExpectedCPUSet: machine.NewCPUSet(24),
+			}
+			if tc.exclusive {
+				id := model.CPUSetPoolIdentity{Kind: model.CPUSetPoolKindDedicated, PodName: "other"}
+				owner := base.PoolOwners[id]
+				owner.ExclusiveCPUSet = topo.CPUDetails.CPUsInNUMANodes(0)
+				base.PoolOwners[id] = owner
+			}
+			before := base.DeepCopy()
+			protections := []topology.PendingProtection{{PodUID: "shared", CPUs: tc.pending}}
+			if tc.otherPending {
+				protections = append(protections, topology.PendingProtection{PodUID: "other", CPUs: machine.NewCPUSet(24)})
+			}
+			sh := DeriveShadowPartition(base, topo, protections)
+			if sh.HoldCurrent != tc.wantHold || (tc.wantHold && sh.HoldReason != HoldReasonHardCollision) {
+				t.Fatalf("hold=%v reason=%s, want collision=%v", sh.HoldCurrent, sh.HoldReason, tc.wantHold)
+			}
+			if !tc.wantHold && (!sh.ExactWhole.Equals(machine.NewCPUSet(8, 24)) || !sh.ReclaimEffective.Equals(base.DesiredReclaimEffective)) {
+				t.Fatalf("partition closure/floor lost: whole=%s reclaim=%s", sh.ExactWhole, sh.ReclaimEffective)
+			}
+			if !base.Dedicated.Equals(before.Dedicated) || !base.DesiredReclaimEffective.Equals(before.DesiredReclaimEffective) ||
+				!base.PoolOwners[model.CPUSetPoolIdentity{Kind: model.CPUSetPoolKindDedicated, PodName: "other"}].ExpectedCPUSet.Equals(machine.NewCPUSet(24)) {
+				t.Fatal("shadow mutated canonical owner or allocation")
+			}
+		})
+	}
+}
+
 func allCPUs(topo *machine.CPUTopology) machine.CPUSet {
 	cpus := machine.NewCPUSet()
 	for i := 0; i < topo.NumCPUs; i++ {

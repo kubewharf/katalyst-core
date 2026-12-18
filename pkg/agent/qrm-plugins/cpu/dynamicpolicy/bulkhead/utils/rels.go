@@ -21,7 +21,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"sync"
 
 	"github.com/kubewharf/katalyst-core/pkg/agent/qrm-plugins/cpu/dynamicpolicy/bulkhead/model"
 	bulkheadconfig "github.com/kubewharf/katalyst-core/pkg/config/agent/qrm/bulkhead"
@@ -45,13 +44,6 @@ var (
 	ErrContainerNotRunning      = errors.New("container not running")
 )
 
-type containerIdentityRefreshScopeKey struct{}
-
-type containerIdentityRefreshState struct {
-	once sync.Once
-	err  error
-}
-
 type ContainerRelPathResolveError struct {
 	Stage ContainerRelPathResolveStage
 	Err   error
@@ -69,10 +61,6 @@ func (e *ContainerRelPathResolveError) Unwrap() error {
 		return nil
 	}
 	return e.Err
-}
-
-func ResolveContainerRelPath(metaServer *metaserver.MetaServer, podUID, containerName string) (string, error) {
-	return ResolveContainerRelPathWithContext(context.Background(), metaServer, podUID, containerName)
 }
 
 func getContainerIdentityFetcher(metaServer *metaserver.MetaServer) (metapod.ContainerIdentityFetcher, error) {
@@ -98,44 +86,19 @@ func getContainerIDWithContext(
 	return fetcher.GetContainerIDWithContext(ctx, podUID, containerName)
 }
 
-// WithContainerIdentityRefreshScope limits identity-cache refreshes to one
-// attempt for all container resolutions sharing the returned context.
-func WithContainerIdentityRefreshScope(ctx context.Context) context.Context {
-	if _, ok := ctx.Value(containerIdentityRefreshScopeKey{}).(*containerIdentityRefreshState); ok {
-		return ctx
-	}
-	return context.WithValue(ctx, containerIdentityRefreshScopeKey{}, &containerIdentityRefreshState{})
-}
-
-func refreshContainerIdentityCache(ctx context.Context, metaServer *metaserver.MetaServer) error {
-	fetcher, err := getContainerIdentityFetcher(metaServer)
-	if err != nil {
-		return err
-	}
-	return fetcher.RefreshKubeletPodCache(ctx)
-}
-
-// RefreshContainerIdentityCache refreshes the container identity source. When
-// called with a refresh-scoped context, all callers observe the same result.
-func RefreshContainerIdentityCache(ctx context.Context, metaServer *metaserver.MetaServer) error {
-	if state, ok := ctx.Value(containerIdentityRefreshScopeKey{}).(*containerIdentityRefreshState); ok {
-		state.once.Do(func() {
-			state.err = refreshContainerIdentityCache(ctx, metaServer)
-		})
-		return state.err
-	}
-	return refreshContainerIdentityCache(ctx, metaServer)
-}
-
 func getFreshContainerIDWithContext(
 	ctx context.Context,
 	metaServer *metaserver.MetaServer,
 	podUID, containerName string,
 ) (string, error) {
-	if err := RefreshContainerIdentityCache(ctx, metaServer); err != nil {
+	fetcher, err := getContainerIdentityFetcher(metaServer)
+	if err != nil {
 		return "", err
 	}
-	return getContainerIDWithContext(ctx, metaServer, podUID, containerName)
+	if err := fetcher.RefreshKubeletPodCache(ctx); err != nil {
+		return "", err
+	}
+	return fetcher.GetContainerIDWithContext(ctx, podUID, containerName)
 }
 
 func ensureContainerRunning(
@@ -255,7 +218,6 @@ func ResolveContainerRelPathAndIDCacheOnlyWithContext(
 func CollectActiveRels(
 	cfg bulkheadconfig.BulkheadConfiguration,
 	view *model.CPUSetPartitionView,
-	metaServer *metaserver.MetaServer,
 	reclaimSiblings []string,
 	relExists RelExistsFunc,
 ) map[string]struct{} {
@@ -295,18 +257,5 @@ func CollectActiveRels(
 		}
 	}
 
-	if view != nil && metaServer != nil {
-		for podUID, containers := range view.ContainerCPUSetByPod {
-			for containerName := range containers {
-				rel, err := ResolveContainerRelPath(metaServer, podUID, containerName)
-				if err != nil {
-					general.InfofV(5, "bulkhead: CollectActiveRels resolve container rel failed, pod=%q container=%q err=%v",
-						podUID, containerName, err)
-					continue
-				}
-				addIfExists(rel)
-			}
-		}
-	}
 	return out
 }
