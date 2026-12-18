@@ -396,6 +396,9 @@ func TestBuildAdjustmentCommitOverrideFromPodEntriesHandlesDirectContainerOverla
 
 	p, cleanup := newReclaimReuseTestPolicy(t)
 	defer cleanup()
+	// Dedicated overlap is trimmed only when physical topology isolation is active.
+	p.config.dynamicConfig.GetDynamicConfiguration().BulkheadConfig.Enable = true
+	p.config.dynamicConfig.GetDynamicConfiguration().BulkheadConfig.EnableBulkheadCpusetTopology = true
 
 	newEntries := state.PodEntries{
 		commonstate.PoolNameReclaim: {
