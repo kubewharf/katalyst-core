@@ -304,7 +304,7 @@ func (p plugin3) GetEvictPods(_ context.Context, _ *pluginapi.GetEvictPodsReques
 }
 
 func makeEvictionManager(t *testing.T) *EvictionManger {
-	mgr, err := NewEvictionManager(&client.GenericClientSet{}, nil, makeMetaServer(), metrics.DummyMetrics{}, makeConf())
+	mgr, err := NewEvictionManager(&client.GenericClientSet{KubeClient: fake.NewSimpleClientset()}, nil, makeMetaServer(), metrics.DummyMetrics{}, makeConf())
 	assert.NoError(t, err)
 	mgr.endpoints = map[string]endpointpkg.Endpoint{
 		"plugin1": &plugin1{},
@@ -631,7 +631,7 @@ func TestEvictionManager_getEvictionRecords(t *testing.T) {
 		}
 
 		// Create eviction manager with mock record manager
-		mgr, err := NewEvictionManager(&client.GenericClientSet{}, nil, makeMetaServer(), metrics.DummyMetrics{}, makeConf())
+		mgr, err := NewEvictionManager(&client.GenericClientSet{KubeClient: fake.NewSimpleClientset()}, nil, makeMetaServer(), metrics.DummyMetrics{}, makeConf())
 		assert.NoError(t, err)
 		mgr.recordManager = mockRecordManager
 
@@ -696,7 +696,7 @@ func TestEvictionManager_getEvictionRecords(t *testing.T) {
 		}
 
 		// Create eviction manager with mock record manager
-		mgr, err := NewEvictionManager(&client.GenericClientSet{}, nil, makeMetaServer(), metrics.DummyMetrics{}, makeConf())
+		mgr, err := NewEvictionManager(&client.GenericClientSet{KubeClient: fake.NewSimpleClientset()}, nil, makeMetaServer(), metrics.DummyMetrics{}, makeConf())
 		assert.NoError(t, err)
 		mgr.recordManager = mockRecordManager
 
@@ -728,7 +728,7 @@ func TestEvictionManager_getEvictionRecords(t *testing.T) {
 		}
 
 		// Create eviction manager with mock record manager
-		mgr, err := NewEvictionManager(&client.GenericClientSet{}, nil, makeMetaServer(), metrics.DummyMetrics{}, makeConf())
+		mgr, err := NewEvictionManager(&client.GenericClientSet{KubeClient: fake.NewSimpleClientset()}, nil, makeMetaServer(), metrics.DummyMetrics{}, makeConf())
 		assert.NoError(t, err)
 		mgr.recordManager = mockRecordManager
 

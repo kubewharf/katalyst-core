@@ -29,6 +29,7 @@ import (
 
 	"github.com/kubewharf/katalyst-api/pkg/consts"
 	"github.com/kubewharf/katalyst-core/pkg/util/machine"
+	"google.golang.org/protobuf/proto"
 )
 
 func TestDynamicPolicy_numaBindingHintHandler(t *testing.T) {
@@ -607,7 +608,7 @@ func TestDynamicPolicy_numaBindingHintHandler(t *testing.T) {
 				assert.Error(t, err)
 			} else {
 				assert.NoError(t, err)
-				assert.Equal(t, tt.want, got)
+				assert.True(t, proto.Equal(tt.want, got))
 			}
 		})
 	}
