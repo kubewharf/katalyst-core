@@ -2870,16 +2870,23 @@ func (p *DynamicPolicy) applyAdvisorNonPoolContainerEntries(
 				newEntries[podUID][containerName].TopologyAwareAssignments = topologyAwareAssignments
 				newEntries[podUID][containerName].OriginalTopologyAwareAssignments = machine.DeepcopyCPUAssignment(topologyAwareAssignments)
 			case consts.PodAnnotationQoSLevelSharedCores:
-				_, advisorReturnedAllocation := resp.GetCalculationInfo(podUID, containerName)
-				if allocationInfo.RampUp &&
-					allocationInfo.CheckSharedNUMABinding() &&
-					allocationInfo.OwnerPoolName == commonstate.EmptyOwnerPoolName &&
-					!advisorReturnedAllocation {
-					// Unadvised SNB ramp-up keeps its current allocation; the bulkhead
-					// partition view protects its exact CPUs from the final reclaim pool,
-					// so no preservation tri-state is needed here.
-					general.Infof("pod: %s/%s container: %s is an unadvised shared numa-binding ramp-up allocation, preserve its current allocation",
-						allocationInfo.PodNamespace, allocationInfo.PodName, allocationInfo.ContainerName)
+				calculationInfo, advisorReturnedAllocation := resp.GetCalculationInfo(podUID, containerName)
+				if allocationInfo.RampUp && allocationInfo.CheckSharedNUMABinding() {
+					if advisorReturnedAllocation && calculationInfo == nil {
+						return fmt.Errorf("nil calculation info for pod %s container %s", podUID, containerName)
+					}
+					// SNB keeps its admitted NUMA-local allocation instead of the
+					// global rampUpCPUs, which excludes NUMA-binding share pools.
+					// Once advised, release reclaim CPUs before the view protects
+					// the surviving exact allocation; unadvised SNB stays protected.
+					if advisorReturnedAllocation && !resp.AllowSharedCoresOverlapReclaimedCores {
+						if err := p.rematerializeRampUpSharedAgainstReclaim(state.PodEntries{
+							podUID:                      {containerName: newEntries[podUID][containerName]},
+							commonstate.PoolNameReclaim: newEntries[commonstate.PoolNameReclaim],
+						}, p.latestAppliedReclaimCPUSet()); err != nil {
+							return err
+						}
+					}
 					continue containerLoop
 				}
 
