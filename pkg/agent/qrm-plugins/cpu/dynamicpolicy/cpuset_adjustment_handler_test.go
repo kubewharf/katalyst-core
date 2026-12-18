@@ -1512,6 +1512,79 @@ func TestAdvisorPostCommitConvergenceDeadlineWithStageFailureKeepsWriterFence(t 
 	p.adjustment.cpuSetAdjustmentRetryMu.Unlock()
 }
 
+func TestDeferredHandoffDoesNotCrossEarlierHandler(t *testing.T) {
+	t.Parallel()
+	for _, earlier := range []bool{false, true} {
+		earlier := earlier
+		t.Run(fmt.Sprint(earlier), func(t *testing.T) {
+			t.Parallel()
+			p := &DynamicPolicy{adjustment: adjustmentComponent{cpuSetAdjustmentHandlers: map[string]cpusetutil.CPUSetAdjustmentHandler{
+				"b": func(context.Context, cpusetutil.CPUSetAdjustmentHandlerCtx) error {
+					return &bulkhead.TopologyDeferredError{WithoutEffects: true}
+				},
+			}}}
+			if earlier {
+				p.adjustment.cpuSetAdjustmentHandlers["a"] = func(context.Context, cpusetutil.CPUSetAdjustmentHandlerCtx) error { return nil }
+			}
+			p.Lock()
+			err := p.runCPUSetAdjustmentHandlers(context.Background())
+			p.Unlock()
+			var deferred *bulkhead.TopologyDeferredError
+			require.ErrorAs(t, err, &deferred)
+			require.Equal(t, !earlier, deferred.WithoutEffects)
+		})
+	}
+}
+
+func TestDeferredRetryCannotEraseEarlierUnverifiedEffects(t *testing.T) {
+	t.Parallel()
+	p, cleanup := newReclaimReuseTestPolicy(t)
+	defer cleanup()
+	p.applyHeadroomHook = func(*advisorapi.ListAndWatchResponse) error { return nil }
+	p.applyCgroupConfigsHook = func(*advisorapi.ListAndWatchResponse) error { return nil }
+	p.markAdvisorApplyFailedHook = func(uint64) {}
+	calls := 0
+	p.runCPUSetAdjustmentHandlersHook = func(context.Context, ...cpusetutil.CPUSetAdjustmentMode) error {
+		calls++
+		if calls == 1 {
+			return errors.New("unverified partial attempt")
+		}
+		return &bulkhead.TopologyDeferredError{WithoutEffects: true}
+	}
+	p.Lock()
+	defer p.Unlock()
+	target := p.publishAdvisorPostCommitTarget(&advisorapi.ListAndWatchResponse{}, p.state.GetRevision())
+	require.Error(t, p.reconcileAdvisorPostCommitTarget(context.Background(), target))
+	require.Error(t, p.reconcileAdvisorPostCommitTarget(context.Background(), target))
+	require.False(t, target.writerFenceReleased)
+	require.True(t, target.deferredHandoffDenied)
+}
+
+func TestAdvisorPostCommitVerifiedDeferredHandoff(t *testing.T) {
+	t.Parallel()
+	for _, safe := range []bool{false, true} {
+		safe := safe
+		t.Run(fmt.Sprint(safe), func(t *testing.T) {
+			t.Parallel()
+			p, cleanup := newReclaimReuseTestPolicy(t)
+			defer cleanup()
+			p.applyHeadroomHook = func(*advisorapi.ListAndWatchResponse) error { return nil }
+			p.applyCgroupConfigsHook = func(*advisorapi.ListAndWatchResponse) error { return nil }
+			p.runCPUSetAdjustmentHandlersHook = func(context.Context, ...cpusetutil.CPUSetAdjustmentMode) error {
+				return &bulkhead.TopologyDeferredError{Note: "hold", WithoutEffects: safe}
+			}
+			p.markAdvisorApplyFailedHook = func(uint64) {}
+			p.Lock()
+			target := p.publishAdvisorPostCommitTarget(&advisorapi.ListAndWatchResponse{}, p.state.GetRevision())
+			err := p.reconcileAdvisorPostCommitTarget(context.Background(), target)
+			p.Unlock()
+			require.ErrorIs(t, err, bulkhead.ErrTopologyDeferred)
+			require.Equal(t, safe, target.writerFenceReleased)
+			require.NotNil(t, p.adjustment.advisorPostCommitTarget)
+		})
+	}
+}
+
 func TestAdvisorPostCommitNewRevisionSupersedesStaleTarget(t *testing.T) {
 	t.Parallel()
 	p, cleanup := newReclaimReuseTestPolicy(t)

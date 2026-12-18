@@ -343,7 +343,7 @@ func (p *CPUSetTopologyPlugin) Apply(
 	var holdDiag *shadowHoldDiagnosticError
 	if errors.As(err, &holdDiag) {
 		general.Infof("cpuset_topology: shadow hold-current deferring cycle err=%v", err)
-		return bulkheadapi.TopologyOutcome{Level: bulkheadapi.ConvergenceLevelDeferred, Note: holdDiag.note}, nil
+		return bulkheadapi.TopologyOutcome{Level: bulkheadapi.ConvergenceLevelDeferred, Note: holdDiag.note, DeferredWithoutEffects: holdDiag.withoutEffects}, nil
 	}
 	if errors.Is(err, bulkheadutils.ErrShadowHoldCurrent) {
 		general.Infof("cpuset_topology: shadow hold-current deferring cycle err=%v", err)
@@ -380,8 +380,9 @@ func holdCurrentOutcome() bulkheadapi.TopologyOutcome {
 // classification via errors.Is is unchanged. It is a diagnostic carrier only:
 // it changes no hold decision, replan disposition, or write path.
 type shadowHoldDiagnosticError struct {
-	reason string
-	note   string
+	reason         string
+	note           string
+	withoutEffects bool
 }
 
 func (e *shadowHoldDiagnosticError) Error() string {
@@ -722,12 +723,20 @@ func (p *CPUSetTopologyPlugin) runNormalAdjustment(
 	}
 	budget := topology.NewAdjustmentBudget(
 		ctx, topologyBudgetFromConfig(p.cfg.TopologyConvergenceBudget))
+	attempts := 0
 	attempt := func(ctx context.Context, in bulkheadapi.HandlerContext, b *topology.AdjustmentBudget) (topology.ConvergenceResult, error) {
+		attempts++
 		var result topology.ConvergenceResult
 		err := p.adjustOnceWithResult(ctx, in, b, &result, publish)
 		return result, err
 	}
-	_, err := runCPUSetTopologyAdjustmentWithResult(ctx, in, budget, attempt)
+	result, err := runCPUSetTopologyAdjustmentWithResult(ctx, in, budget, attempt)
+	var hold *shadowHoldDiagnosticError
+	if errors.As(err, &hold) {
+		// Only the first attempt can have reached the read-only hold without
+		// any earlier directory initialization, forward write, or rollback.
+		hold.withoutEffects = attempts == 1 && result.Attempted == 0 && budget.CumulativeWrites() == 0
+	}
 	scheduleFixedPointRetry(in.Mode, err, in.ScheduleFullRetry)
 	return err
 }
@@ -911,9 +920,6 @@ func (p *CPUSetTopologyPlugin) adjustOnceWithResult(
 		protections = bulkheadutils.ProjectPendingProtectionsToDesiredNonReclaim(
 			in.DesiredView, in.Topology, protections, in.AppliedView)
 	}
-	if err := p.ensureBulkheadReclaimSiblingDirs(ctx, siblings); err != nil {
-		return fmt.Errorf("ensure bulkhead reclaim sibling cgroups: %w", err)
-	}
 	protectedPending := pendingProtectionCPUSetUnion(protections)
 	protectedByRel := pendingProtectedCPUSetByResolvedScopes(protections)
 	if deadlineErr := admissionStageDeadlineError(ctx, "protect pending container cpuset"); deadlineErr != nil {
@@ -989,6 +995,9 @@ func (p *CPUSetTopologyPlugin) adjustOnceWithResult(
 		if err != nil {
 			return fmt.Errorf("build shadow bulkhead topology dag: %w", err)
 		}
+	}
+	if err := p.ensureBulkheadReclaimSiblingDirs(ctx, siblings); err != nil {
+		return fmt.Errorf("ensure bulkhead reclaim sibling cgroups: %w", err)
 	}
 	if in.Mode.OrFullDefault() == cpusetutil.CPUSetAdjustmentModeAdmission {
 		effectiveReclaim := in.DesiredView.DesiredReclaimEffective

@@ -136,6 +136,7 @@ func TestFullPendingHoldZeroWritesCompleteChain(t *testing.T) {
 
 	p, cg, desired, in := newFullPendingHoldPlugin(t)
 
+	p.cfg.BulkheadReclaimRelPaths = []string{"reclaim"}
 	beforeReclaim := desired.ReclaimEffective.Clone()
 	beforeNonReclaim := desired.NonReclaimPool.Clone()
 	beforePending := desired.ContainerCPUSetByPod["hold-full-pending"]["main"].Clone()
@@ -146,6 +147,9 @@ func TestFullPendingHoldZeroWritesCompleteChain(t *testing.T) {
 	}
 	if outcome.Level != bulkheadapi.ConvergenceLevelDeferred {
 		t.Fatalf("outcome level = %v, want Deferred", outcome.Level)
+	}
+	if !outcome.DeferredWithoutEffects {
+		t.Fatal("first read-only hold must prove handoff eligibility")
 	}
 	if outcome.View != nil {
 		t.Fatalf("hold outcome must not attach an AppliedView (no final snapshot published): %+v", outcome.View)
