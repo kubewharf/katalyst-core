@@ -47,6 +47,7 @@ import (
 	"github.com/kubewharf/katalyst-core/pkg/metrics"
 	"github.com/kubewharf/katalyst-core/pkg/util/machine"
 	utilmetric "github.com/kubewharf/katalyst-core/pkg/util/metric"
+	"google.golang.org/protobuf/proto"
 )
 
 func generateTestMetricsFetcher(val0, val1 float64) *metric.FakeMetricsFetcher {
@@ -1196,7 +1197,7 @@ func TestMemoryBandwidthOptimizer_OptimizeHints(t *testing.T) {
 			} else {
 				assert.NoErrorf(t, err, "test: %v", tt.name)
 			}
-			assert.Equalf(t, tt.wantHints, tt.args.hints, "test: %v", tt.name)
+			assert.Truef(t, proto.Equal(tt.wantHints, tt.args.hints), "test: %v", tt.name)
 		})
 	}
 }

@@ -68,11 +68,11 @@ jobs:
         shell: bash
         run: |
           cd "$RUNNER_TEMP"
-          curl --fail --location --silent --show-error -o golangci-lint.tar.gz https://github.com/golangci/golangci-lint/releases/download/v1.52.2/golangci-lint-1.52.2-linux-amd64.tar.gz
-          printf '%s  golangci-lint.tar.gz\n' c9cf72d12058a131746edd409ed94ccd578fbd178899d1ed41ceae3ce5f54501 | sha256sum --check
+          curl --fail --location --silent --show-error -o golangci-lint.tar.gz https://github.com/golangci/golangci-lint/releases/download/v2.4.0/golangci-lint-2.4.0-linux-amd64.tar.gz
+          printf '%s  golangci-lint.tar.gz\n' fae792524c04424c0ac369f5b8076f04b45cf29fc945a370e55d369a8dc11840 | sha256sum --check
           tar -xzf golangci-lint.tar.gz
           cd "$GITHUB_WORKSPACE"
-          "$RUNNER_TEMP/golangci-lint-1.52.2-linux-amd64/golangci-lint" run --verbose --out-format=github-actions,colored-line-number --config .golangci.yml
+          "$RUNNER_TEMP/golangci-lint-2.4.0-linux-amd64/golangci-lint" run --verbose --config .golangci.yml
 
   build:
     name: Build
@@ -101,7 +101,7 @@ jobs:
       - name: Check parallel
         run: |
           echo "refer to https://github.com/kunwardeep/paralleltest for detailed info" &&
-          GO111MODULE=on go install github.com/kunwardeep/paralleltest@v1.0.10 &&
+          GO111MODULE=on go install github.com/kunwardeep/paralleltest@v1.0.16 &&
           paralleltest `go list ./... | grep -E -v "pkg/scheduler|pkg/controller/resource-recommend|pkg/util/resource-recommend|pkg/util/machine|pkg/agent/qrm-plugins/sriov/policy"`
 
   unit-test:

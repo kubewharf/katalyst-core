@@ -23,12 +23,17 @@ import (
 	"time"
 
 	v1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
+	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/util/sets"
 	corelisters "k8s.io/client-go/listers/core/v1"
+	discoverylisters "k8s.io/client-go/listers/discovery/v1"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
 
 	katalystbase "github.com/kubewharf/katalyst-core/cmd/base"
 	"github.com/kubewharf/katalyst-core/pkg/config/generic"
+	"github.com/kubewharf/katalyst-core/pkg/util/compatibility"
 )
 
 func init() {
@@ -44,17 +49,36 @@ type serviceSinglePortSDManager struct {
 	name      string
 	portName  string
 
-	svcLister  corelisters.ServiceLister
-	epLister   corelisters.EndpointsLister
-	syncedFunc []cache.InformerSynced
+	svcLister   corelisters.ServiceLister
+	epLister    corelisters.EndpointsLister
+	sliceLister discoverylisters.EndpointSliceLister
+	syncedFunc  []cache.InformerSynced
 }
 
 func NewServiceSinglePortSDManager(ctx context.Context, agentCtx *katalystbase.GenericContext,
 	conf *generic.ServiceDiscoveryConf,
 ) (ServiceDiscoveryManager, error) {
 	klog.Infof("%v sd manager enabled with conf: %+v", ServiceDiscoveryServiceSinglePort, conf.ServiceSinglePortSDConf)
+	version, err := compatibility.NewKubernetesVersionResolver(agentCtx.Client.DiscoveryClient,
+		compatibility.KubernetesVersionConfig{
+			APIName: "service endpoint discovery",
+			Candidates: []compatibility.KubernetesVersionCandidate{
+				{
+					Resource:               "endpointslices",
+					DiscoveryGroupVersions: []string{discoveryv1.SchemeGroupVersion.String()},
+					SupportedVersions:      []string{discoveryv1.SchemeGroupVersion.String()},
+				},
+				{
+					Resource:               "endpoints",
+					DiscoveryGroupVersions: []string{v1.SchemeGroupVersion.String()},
+					SupportedVersions:      []string{v1.SchemeGroupVersion.String()},
+				},
+			},
+		}).Get(ctx)
+	if err != nil {
+		return nil, err
+	}
 	svcInformer := agentCtx.KubeInformerFactory.Core().V1().Services()
-	epInformer := agentCtx.KubeInformerFactory.Core().V1().Endpoints()
 
 	s := &serviceSinglePortSDManager{
 		ctx: ctx,
@@ -63,12 +87,20 @@ func NewServiceSinglePortSDManager(ctx context.Context, agentCtx *katalystbase.G
 		name:      conf.ServiceSinglePortSDConf.Name,
 		portName:  conf.ServiceSinglePortSDConf.PortName,
 
-		epLister:  epInformer.Lister(),
 		svcLister: svcInformer.Lister(),
 		syncedFunc: []cache.InformerSynced{
 			svcInformer.Informer().HasSynced,
-			epInformer.Informer().HasSynced,
 		},
+	}
+	// Start only the supported informer; EndpointSlice v1 is unavailable on 1.18 clusters.
+	if version == discoveryv1.SchemeGroupVersion.String() {
+		informer := agentCtx.KubeInformerFactory.Discovery().V1().EndpointSlices()
+		s.sliceLister = informer.Lister()
+		s.syncedFunc = append(s.syncedFunc, informer.Informer().HasSynced)
+	} else {
+		informer := agentCtx.KubeInformerFactory.Core().V1().Endpoints()
+		s.epLister = informer.Lister()
+		s.syncedFunc = append(s.syncedFunc, informer.Informer().HasSynced)
 	}
 	return s, nil
 }
@@ -79,6 +111,10 @@ func (s *serviceSinglePortSDManager) GetEndpoints() ([]string, error) {
 	svc, err := s.svcLister.Services(s.namespace).Get(s.name)
 	if err != nil {
 		return nil, err
+	}
+
+	if s.sliceLister != nil {
+		return s.getEndpointsFromSlices(svc.Name)
 	}
 
 	eps, err := s.epLister.Endpoints(s.namespace).Get(svc.Name)
@@ -98,6 +134,53 @@ func (s *serviceSinglePortSDManager) GetEndpoints() ([]string, error) {
 		}
 	}
 	return res, nil
+}
+
+func (s *serviceSinglePortSDManager) getEndpointsFromSlices(serviceName string) ([]string, error) {
+	slices, err := s.sliceLister.EndpointSlices(s.namespace).List(labels.SelectorFromSet(labels.Set{
+		discoveryv1.LabelServiceName: serviceName,
+	}))
+	if err != nil {
+		return nil, err
+	}
+	if len(slices) == 0 {
+		return nil, fmt.Errorf("no endpoint slices available for service %q", serviceName)
+	}
+
+	results := sets.NewString()
+	for _, slice := range slices {
+		// Reuse the existing TCP check and address formatting for both API versions.
+		subset := v1.EndpointSubset{}
+		for _, port := range slice.Ports {
+			if port.Name == nil || *port.Name != s.portName || port.Port == nil || *port.Port <= 0 || *port.Port > 65535 ||
+				(port.Protocol != nil && *port.Protocol != v1.ProtocolTCP) {
+				continue
+			}
+			subset.Ports = append(subset.Ports, v1.EndpointPort{Name: *port.Name, Port: *port.Port})
+		}
+		for _, endpoint := range slice.Endpoints {
+			// Unset readiness means ready, matching EndpointSlice semantics.
+			if endpoint.Conditions.Ready != nil && !*endpoint.Conditions.Ready {
+				continue
+			}
+			for _, address := range endpoint.Addresses {
+				subset.Addresses = append(subset.Addresses, v1.EndpointAddress{IP: address})
+			}
+		}
+		if len(subset.Ports) == 0 || len(subset.Addresses) == 0 {
+			continue
+		}
+		addresses, err := s.getValidAddresses(&subset)
+		if err != nil {
+			klog.Errorf("endpoint slice %s get valid address err: %v", slice.Name, err)
+			continue
+		}
+		results.Insert(addresses...)
+	}
+	if results.Len() == 0 {
+		return nil, fmt.Errorf("no valid endpoint exists for service %q", serviceName)
+	}
+	return results.List(), nil
 }
 
 func (s *serviceSinglePortSDManager) Run() error {

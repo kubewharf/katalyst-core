@@ -21,6 +21,7 @@ import (
 	"flag"
 	"fmt"
 	"io/ioutil"
+	"maps"
 	"net"
 	"os"
 	"path"
@@ -49,7 +50,6 @@ import (
 	"k8s.io/apimachinery/pkg/util/uuid"
 	"k8s.io/klog/v2"
 	pluginapi "k8s.io/kubelet/pkg/apis/resourceplugin/v1alpha1"
-	maputil "k8s.io/kubernetes/pkg/util/maps"
 
 	"github.com/kubewharf/katalyst-api/pkg/consts"
 	katalystbase "github.com/kubewharf/katalyst-core/cmd/base"
@@ -81,6 +81,7 @@ import (
 	"github.com/kubewharf/katalyst-core/pkg/util/asyncworker"
 	"github.com/kubewharf/katalyst-core/pkg/util/machine"
 	"github.com/kubewharf/katalyst-core/pkg/util/qos"
+	"google.golang.org/protobuf/proto"
 )
 
 const (
@@ -1594,7 +1595,7 @@ func TestAllocate(t *testing.T) {
 			as.Nil(err)
 
 			tc.expectedResp.PodUid = tc.req.PodUid
-			as.Equalf(tc.expectedResp, resp, "failed in test case: %s", tc.name)
+			as.Truef(proto.Equal(tc.expectedResp, resp), "failed in test case: %s", tc.name)
 
 			if tc.expectedAllocationInfos != nil {
 				for resourceName, expectedAllocationInfo := range tc.expectedAllocationInfos {
@@ -2571,7 +2572,7 @@ func TestGetTopologyHints(t *testing.T) {
 			as.Nil(err)
 
 			tc.expectedResp.PodUid = tc.req.PodUid
-			as.Equalf(tc.expectedResp, resp, "failed in test case: %s", tc.name)
+			as.Truef(proto.Equal(tc.expectedResp, resp), "failed in test case: %s", tc.name)
 
 			os.RemoveAll(tmpDir)
 		})
@@ -4565,8 +4566,8 @@ func TestDynamicPolicy_ListContainers(t *testing.T) {
 						ContainerIndex: allocationInfo.ContainerIndex,
 						ContainerType:  pluginapi.ContainerType(containerType),
 						QosLevel:       allocationInfo.QoSLevel,
-						Labels:         maputil.CopySS(allocationInfo.Labels),
-						Annotations:    maputil.CopySS(allocationInfo.Annotations),
+						Labels:         maps.Clone(allocationInfo.Labels),
+						Annotations:    maps.Clone(allocationInfo.Annotations),
 					},
 				},
 			},

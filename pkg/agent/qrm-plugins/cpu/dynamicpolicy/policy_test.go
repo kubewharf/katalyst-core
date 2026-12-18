@@ -78,6 +78,7 @@ import (
 	cgroupcmutils "github.com/kubewharf/katalyst-core/pkg/util/cgroup/manager"
 	"github.com/kubewharf/katalyst-core/pkg/util/general"
 	"github.com/kubewharf/katalyst-core/pkg/util/machine"
+	"google.golang.org/protobuf/proto"
 )
 
 const (
@@ -1679,7 +1680,7 @@ func TestAllocate(t *testing.T) {
 
 			as.Nilf(err, "failed in test case: %s", tc.name)
 			tc.expectedResp.PodUid = tc.req.PodUid
-			as.Equalf(tc.expectedResp, resp, "failed in test case: %s", tc.name)
+			as.Truef(proto.Equal(tc.expectedResp, resp), "failed in test case: %s", tc.name)
 
 			if tc.allowSharedCoresOverlapReclaimedCores {
 				err := dynamicPolicy.adjustAllocationEntries(dynamicPolicy.state.GetPodEntries(), dynamicPolicy.state.GetMachineState(), true)
@@ -5442,7 +5443,7 @@ func TestGetTopologyHints(t *testing.T) {
 			}
 
 			tc.expectedResp.PodUid = tc.req.PodUid
-			as.Equalf(tc.expectedResp, resp, "failed in test case: %s", tc.name)
+			as.Truef(proto.Equal(tc.expectedResp, resp), "failed in test case: %s", tc.name)
 
 			_ = os.RemoveAll(tmpDir)
 		})

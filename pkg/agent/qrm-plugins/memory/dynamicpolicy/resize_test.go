@@ -34,6 +34,7 @@ import (
 	"github.com/kubewharf/katalyst-core/pkg/agent/qrm-plugins/util"
 	coreconsts "github.com/kubewharf/katalyst-core/pkg/consts"
 	"github.com/kubewharf/katalyst-core/pkg/util/machine"
+	"google.golang.org/protobuf/proto"
 )
 
 func TestSNBMemoryResize(t *testing.T) {
@@ -1626,7 +1627,7 @@ func TestRNBMemoryResize(t *testing.T) {
 
 			hintResp, err := dynamicPolicy.GetTopologyHints(context.Background(), hintReq)
 			as.Equalf(err != nil, tc.expectedHintErr, "expected hint error: %v, got: %v", tc.expectedHintErr, err)
-			as.Equal(tc.expectedHintResp, hintResp, "got unexpected hint response")
+			as.True(proto.Equal(tc.expectedHintResp, hintResp), "got unexpected hint response")
 
 			if tc.expectedHintErr {
 				return
@@ -1661,7 +1662,7 @@ func TestRNBMemoryResize(t *testing.T) {
 
 			allocationResp, err := dynamicPolicy.Allocate(context.Background(), allocationReq)
 			as.Equalf(err != nil, tc.expectedAllocationErr, "expected allocation error: %v, got: %v", tc.expectedAllocationErr, err)
-			as.Equal(tc.expectedAllocationResp, allocationResp, "got unexpected allocation response")
+			as.True(proto.Equal(tc.expectedAllocationResp, allocationResp), "got unexpected allocation response")
 		})
 	}
 }
