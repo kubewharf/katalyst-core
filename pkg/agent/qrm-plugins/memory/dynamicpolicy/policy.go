@@ -55,6 +55,7 @@ import (
 	"github.com/kubewharf/katalyst-core/pkg/agent/utilcomponent/periodicalhandler"
 	"github.com/kubewharf/katalyst-core/pkg/config"
 	dynamicconfig "github.com/kubewharf/katalyst-core/pkg/config/agent/dynamic"
+	"github.com/kubewharf/katalyst-core/pkg/config/agent/dynamic/crd"
 	qrmconfig "github.com/kubewharf/katalyst-core/pkg/config/agent/qrm"
 	"github.com/kubewharf/katalyst-core/pkg/config/generic"
 	"github.com/kubewharf/katalyst-core/pkg/metaserver"
@@ -194,6 +195,10 @@ func NewDynamicPolicy(agentCtx *agent.GenericContext, conf *config.Configuration
 		Key: util.QRMPluginPolicyTagName,
 		Val: memconsts.MemoryResourcePluginPolicyNameDynamic,
 	})
+
+	if err := agentCtx.ConfigurationManager.AddConfigWatcher(crd.AdminQoSConfigurationGVR); err != nil {
+		return false, agent.ComponentStub{}, fmt.Errorf("register memory policy dynamic configuration: %w", err)
+	}
 
 	stateImpl, err := state.NewCheckpointState(conf.StateDirectoryConfiguration, memoryPluginStateFileName,
 		memconsts.MemoryResourcePluginPolicyNameDynamic, agentCtx.CPUTopology, agentCtx.MachineInfo, agentCtx.MemoryTopology, resourcesReservedMemory, conf.SkipMemoryStateCorruption,
@@ -469,10 +474,9 @@ func (p *DynamicPolicy) Start() (err error) {
 		general.Infof("setFragMem failed, err=%v", err)
 	}
 
-	// Observe vm.compaction_proactiveness even without a configured target or EnableFragMem.
-	err = periodicalhandler.RegisterPeriodicalHandlerWithHealthz(memconsts.SetVMCompactionProactiveness,
-		general.HealthzCheckStateNotReady, qrm.QRMMemoryPluginPeriodicalHandlerGroupName,
-		fragmem.SetVMCompactionProactiveness, 15*time.Second, healthCheckTolerationTimes)
+	// Parameter I/O does not participate in Agent readiness.
+	err = periodicalhandler.RegisterPeriodicalHandler(qrm.QRMMemoryPluginPeriodicalHandlerGroupName,
+		memconsts.SetVMCompactionProactiveness, fragmem.SetVMCompactionProactiveness, 15*time.Second)
 	if err != nil {
 		general.Errorf("setVMCompactionProactiveness failed, err=%v", err)
 	}

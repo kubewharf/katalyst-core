@@ -37,6 +37,7 @@ import (
 	"github.com/kubewharf/katalyst-core/pkg/metaserver/agent/pod"
 	"github.com/kubewharf/katalyst-core/pkg/metaserver/external"
 	dynamicconfig "github.com/kubewharf/katalyst-core/pkg/metaserver/kcc"
+	"github.com/kubewharf/katalyst-core/pkg/metaserver/nodeparameter/proactiveness"
 	"github.com/kubewharf/katalyst-core/pkg/metaserver/npd"
 	"github.com/kubewharf/katalyst-core/pkg/metaserver/resourcepackage"
 	"github.com/kubewharf/katalyst-core/pkg/metaserver/spd"
@@ -92,6 +93,50 @@ func TestMetaServer_Run(t *testing.T) {
 	meta.Lock()
 	assert.True(t, meta.start)
 	meta.Unlock()
+}
+
+type testNodeParameterManager struct {
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (m *testNodeParameterManager) Proactiveness() proactiveness.Service { return nil }
+func (m *testNodeParameterManager) Run(ctx context.Context) {
+	close(m.entered)
+	<-ctx.Done()
+	<-m.release
+}
+
+func TestMetaServerWaitsForNodeParameterShutdown(t *testing.T) {
+	t.Parallel()
+	genericClient := &client.GenericClientSet{
+		KubeClient: fake.NewSimpleClientset(), InternalClient: internalfake.NewSimpleClientset(),
+		DynamicClient: dynamicfake.NewSimpleDynamicClient(runtime.NewScheme()),
+	}
+	meta := generateTestMetaServer(genericClient, generateTestConfiguration(t))
+	parameterManager := &testNodeParameterManager{entered: make(chan struct{}), release: make(chan struct{})}
+	meta.NodeParameterManager = parameterManager
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() { meta.Run(ctx); close(done) }()
+	select {
+	case <-parameterManager.entered:
+	case <-time.After(time.Second):
+		t.Fatal("node parameter manager did not start")
+	}
+	cancel()
+	select {
+	case <-done:
+		t.Fatal("MetaServer returned before parameter shutdown")
+	case <-time.After(20 * time.Millisecond):
+	}
+	close(parameterManager.release)
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("MetaServer did not finish")
+	}
 }
 
 func TestMetaServer_SetServiceProfilingManager(t *testing.T) {

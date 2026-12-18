@@ -30,6 +30,7 @@ import (
 	"github.com/kubewharf/katalyst-core/pkg/metaserver/agent"
 	"github.com/kubewharf/katalyst-core/pkg/metaserver/external"
 	"github.com/kubewharf/katalyst-core/pkg/metaserver/kcc"
+	"github.com/kubewharf/katalyst-core/pkg/metaserver/nodeparameter"
 	"github.com/kubewharf/katalyst-core/pkg/metaserver/npd"
 	"github.com/kubewharf/katalyst-core/pkg/metaserver/resourcepackage"
 	"github.com/kubewharf/katalyst-core/pkg/metaserver/spd"
@@ -48,6 +49,7 @@ type MetaServer struct {
 	resourcepackage.ResourcePackageManager
 	external.ExternalManager
 	npd.NPDFetcher
+	NodeParameterManager nodeparameter.Manager
 }
 
 // NewMetaServer returns the instance of MetaServer.
@@ -96,6 +98,7 @@ func NewMetaServer(clientSet *client.GenericClientSet, emitter metrics.MetricEmi
 		ExternalManager:         external.InitExternalManager(metaAgent.PodFetcher),
 		ResourcePackageManager:  resourcepackage.NewResourcePackageManager(npdFetcher),
 		NPDFetcher:              npdFetcher,
+		NodeParameterManager:    nodeparameter.NewManager(),
 	}, nil
 }
 
@@ -111,8 +114,10 @@ func (m *MetaServer) Run(ctx context.Context) {
 	go m.ConfigurationManager.Run(ctx)
 	go m.ServiceProfilingManager.Run(ctx)
 	go m.ExternalManager.Run(ctx)
-
 	m.Unlock()
+	if m.NodeParameterManager != nil {
+		m.NodeParameterManager.Run(ctx)
+	}
 	<-ctx.Done()
 }
 

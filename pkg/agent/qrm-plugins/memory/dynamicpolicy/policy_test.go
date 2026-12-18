@@ -67,6 +67,7 @@ import (
 	"github.com/kubewharf/katalyst-core/pkg/config"
 	configagent "github.com/kubewharf/katalyst-core/pkg/config/agent"
 	"github.com/kubewharf/katalyst-core/pkg/config/agent/dynamic"
+	"github.com/kubewharf/katalyst-core/pkg/config/agent/dynamic/crd"
 	"github.com/kubewharf/katalyst-core/pkg/config/agent/global"
 	qrmconfig "github.com/kubewharf/katalyst-core/pkg/config/agent/qrm"
 	"github.com/kubewharf/katalyst-core/pkg/config/agent/qrm/statedirectory"
@@ -77,6 +78,7 @@ import (
 	metaserveragent "github.com/kubewharf/katalyst-core/pkg/metaserver/agent"
 	"github.com/kubewharf/katalyst-core/pkg/metaserver/agent/pod"
 	"github.com/kubewharf/katalyst-core/pkg/metaserver/external"
+	"github.com/kubewharf/katalyst-core/pkg/metaserver/kcc"
 	"github.com/kubewharf/katalyst-core/pkg/metrics"
 	"github.com/kubewharf/katalyst-core/pkg/util/asyncworker"
 	"github.com/kubewharf/katalyst-core/pkg/util/machine"
@@ -4326,7 +4328,8 @@ func makeMetaServer() *metaserver.MetaServer {
 			},
 			PodFetcher: &pod.PodFetcherStub{},
 		},
-		ExternalManager: external.InitExternalManager(&pod.PodFetcherStub{}),
+		ConfigurationManager: &kcc.DummyConfigurationManager{},
+		ExternalManager:      external.InitExternalManager(&pod.PodFetcherStub{}),
 	}
 }
 
@@ -4341,6 +4344,31 @@ func makeTestGenericContext(t *testing.T) *appagent.GenericContext {
 	}
 }
 
+type configWatcherRecorder struct {
+	kcc.ConfigurationManager
+	gvrs []metav1.GroupVersionResource
+	err  error
+}
+
+func (r *configWatcherRecorder) AddConfigWatcher(gvrs ...metav1.GroupVersionResource) error {
+	r.gvrs = append(r.gvrs, gvrs...)
+	return r.err
+}
+
+func TestDynamicPolicyReturnsConfigWatcherError(t *testing.T) {
+	t.Parallel()
+	watcherErr := fmt.Errorf("watcher registration failed")
+	recorder := &configWatcherRecorder{err: watcherErr}
+	agentCtx := makeTestGenericContext(t)
+	agentCtx.ConfigurationManager = recorder
+	conf := config.NewConfiguration()
+	conf.UseKubeletReservedConfig = false
+	needToRun, _, err := NewDynamicPolicy(agentCtx, conf, nil, "memory")
+	require.False(t, needToRun)
+	require.ErrorIs(t, err, watcherErr)
+	require.Equal(t, []metav1.GroupVersionResource{crd.AdminQoSConfigurationGVR}, recorder.gvrs)
+}
+
 func TestNewAndStartDynamicPolicy(t *testing.T) {
 	t.Parallel()
 
@@ -4350,6 +4378,8 @@ func TestNewAndStartDynamicPolicy(t *testing.T) {
 	as.Nil(err)
 
 	agentCtx := makeTestGenericContext(t)
+	recorder := &configWatcherRecorder{}
+	agentCtx.ConfigurationManager = recorder
 	_, component, err := NewDynamicPolicy(agentCtx, &config.Configuration{
 		GenericConfiguration: &generic.GenericConfiguration{},
 		AgentConfiguration: &configagent.AgentConfiguration{
@@ -4377,6 +4407,7 @@ func TestNewAndStartDynamicPolicy(t *testing.T) {
 		},
 	}, nil, "test_dynamic_policy")
 	as.Nil(err)
+	as.Equal([]metav1.GroupVersionResource{crd.AdminQoSConfigurationGVR}, recorder.gvrs)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	var wg sync.WaitGroup

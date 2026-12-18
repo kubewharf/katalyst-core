@@ -108,8 +108,8 @@ func NewGenericContext(base *katalystbase.GenericContext, conf *katalystconfig.C
 func (c *GenericContext) Run(ctx context.Context) {
 	go c.GenericContext.Run(ctx)
 	go c.PluginManager.Run(config.NewSourcesReady(func(_ sets.String) bool { return true }), ctx.Done())
-	go c.MetaServer.Run(ctx)
-	<-ctx.Done()
+	// Wait for MetaServer's parameter cleanup before releasing the Agent lock.
+	c.MetaServer.Run(ctx)
 }
 
 // customizedPluginManager requires that handlers must be added before
