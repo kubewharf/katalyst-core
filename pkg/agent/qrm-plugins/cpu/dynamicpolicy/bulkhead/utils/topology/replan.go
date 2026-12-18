@@ -61,6 +61,7 @@ type AdjustmentBudget struct {
 
 	ctx        context.Context
 	baseBudget ConvergenceBudget
+	started    time.Time
 	deadline   time.Time
 	maxReplans int
 	replans    int
@@ -97,12 +98,20 @@ type AdjustmentBudgetExceededError struct {
 	Cause          error
 	Last           error
 	History        error
+	// Elapsed is how long the adjustment had been running when the limit
+	// fired, and Budget is the deadline it was measured against. Both make a
+	// deadline exhaustion readable as "one attempt consumed the whole window"
+	// (replans=0) versus "many attempts churned" (replans=max) without needing
+	// the node's INFO log.
+	Elapsed time.Duration
+	Budget  time.Duration
 }
 
 func (e *AdjustmentBudgetExceededError) Error() string {
 	message := fmt.Sprintf(
-		"topology adjustment exhausted: reason=%v replans=%d max_replans=%d physical_writes=%d rollback_writes=%d max_writes=%d: %v",
-		e.Reason, e.Replans, e.MaxReplans, e.PhysicalWrites, e.RollbackWrites, e.MaxWrites, e.Last)
+		"topology adjustment exhausted: reason=%v replans=%d max_replans=%d physical_writes=%d rollback_writes=%d max_writes=%d elapsed=%s budget=%s: %v",
+		e.Reason, e.Replans, e.MaxReplans, e.PhysicalWrites, e.RollbackWrites, e.MaxWrites,
+		e.Elapsed.Round(time.Millisecond), e.Budget.Round(time.Millisecond), e.Last)
 	if e.History != nil {
 		message += fmt.Sprintf("; prior failure: %v", e.History)
 	}
@@ -134,6 +143,7 @@ func NewAdjustmentBudget(ctx context.Context, convergence ConvergenceBudget) *Ad
 	return &AdjustmentBudget{
 		ctx:        ctx,
 		baseBudget: fixed,
+		started:    time.Now(),
 		deadline:   fixed.Deadline,
 		maxReplans: defaultAdjustmentMaxReplans,
 		maxWrites:  adjustmentMaxWrites(convergence),
@@ -492,6 +502,8 @@ func (b *AdjustmentBudget) DeadlineErrorWithHistory(current, history error) erro
 		Cause:          cause,
 		Last:           current,
 		History:        history,
+		Elapsed:        b.elapsedLocked(),
+		Budget:         b.budgetWindowLocked(),
 	}
 	return exhaustion
 }
@@ -518,5 +530,24 @@ func (b *AdjustmentBudget) exhaustionErrorLocked(reason, cause, last error) erro
 		Reason:         reason,
 		Cause:          cause,
 		Last:           last,
+		Elapsed:        b.elapsedLocked(),
+		Budget:         b.budgetWindowLocked(),
 	}
+}
+
+// elapsedLocked reports how long this adjustment has run. The caller must hold b.mu.
+func (b *AdjustmentBudget) elapsedLocked() time.Duration {
+	if b.started.IsZero() {
+		return 0
+	}
+	return time.Since(b.started)
+}
+
+// budgetWindowLocked reports the deadline window this adjustment was given.
+// The caller must hold b.mu.
+func (b *AdjustmentBudget) budgetWindowLocked() time.Duration {
+	if b.started.IsZero() || b.deadline.IsZero() {
+		return 0
+	}
+	return b.deadline.Sub(b.started)
 }
