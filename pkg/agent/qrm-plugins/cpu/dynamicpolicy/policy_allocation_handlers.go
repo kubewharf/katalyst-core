@@ -2671,16 +2671,20 @@ func (p *DynamicPolicy) groupAndAllocatePoolsWithPlacement(
 		}
 		if len(nonBindingQuantities) > 0 {
 			totalQuantity := general.SumUpMapValues(nonBindingQuantities)
+			// Exact and proportional requests both keep legal pool history
+			// within the package's remaining CPUs.
+			preferredTiers := assemblePoolPreferredTiers(placement.ownByPool, placement.borrowedByPool)
 			var err error
 			if dynamicConf != nil && dynamicConf.EnableReclaim &&
 				!p.state.GetAllowSharedCoresOverlapReclaimedCores() &&
 				totalQuantity <= packageAvailable.Size() {
 				_, err = p.takeCPUsForPoolsInPlaceWithTiers(
 					nonBindingQuantities, poolsCPUSet, packageAvailable,
-					assemblePoolPreferredTiers(placement.ownByPool, placement.borrowedByPool), placement.ownByPool)
+					preferredTiers, placement.ownByPool)
 			} else {
-				_, err = p.generateProportionalPoolsCPUSetInPlace(
-					nonBindingQuantities, poolsCPUSet, packageAvailable)
+				_, err = p.generateProportionalPoolsCPUSetInPlaceWithTiers(
+					nonBindingQuantities, poolsCPUSet, packageAvailable,
+					preferredTiers, placement.ownByPool)
 			}
 			if err != nil {
 				return nil, nil, fmt.Errorf("allocate resource-package %q non-NUMA pools failed with error: %v", pkgName, err)
@@ -3729,7 +3733,8 @@ func (p *DynamicPolicy) generateNUMABindingPoolsCPUSetInPlace(poolsCPUSet map[st
 		} else {
 			// numaPoolsTotalQuantity > availableSize || !enableReclaim || p.state.GetAllowSharedCoresOverlapReclaimedCores()
 			// both allocate all numaAvailableCPUs proportionally
-			leftCPUs, tErr = p.generateProportionalPoolsCPUSetInPlace(numaPoolsToQuantityMap, poolsCPUSet, numaAvailableCPUs)
+			leftCPUs, tErr = p.generateProportionalPoolsCPUSetInPlaceWithTiers(
+				numaPoolsToQuantityMap, poolsCPUSet, numaAvailableCPUs, preferredTiers, ownHistory)
 
 			if tErr != nil {
 				return originalAvailableCPUSet, fmt.Errorf("generateProportionalPoolsCPUSetInPlace for numa_binding pools in NUMA: %d failed with error: %v",
@@ -4403,38 +4408,6 @@ func (p *DynamicPolicy) appendForbiddenAndSystemPools(
 	}
 }
 
-func (p *DynamicPolicy) generateProportionalPoolsCPUSetInPlace(poolsQuantityMap map[string]int,
-	poolsCPUSet map[string]machine.CPUSet, availableCPUs machine.CPUSet,
-) (machine.CPUSet, error) {
-	availableSize := availableCPUs.Size()
-
-	proportionalPoolsQuantityMap, totalProportionalPoolsQuantity := getProportionalPoolsQuantityMap(poolsQuantityMap, availableSize)
-
-	general.Infof("poolsQuantityMap: %v, proportionalPoolsQuantityMap: %v", poolsQuantityMap, proportionalPoolsQuantityMap)
-
-	// availableSize can't satisfy every pool has at least one cpu,
-	// we make all pools equals to availableCPUs in this case.
-	if totalProportionalPoolsQuantity > availableSize {
-		for poolName := range poolsQuantityMap {
-			if _, found := poolsCPUSet[poolName]; found {
-				return availableCPUs.Clone(), fmt.Errorf("duplicated pool: %s", poolName)
-			}
-
-			poolsCPUSet[poolName] = availableCPUs.Clone()
-		}
-
-		return machine.NewCPUSet(), nil
-	} else {
-		var err error
-		availableCPUs, err = p.takeCPUsForPoolsInPlace(proportionalPoolsQuantityMap, poolsCPUSet, availableCPUs)
-		if err != nil {
-			return availableCPUs, err
-		}
-	}
-
-	return availableCPUs, nil
-}
-
 func getProportionalPoolsQuantityMap(originalPoolsQuantityMap map[string]int, availableSize int) (map[string]int, int) {
 	totalProportionalPoolsQuantity := 0
 	originalPoolsTotalQuantity := general.SumUpMapValues(originalPoolsQuantityMap)
@@ -4566,56 +4539,6 @@ func (p *DynamicPolicy) apportionReclaimedPool(poolsCPUSet map[string]machine.CP
 	}
 
 	return reclaimedCPUs
-}
-
-func (p *DynamicPolicy) takeCPUsForPoolsInPlace(poolsQuantityMap map[string]int,
-	poolsCPUSet map[string]machine.CPUSet,
-	availableCPUs machine.CPUSet,
-) (machine.CPUSet, error) {
-	originalAvailableCPUSet := availableCPUs.Clone()
-	var poolsCPUSetToAdd map[string]machine.CPUSet
-	var tErr error
-	poolsCPUSetToAdd, availableCPUs, tErr = p.takeCPUsForPools(poolsQuantityMap, availableCPUs)
-	if tErr != nil {
-		return originalAvailableCPUSet, fmt.Errorf("allocate cpus for pools failed with error: %v", tErr)
-	}
-
-	for poolName, cset := range poolsCPUSetToAdd {
-		if _, found := poolsCPUSet[poolName]; found {
-			return originalAvailableCPUSet, fmt.Errorf("duplicated pool: %s", poolName)
-		}
-
-		poolsCPUSet[poolName] = cset
-	}
-
-	return availableCPUs, nil
-}
-
-// takeCPUsForPools tries to allocate cpuset for each given pool,
-// and it will consider the total available cpuset during calculation.
-// the returned value includes cpuset pool map and remaining available cpuset.
-func (p *DynamicPolicy) takeCPUsForPools(poolsQuantityMap map[string]int,
-	availableCPUs machine.CPUSet,
-) (map[string]machine.CPUSet, machine.CPUSet, error) {
-	poolsCPUSet := make(map[string]machine.CPUSet)
-	clonedAvailableCPUs := availableCPUs.Clone()
-
-	// to avoid random map iteration sequence to generate pools randomly
-	sortedPoolNames := general.GetSortedMapKeys(poolsQuantityMap)
-	for _, poolName := range sortedPoolNames {
-		req := poolsQuantityMap[poolName]
-		general.Infof("allocated for pool: %s with req: %d", poolName, req)
-
-		var err error
-		var cset machine.CPUSet
-		cset, availableCPUs, err = calculator.TakeByNUMABalance(p.machine.machineInfo, availableCPUs, req)
-		if err != nil {
-			return nil, clonedAvailableCPUs, fmt.Errorf("take cpu for pool: %s of req: %d failed with error: %v",
-				poolName, req, err)
-		}
-		poolsCPUSet[poolName] = cset
-	}
-	return poolsCPUSet, availableCPUs, nil
 }
 
 func (p *DynamicPolicy) shouldSharedCoresRampUp(ctx context.Context, podUID string) bool {

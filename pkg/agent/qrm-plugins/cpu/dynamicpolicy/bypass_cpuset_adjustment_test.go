@@ -307,10 +307,12 @@ func TestFirstAllocate_Matrix(t *testing.T) {
 		requestAnno     *string // optional explicit cpuset-omission-allowed request value
 		wantAnno        string  // persisted annotation value
 		wantCPUSetEmpty bool    // outgoing response must omit X
+		partition       bool
 	}{
-		{"live true, no request key", true, nil, cpusetOmissionTrue, true},
-		{"live false, no request key", false, nil, cpusetOmissionFalse, false},
-		{"live true, request false overrides", true, strptr(cpusetOmissionFalse), cpusetOmissionFalse, false},
+		{"live true, no request key", true, nil, cpusetOmissionTrue, true, false},
+		{"live false, no request key", false, nil, cpusetOmissionFalse, false, false},
+		{"live true, request false overrides", true, strptr(cpusetOmissionFalse), cpusetOmissionFalse, false, false},
+		{"partition keeps bypass", true, nil, cpusetOmissionTrue, true, true},
 	}
 	for _, tt := range tests {
 		tt := tt
@@ -321,6 +323,12 @@ func TestFirstAllocate_Matrix(t *testing.T) {
 			p, err := getTestDynamicPolicyWithInitialization(topology, t.TempDir())
 			require.NoError(t, err)
 			p.config.dynamicConfig.GetDynamicConfiguration().EnableBypassCPUSetAdjustment = tt.liveEnabled
+			if tt.partition {
+				dyn := p.config.dynamicConfig.GetDynamicConfiguration()
+				dyn.BulkheadConfig.Enable = true
+				dyn.BulkheadConfig.EnableBulkheadCpusetTopology = true
+				require.NoError(t, p.state.SetAllowSharedCoresOverlapReclaimedCores(false, false))
+			}
 
 			annos := map[string]string{apiconsts.PodAnnotationQoSLevelKey: apiconsts.PodAnnotationQoSLevelSharedCores}
 			if tt.requestAnno != nil {
@@ -346,6 +354,12 @@ func TestFirstAllocate_Matrix(t *testing.T) {
 			ai := p.state.GetAllocationInfo("pod-first", "main")
 			require.NotNil(t, ai)
 			assert.Equal(t, tt.wantAnno, ai.Annotations[cpuconsts.CPUSetOmissionAllowedAnnotationKey])
+			if tt.partition {
+				require.False(t, ai.AllocationResult.IsEmpty(), "canonical state keeps its target")
+				gra, err := p.GetResourcesAllocation(context.Background(), &pluginapi.GetResourcesAllocationRequest{})
+				require.NoError(t, err)
+				require.Empty(t, gra.PodResources[req.PodUid].ContainerResources[req.ContainerName].ResourceAllocation[string(v1.ResourceCPU)].AllocationResult)
+			}
 		})
 	}
 }

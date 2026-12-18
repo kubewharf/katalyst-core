@@ -2925,6 +2925,56 @@ func TestNUMABindingPlacementRetainsLegalHistory(t *testing.T) {
 	}
 }
 
+func TestNUMABindingProportionalPlacementRetainsLegalHistory(t *testing.T) {
+	t.Parallel()
+
+	p, err := getTestDynamicPolicyWithInitialization(mustGenerateDummyCPUTopology(16, 2, 2), t.TempDir())
+	require.NoError(t, err)
+	p.config.reservedCPUs = machine.NewCPUSet()
+	dyn := p.config.dynamicConfig.GetDynamicConfiguration()
+	dyn.EnableReclaim = true
+	require.NoError(t, p.state.SetAllowSharedCoresOverlapReclaimedCores(false, false))
+	available := p.machine.machineInfo.CPUDetails.CPUsInNUMANodes(0)
+	first := machine.MustParse("2-3,10-11")
+	second := available.Difference(first)
+	placement := &poolPlacementSnapshot{ownByPool: map[string]machine.CPUSet{"a": first.Clone(), "b": second.Clone()}}
+	pools := map[string]machine.CPUSet{}
+	left, err := p.generateNUMABindingPoolsCPUSetInPlace(pools, map[string]map[int]int{"a": {0: 8}, "b": {0: 8}}, available, dyn, placement)
+	require.NoError(t, err)
+	require.True(t, left.IsEmpty())
+	require.True(t, first.Equals(pools["a"]), "satisfiable proportional history relocated: %v", pools)
+	require.True(t, second.Equals(pools["b"]))
+	require.True(t, pools["a"].Intersection(pools["b"]).IsEmpty())
+}
+
+func TestPackageProportionalPlacementRetainsLegalHistory(t *testing.T) {
+	t.Parallel()
+
+	p, err := getTestDynamicPolicyWithInitialization(mustGenerateDummyCPUTopology(16, 2, 2), t.TempDir())
+	require.NoError(t, err)
+	p.config.reservedCPUs = machine.NewCPUSet()
+	dyn := p.config.dynamicConfig.GetDynamicConfiguration()
+	dyn.EnableReclaim = true
+	require.NoError(t, p.state.SetAllowSharedCoresOverlapReclaimedCores(false, false))
+	available := p.machine.machineInfo.CPUDetails.CPUs()
+	pinned := p.machine.machineInfo.CPUDetails.CPUsInNUMANodes(0)
+	first := machine.MustParse("2-3,10-11")
+	second := pinned.Difference(first)
+	entries := state.PodEntries{}
+	for pool, cpus := range map[string]machine.CPUSet{"package/a": first, "package/b": second} {
+		entries[pool] = state.ContainerEntries{commonstate.FakedContainerName: &state.AllocationInfo{
+			AllocationMeta: commonstate.GenerateGenericPoolAllocationMeta(pool), AllocationResult: cpus.Clone(),
+		}}
+	}
+	pools, _, err := p.groupAndAllocatePoolsWithPlacement(
+		map[string]map[int]int{"package/a": {commonstate.FakedNUMAID: 8}, "package/b": {commonstate.FakedNUMAID: 8}},
+		nil, available, map[string]machine.CPUSet{"package": pinned}, nil, dyn, entries, nil)
+	require.NoError(t, err)
+	require.True(t, first.Equals(pools["package/a"]), "package history relocated: %v", pools)
+	require.True(t, second.Equals(pools["package/b"]))
+	require.True(t, pools["package/a"].Intersection(pools["package/b"]).IsEmpty())
+}
+
 func TestEvenlyDistributedFullCoreHintsCheckEveryNUMA(t *testing.T) {
 	t.Parallel()
 
