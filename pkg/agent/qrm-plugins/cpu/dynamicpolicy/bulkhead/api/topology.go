@@ -67,4 +67,7 @@ type TopologyOutcome struct {
 	Reclaim machine.CPUSet
 	// Note is a one-line diagnostic summary embedded in error/log text.
 	Note string
+	// DeferredWithoutEffects is valid only for a wholly read-only Apply call.
+	// It grants writer handoff eligibility, never topology publication.
+	DeferredWithoutEffects bool
 }
