@@ -33,10 +33,12 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/util/errors"
 	v1qos "k8s.io/kubernetes/pkg/apis/core/v1/helper/qos"
 
+	"github.com/kubewharf/katalyst-core/pkg/agent/qrm-plugins/commonstate"
 	bulkheadapi "github.com/kubewharf/katalyst-core/pkg/agent/qrm-plugins/cpu/dynamicpolicy/bulkhead/api"
 	"github.com/kubewharf/katalyst-core/pkg/agent/qrm-plugins/cpu/dynamicpolicy/bulkhead/model"
 	bulkheadutils "github.com/kubewharf/katalyst-core/pkg/agent/qrm-plugins/cpu/dynamicpolicy/bulkhead/utils"
 	"github.com/kubewharf/katalyst-core/pkg/agent/qrm-plugins/cpu/dynamicpolicy/bulkhead/utils/topology"
+	cpustate "github.com/kubewharf/katalyst-core/pkg/agent/qrm-plugins/cpu/dynamicpolicy/state"
 	cpusetutil "github.com/kubewharf/katalyst-core/pkg/agent/qrm-plugins/cpu/dynamicpolicy/util"
 	"github.com/kubewharf/katalyst-core/pkg/config"
 	dynamicconfig "github.com/kubewharf/katalyst-core/pkg/config/agent/dynamic"
@@ -49,6 +51,7 @@ import (
 	"github.com/kubewharf/katalyst-core/pkg/util/general"
 	"github.com/kubewharf/katalyst-core/pkg/util/machine"
 	"github.com/kubewharf/katalyst-core/pkg/util/native"
+	resourcepackage "github.com/kubewharf/katalyst-core/pkg/util/resource-package"
 )
 
 const CPUSetTopologyPluginName = "cpuset_topology"
@@ -992,7 +995,7 @@ func (p *CPUSetTopologyPlugin) adjustOnceWithResult(
 		if coversProtectedView {
 			effectiveReclaim = shadow.ReclaimEffective
 		}
-		handoffs, classifyErr := p.reclassifyAdmissionDeferredLeaves(ctx, in, effectiveReclaim, expectedRes)
+		handoffs, classifyErr := p.reclassifyAdmissionDeferredLeaves(ctx, in, effectiveReclaim, expectedRes, protectedByRel)
 		if classifyErr != nil {
 			return classifyErr
 		}
@@ -1063,6 +1066,7 @@ func (p *CPUSetTopologyPlugin) adjustOnceWithResult(
 		Objective:                  objective,
 		DeferredCPUSetByRel:        expectedRes.DeferredLeafByRel,
 		AdmissionSourceCPUSetByRel: sourceCPUSetByRel,
+		OccupancyShrinkCPUSetByRel: expectedRes.OccupancyShrinkCPUSetByRel,
 		AdmissionBudget: &topology.AdmissionConvergenceBudget{
 			MaxRequiredWrites: p.cfg.AdmissionMaxRequiredWrites,
 		},
@@ -1149,7 +1153,12 @@ func (p *CPUSetTopologyPlugin) adjustOnceWithResult(
 		}
 	}
 
-	activeRels := bulkheadutils.CollectActiveRels(p.cfg, desiredCPUSetPartitionView(in.DesiredView), in.MetaServer, siblings, relExists)
+	activeRels := bulkheadutils.CollectActiveRels(p.cfg, desiredCPUSetPartitionView(in.DesiredView), siblings, relExists)
+	// Retain the paths proven by this round. Resolving container IDs again here
+	// could prune live entries based on a different lifecycle snapshot.
+	for rel := range res.FinalSnapshot.Entries {
+		activeRels[rel] = struct{}{}
+	}
 	p.cgroup.Prune(activeRels)
 	emitBulkheadPruneResult(in.Emitter, "success", "")
 	emitBulkheadPruneActiveRels(in.Emitter, len(activeRels), "success", "")
@@ -2256,6 +2265,7 @@ type expectedCPUSetBuildResult struct {
 	PendingByPod               []pendingContainerCPUSet
 	RequiredIdentityByRel      map[string]topology.CgroupIdentity
 	AdmissionSourceCPUSetByRel map[string]machine.CPUSet
+	OccupancyShrinkCPUSetByRel map[string]machine.CPUSet
 	// FreshPodsByUID is the single strict fresh pod snapshot obtained for the whole
 	// reset round (UID keyed). The ownership build sets it on the resolvable-outcomes
 	// path; the disabled reset entry backfills it on the empty-outcomes path so fresh
@@ -3302,8 +3312,10 @@ func (p *CPUSetTopologyPlugin) reclassifyAdmissionDeferredLeaves(
 	in bulkheadapi.HandlerContext,
 	shadowReclaim machine.CPUSet,
 	expectedRes *expectedCPUSetBuildResult,
+	pendingByScope map[string]machine.CPUSet,
 ) (map[string]machine.CPUSet, error) {
 	var handoffs map[string]machine.CPUSet
+	var occupancy admissionOccupancyIndex
 	requiredScopes := make(map[string]machine.CPUSet)
 	releaseIdentityByRel := make(map[string]topology.CgroupIdentity)
 	if expectedRes == nil || len(expectedRes.ExpectedByRel) == 0 ||
@@ -3321,6 +3333,12 @@ func (p *CPUSetTopologyPlugin) reclassifyAdmissionDeferredLeaves(
 		var readErr error
 		if !ok {
 			current, readErr = p.cgroup.ReadCPUSet(ctx, rel)
+			if readErr == nil {
+				if expectedRes.CurrentByRel == nil {
+					expectedRes.CurrentByRel = make(map[string]machine.CPUSet)
+				}
+				expectedRes.CurrentByRel[rel] = current
+			}
 		}
 		if readErr != nil || current.Equals(target) ||
 			!current.Intersection(shadowReclaim).IsEmpty() {
@@ -3331,6 +3349,24 @@ func (p *CPUSetTopologyPlugin) reclassifyAdmissionDeferredLeaves(
 			continue
 		}
 		allocation := in.State.GetAllocationInfo(proof.PodUID, proof.ContainerName)
+		// Correcting a wider observed shared mask grants no new CPU capacity.
+		// Keep this separate from historical donor ownership, which still gates
+		// relocation and growth below.
+		prior := model.CgroupRelProof{}
+		priorOwner := machine.NewCPUSet()
+		if in.AppliedView != nil {
+			prior = in.AppliedView.RelProofByRel[rel]
+			id, _ := bulkheadutils.LeafPoolIdentityForAllocation(allocation)
+			priorOwner = in.AppliedView.PoolProjection.CPUSetByIdentity[id]
+		}
+		if allocation != nil && allocation.CheckShared() && expectedRes.FreshPodsByUID[proof.PodUID] != nil && !target.IsEmpty() &&
+			target.IsSubsetOf(current) && allocation.AllocationResult.Equals(target) &&
+			(prior.Device == 0 || prior.Inode == 0 || !prior.CPUSet.Equals(current) || !current.IsSubsetOf(priorOwner)) {
+			if err := p.bindAdmissionOccupancyShrink(ctx, in, expectedRes, proof, target, requiredScopes, releaseIdentityByRel, &occupancy); err != nil {
+				return nil, err
+			}
+			continue
+		}
 		ownerID, ok := bulkheadutils.LeafPoolIdentityForAllocation(allocation)
 		if !ok || !ownerID.Valid() {
 			continue
@@ -3462,15 +3498,21 @@ func (p *CPUSetTopologyPlugin) reclassifyAdmissionDeferredLeaves(
 			handoffs[rel] = handoff.Clone()
 		}
 	}
+	repairs := expectedRes.OccupancyShrinkCPUSetByRel
+	if len(repairs) != 0 {
+		closeAdmissionRepairFences(expectedRes, pendingByScope, requiredScopes)
+	}
 	// An exact Pod fence can shrink only after every blocking resolved leaf
 	// releases its current CPUs outside that fence. Reuse the first pass's owner
 	// checks; a leaf that failed them must not gain authority through its ancestor.
-	for rel, proof := range proofByRel {
+	promoted := make(map[string]machine.CPUSet)
+	for rel := range proofByRel {
 		var fence machine.CPUSet
-		fenced := false
+		fenced, repairFence := false, false
 		for parent := path.Dir(rel); parent != "."; parent = path.Dir(parent) {
 			if target, ok := requiredScopes[parent]; ok {
 				fence, fenced = target, true
+				_, repairFence = repairs[parent]
 				break
 			}
 		}
@@ -3486,21 +3528,279 @@ func (p *CPUSetTopologyPlugin) reclassifyAdmissionDeferredLeaves(
 			}
 		}
 		if current.IsSubsetOf(fence) {
+			// A deferred shrink can keep leaving CPUs when another sibling
+			// still covers them. Pin that old owner proof separately from the
+			// deferred business target; never infer authority from the fence.
+			if target, deferred := expectedRes.DeferredLeafByRel[rel]; repairFence && deferred && !current.IsSubsetOf(target) {
+				if identity, proven := releaseIdentityByRel[rel]; proven {
+					expectedRes.ExpectedByRel[rel] = current.Clone()
+					expectedRes.RequiredIdentityByRel[rel] = identity
+				}
+			}
 			continue
 		}
 		identity, ok := releaseIdentityByRel[rel]
 		if !ok {
 			return nil, fmt.Errorf("admission fence descendant %q lacks current identity-bound same-owner release proof", rel)
 		}
-		requiredScopes[rel] = proof.DesiredCPUSet.Clone()
+		target, deferred := expectedRes.DeferredLeafByRel[rel]
+		if !deferred {
+			target = expectedRes.ExpectedByRel[rel]
+		}
+		if target.IsEmpty() {
+			return nil, fmt.Errorf("admission fence descendant %q lacks a physical target", rel)
+		}
+		requiredScopes[rel] = target.Clone()
+		promoted[rel] = target
 		expectedRes.RequiredIdentityByRel[rel] = identity
 		delete(expectedRes.DeferredLeafByRel, rel)
+	}
+	// Decide promotions against the same initial fences, then include the
+	// entering CPUs of promoted relocations in every affected ancestor.
+	// Snapshot validation still requires the entire fence to be shrink-only.
+	for rel, target := range promoted {
+		for parent := path.Dir(rel); parent != "."; parent = path.Dir(parent) {
+			if fence, repair := repairs[parent]; repair {
+				repairs[parent] = fence.Union(target)
+				requiredScopes[parent] = repairs[parent]
+			}
+		}
 	}
 	for rel, cpus := range requiredScopes {
 		expectedRes.ExpectedByRel[rel] = cpus
 	}
 	expectedRes.AdmissionSourceCPUSetByRel = requiredScopes
 	return handoffs, nil
+}
+
+// closeAdmissionRepairFences uses physical targets: a carved sibling may
+// intentionally differ from its business allocation, and a pending container
+// contributes only protection that was resolved and projected for this round.
+func closeAdmissionRepairFences(res *expectedCPUSetBuildResult, pendingByScope, required map[string]machine.CPUSet) {
+	repairs := res.OccupancyShrinkCPUSetByRel
+	subtree := make(map[string]machine.CPUSet, len(repairs))
+	for rel := range repairs {
+		subtree[rel] = pendingByScope[rel].Clone()
+	}
+	add := func(rel string, cpus machine.CPUSet) {
+		for parent := path.Dir(rel); parent != "."; parent = path.Dir(parent) {
+			if fence, repair := subtree[parent]; repair {
+				subtree[parent] = fence.Union(cpus)
+			}
+		}
+	}
+	for rel, target := range res.ExpectedByRel {
+		add(rel, target)
+	}
+	for rel, target := range res.DeferredLeafByRel {
+		// Deferred growth adds no future capacity. A leaving CPU must be
+		// covered independently or this leaf will be promoted to mandatory.
+		add(rel, res.CurrentByRel[rel].Intersection(target))
+	}
+	for rel, target := range subtree {
+		if leafTarget, leaf := res.ExpectedByRel[rel]; leaf {
+			target = leafTarget
+		}
+		required[rel] = target
+		repairs[rel] = target.Clone()
+	}
+}
+
+// admissionOccupancyIndex is local to one classification. Build the transient
+// masks only when a qualifying overlap needs them, and reuse the same state
+// snapshot for resident checks and every subsequent leaf.
+type admissionOccupancyIndex struct {
+	entries         cpustate.PodEntries
+	transientByPool map[string]machine.CPUSet
+}
+
+func (index *admissionOccupancyIndex) sharedOverlapAllowed(topology *machine.CPUTopology, allocation *cpustate.AllocationInfo,
+	owner model.CPUSetPoolIdentity, other model.CPUSetPoolIdentity, overlap machine.CPUSet,
+) bool {
+	if owner.Kind != model.CPUSetPoolKindShare || other.Kind != model.CPUSetPoolKindShare || topology == nil {
+		return false
+	}
+	_, pkg := resourcepackage.UnwrapOwnerPoolName(owner.Name)
+	_, otherPkg := resourcepackage.UnwrapOwnerPoolName(other.Name)
+	if pkg != allocation.GetResourcePackageName() || pkg != otherPkg {
+		return false
+	}
+	// Pure shrink may retain existing shared overlap within the same package;
+	// it neither grants new capacity nor bypasses hard-owner conflict checks.
+	if allocation.RampUp && allocation.CheckShared() && !allocation.CheckSharedNUMABinding() &&
+		allocation.OwnerPoolName == commonstate.EmptyOwnerPoolName {
+		return overlap.IsSubsetOf(allocation.AllocationResult)
+	}
+	// Active SNB may still share its declared default pool during ramp-up.
+	if allocation.RampUp && allocation.CheckSharedNUMABinding() &&
+		allocation.GetSpecifiedPoolName() == commonstate.PoolNameShare &&
+		other.Name == resourcepackage.WrapOwnerPoolName(commonstate.PoolNameShare, pkg) {
+		return overlap.IsSubsetOf(allocation.AllocationResult)
+	}
+	// A resident pool is capacity authority, not transient SNB bookkeeping.
+	if resident := index.entries[other.Name][commonstate.FakedContainerName]; resident != nil &&
+		!overlap.Intersection(resident.AllocationResult).IsEmpty() {
+		return false
+	}
+	if index.transientByPool == nil {
+		index.buildTransientPools(topology.CPUDetails)
+	}
+	return overlap.IsSubsetOf(index.transientByPool[other.Name])
+}
+
+func (index *admissionOccupancyIndex) buildTransientPools(details machine.CPUDetails) {
+	index.transientByPool = make(map[string]machine.CPUSet)
+	byNUMA := make(map[int]machine.CPUSet)
+	for _, containers := range index.entries {
+		if containers.IsPoolEntry() {
+			continue
+		}
+		for _, active := range containers {
+			if active == nil || !active.RampUp || !active.CheckSharedNUMABinding() {
+				continue
+			}
+			pool, err := active.GetSpecifiedNUMABindingPoolName()
+			numaID, numaErr := commonstate.GetSpecifiedNUMABindingNUMAID(active.Annotations)
+			if err != nil || numaErr != nil {
+				continue
+			}
+			cpus, seen := byNUMA[numaID]
+			if !seen {
+				cpus = details.CPUsInNUMANodes(numaID)
+				byNUMA[numaID] = cpus
+			}
+			if !active.AllocationResult.IsSubsetOf(cpus) {
+				continue
+			}
+			name := resourcepackage.WrapOwnerPoolName(pool, active.GetResourcePackageName())
+			transient, seen := index.transientByPool[name]
+			if !seen {
+				transient = machine.NewCPUSet()
+				index.transientByPool[name] = transient
+			}
+			// Only valid ramp-up masks may explain a pure-shrink overlap;
+			// resident capacity is checked separately even in the same pool.
+			transient.AddSet(active.AllocationResult)
+		}
+	}
+}
+
+func (p *CPUSetTopologyPlugin) bindAdmissionOccupancyShrink(
+	ctx context.Context, in bulkheadapi.HandlerContext, expected *expectedCPUSetBuildResult,
+	proof containerLifecycleProof, target machine.CPUSet,
+	requiredScopes map[string]machine.CPUSet, identities map[string]topology.CgroupIdentity,
+	occupancy *admissionOccupancyIndex,
+) error {
+	freshPod := expected.FreshPodsByUID[proof.PodUID]
+	if err := validateLifecycleProofState(proof, freshPod); err != nil {
+		return fmt.Errorf("admission occupancy shrink: %w", err)
+	}
+	allocation := in.State.GetAllocationInfo(proof.PodUID, proof.ContainerName)
+	owner, steady := bulkheadutils.LeafPoolIdentityForAllocation(allocation)
+	if steady {
+		canonical, ok := in.DesiredView.PoolOwners[owner]
+		if !ok || !target.IsSubsetOf(canonical.ExpectedCPUSet) {
+			return fmt.Errorf("admission occupancy shrink %q has no canonical owner target", proof.RelativePath)
+		}
+	} else if allocation != nil && allocation.RampUp && allocation.CheckShared() && !allocation.CheckSharedNUMABinding() &&
+		allocation.OwnerPoolName == commonstate.EmptyOwnerPoolName &&
+		!target.IsEmpty() && target.Equals(allocation.AllocationResult) {
+		// This path only narrows an over-wide observed mask back to the
+		// allocation it already owns. It grants no capacity, so future-domain
+		// exclusions belong to admissions, not to this correction.
+		owner = model.CPUSetPoolIdentity{
+			Kind: model.CPUSetPoolKindShare,
+			Name: resourcepackage.WrapOwnerPoolName(allocation.GetSpecifiedPoolName(), allocation.GetResourcePackageName()),
+		}
+	} else {
+		if allocation == nil || !allocation.RampUp || !allocation.CheckSharedNUMABinding() ||
+			!target.IsSubsetOf(in.DesiredView.TransientProtectedNonReclaim) {
+			return fmt.Errorf("admission occupancy shrink %q has no transient target", proof.RelativePath)
+		}
+		pool, err := allocation.GetSpecifiedNUMABindingPoolName()
+		numaID, numaErr := commonstate.GetSpecifiedNUMABindingNUMAID(allocation.Annotations)
+		if err != nil || numaErr != nil || in.Topology == nil ||
+			!target.IsSubsetOf(in.Topology.CPUDetails.CPUsInNUMANodes(numaID)) {
+			return fmt.Errorf("admission occupancy shrink %q has invalid transient NUMA owner", proof.RelativePath)
+		}
+		owner = model.CPUSetPoolIdentity{
+			Kind: model.CPUSetPoolKindShare,
+			Name: resourcepackage.WrapOwnerPoolName(pool, allocation.GetResourcePackageName()),
+		}
+	}
+	for other, canonical := range in.DesiredView.PoolOwners {
+		if other == owner {
+			continue
+		}
+		overlap := target.Intersection(canonical.ExpectedCPUSet)
+		if overlap.IsEmpty() {
+			continue
+		}
+		if owner.Kind == model.CPUSetPoolKindShare && other.Kind == model.CPUSetPoolKindShare {
+			if occupancy.entries == nil {
+				occupancy.entries = in.State.GetPodEntries()
+			}
+			if occupancy.sharedOverlapAllowed(in.Topology, allocation, owner, other, overlap) {
+				continue
+			}
+		}
+		return fmt.Errorf("admission occupancy shrink %q conflicts with canonical owner: steady=%t owner=%+v other=%+v target=%s overlap=%s revision=%d",
+			proof.RelativePath, steady, owner, other, target.String(), overlap.String(), in.State.GetRevision())
+	}
+	allowed := p.allowedPendingPodScopeCandidates(proof.PodUID)
+	scope := path.Dir(proof.RelativePath)
+	for scope != "." && scope != p.cfg.BulkheadPrimaryRelPath {
+		if _, ok := allowed[scope]; ok {
+			break
+		}
+		scope = path.Dir(scope)
+	}
+	if _, ok := allowed[scope]; !ok || scope == p.cfg.BulkheadPrimaryRelPath {
+		return fmt.Errorf("admission occupancy shrink %q has no UID-bound Pod scope", proof.RelativePath)
+	}
+	if !target.Equals(in.DesiredView.ContainerCPUSetByPod[proof.PodUID][proof.ContainerName]) {
+		return fmt.Errorf("admission occupancy shrink %q has invalid Pod target", proof.RelativePath)
+	}
+	// Identity classification stays narrow; complete descendants and frozen
+	// pre-write predecessor validation remain owned by the coordinator.
+	rels := []string{proof.RelativePath}
+	for parent := path.Dir(proof.RelativePath); parent != "."; parent = path.Dir(parent) {
+		if _, observed := expected.OccupancyShrinkCPUSetByRel[parent]; !observed {
+			rels = append(rels, parent)
+		}
+		if parent == scope {
+			break
+		}
+	}
+	if expected.RequiredIdentityByRel == nil {
+		expected.RequiredIdentityByRel = make(map[string]topology.CgroupIdentity)
+	}
+	if expected.OccupancyShrinkCPUSetByRel == nil {
+		expected.OccupancyShrinkCPUSetByRel = make(map[string]machine.CPUSet)
+	}
+	observed, err := topology.ObserveConfiguredRels(ctx, p.cgroup, rels)
+	if err != nil {
+		return fmt.Errorf("admission occupancy shrink observation: %w", err)
+	}
+	for _, rel := range rels {
+		observation := observed[rel]
+		if !observation.Exists || observation.Identity.Device == 0 || observation.Identity.Inode == 0 {
+			return fmt.Errorf("admission occupancy shrink %q lacks fresh identity", rel)
+		}
+		if rel == proof.RelativePath && in.AppliedView != nil {
+			if prior, ok := in.AppliedView.RelProofByRel[rel]; ok &&
+				(prior.Device != observation.Identity.Device || prior.Inode != observation.Identity.Inode) {
+				return fmt.Errorf("admission occupancy shrink %q replaced historical source: %w", rel, topology.ErrCgroupIdentityChanged)
+			}
+		}
+		identities[rel] = observation.Identity
+		expected.RequiredIdentityByRel[rel] = observation.Identity
+		// Ancestor targets are finalized after all leaves have been classified.
+		expected.OccupancyShrinkCPUSetByRel[rel] = machine.NewCPUSet()
+	}
+	requiredScopes[proof.RelativePath] = target.Clone()
+	expected.OccupancyShrinkCPUSetByRel[proof.RelativePath] = target.Clone()
+	return nil
 }
 
 func topologyCoversProtectedView(topology *machine.CPUTopology, view *model.DesiredView, protected machine.CPUSet) bool {

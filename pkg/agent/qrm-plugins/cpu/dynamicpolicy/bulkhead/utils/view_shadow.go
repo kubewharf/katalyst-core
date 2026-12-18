@@ -243,6 +243,16 @@ type sharedProjection struct {
 // mutates base. Any contradiction returns a typed, zero-write error carrying
 // pod/container/pending/domain/dedicated/isolation/reclaim diagnostics; it is
 // never nil, Deferred, or an empty target.
+func exclusiveOwnerCPUSet(base *model.DesiredView) machine.CPUSet {
+	cpus := machine.NewCPUSet()
+	for identity, owner := range base.PoolOwners {
+		if identity.Kind == model.CPUSetPoolKindDedicated {
+			cpus = cpus.Union(owner.ExclusiveCPUSet)
+		}
+	}
+	return cpus
+}
+
 func projectSharedPending(
 	base *model.DesiredView,
 	topo *machine.CPUTopology,
@@ -255,11 +265,11 @@ func projectSharedPending(
 	// DesiredNonReclaimPool already includes dedicated/isolation, so they are
 	// subtracted explicitly; hard owners are NOT subtracted again.
 	raw := base.DesiredNonReclaimPool.Intersection(available).
-		Difference(base.Dedicated).Difference(base.Isolation)
+		Difference(base.Dedicated).Difference(base.Isolation).Difference(exclusiveOwnerCPUSet(base))
 	// Judge whole-core cleanliness only over shared-eligible CPUs: a sibling held
 	// by a dedicated/isolation hard owner (e.g. an odd-sized dedicated request)
 	// is legal and must not make the shared domain look half-core.
-	eligible := available.Difference(base.Dedicated).Difference(base.Isolation)
+	eligible := available.Difference(base.Dedicated).Difference(base.Isolation).Difference(exclusiveOwnerCPUSet(base))
 	domain, err := sharedWholeCoreDomain(raw, eligible, topo.CPUDetails)
 	if err != nil {
 		return out, err
@@ -394,7 +404,7 @@ func ProjectPendingProtectionsToDesiredNonReclaim(
 	// protection takes the verbatim exact-seed retention branch (fail-closed).
 	nonReclaimAuthority := validatedNonReclaimAuthority(base, applied, available)
 	sharedDomain := nonReclaimAuthority.Intersection(available).
-		Difference(base.Dedicated).Difference(base.Isolation)
+		Difference(base.Dedicated).Difference(base.Isolation).Difference(exclusiveOwnerCPUSet(base))
 	out := make([]topology.PendingProtection, 0, len(protections))
 	for _, protection := range protections {
 		// The exact remainder is every pending CPU NOT classified as a shared
@@ -570,12 +580,23 @@ func DeriveShadowPartitionWithAppliedEnforcement(
 	// HardCollision applies to exact protection vs hard owners only. A shared
 	// projected protection must never reach here overlapping hard owners; that is
 	// asserted separately as a typed overlap failure.
-	if !exactWhole.Intersection(hard).IsEmpty() {
-		sh.HoldCurrent = true
-		sh.HoldReason = HoldReasonHardCollision
-		sh.ProtectedPending = exactWhole
-		sh.ExcludedHardSet = hard
-		return sh
+	for _, protection := range protections {
+		// Self exclusion is local to this Pod, never to the whole pending batch.
+		own, other := hardOwnerCPUSets(base, map[string]struct{}{protection.PodUID: {}})
+		logicalHard := base.Dedicated.Union(base.Isolation).Union(other).Difference(own.Difference(other))
+		for identity, owner := range base.PoolOwners {
+			if (identity.Kind == model.CPUSetPoolKindDedicated || identity.Kind == model.CPUSetPoolKindIsolation) &&
+				(owner.ProofPodUID == "" || owner.ProofPodUID != protection.PodUID) {
+				logicalHard = logicalHard.Union(owner.ExclusiveCPUSet)
+			}
+		}
+		if !protection.CPUs.Difference(protection.SharedProjectedCPUs).Intersection(logicalHard).IsEmpty() {
+			sh.HoldCurrent = true
+			sh.HoldReason = HoldReasonHardCollision
+			sh.ProtectedPending = exactWhole
+			sh.ExcludedHardSet = logicalHard
+			return sh
+		}
 	}
 	sh.ExcludedHardSet = hard
 

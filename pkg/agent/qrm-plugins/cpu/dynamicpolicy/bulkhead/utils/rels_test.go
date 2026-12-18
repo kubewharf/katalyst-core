@@ -226,27 +226,6 @@ func TestResolveContainerRelPathWithContextDetectsContainerIdentityChange(t *tes
 	}
 }
 
-func TestContainerIdentityRefreshScopeRefreshesOnlyOnce(t *testing.T) {
-	t.Parallel()
-
-	fetcher := &cacheAwareContainerIDFetcher{
-		cachedID:  "container-old",
-		currentID: "container-new",
-	}
-	metaServer := &metaserver.MetaServer{MetaAgent: &agent.MetaAgent{PodFetcher: fetcher}}
-	ctx := WithContainerIdentityRefreshScope(context.Background())
-
-	if err := RefreshContainerIdentityCache(ctx, metaServer); err != nil {
-		t.Fatalf("first RefreshContainerIdentityCache() error = %v", err)
-	}
-	if err := RefreshContainerIdentityCache(ctx, metaServer); err != nil {
-		t.Fatalf("second RefreshContainerIdentityCache() error = %v", err)
-	}
-	if fetcher.refreshCalls != 1 {
-		t.Fatalf("identity cache refresh calls = %d, want 1", fetcher.refreshCalls)
-	}
-}
-
 func TestResolveContainerRelPathWithContextFailsClosedForStableMissingCgroup(t *testing.T) {
 	t.Parallel()
 
@@ -450,7 +429,7 @@ func TestCollectActiveRelsIncludesRootPartitionsSiblingsAndPerNUMA(t *testing.T)
 		},
 	}
 
-	got := CollectActiveRels(cfg, view, nil, []string{"besteffort"}, nil)
+	got := CollectActiveRels(cfg, view, []string{"besteffort"}, nil)
 	for _, rel := range []string{"", "kubepods", "reclaimed", "reclaimed/reclaimed-1", "burstable", "besteffort"} {
 		if _, ok := got[rel]; !ok {
 			t.Fatalf("expected active rel %q in %#v", rel, got)

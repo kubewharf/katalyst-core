@@ -399,7 +399,7 @@ func TestReclassifyAdmissionDeferredLeavesRequiresOwnerAuthority(t *testing.T) {
 				CPUSetAdjustmentHandlerCtx: cpusetutil.CPUSetAdjustmentHandlerCtx{State: state},
 				DesiredView:                desired,
 				AppliedView:                applied,
-			}, tc.reclaim, result)
+			}, tc.reclaim, result, nil)
 
 			deferred, isDeferred := result.DeferredLeafByRel[rel]
 			if isDeferred != tc.wantDeferred {
@@ -612,7 +612,7 @@ func TestReclassifyAdmissionDeferredLeavesAllowsReclaimToPrimaryHandoff(t *testi
 				CPUSetAdjustmentHandlerCtx: cpusetutil.CPUSetAdjustmentHandlerCtx{State: state},
 				DesiredView:                desired,
 				AppliedView:                applied,
-			}, tc.shadowReclaim, result)
+			}, tc.shadowReclaim, result, nil)
 
 			deferred, isDeferred := result.DeferredLeafByRel[rel]
 			if isDeferred != tc.wantDeferred {

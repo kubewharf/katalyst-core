@@ -896,17 +896,6 @@ func TestFreezeContainerLifecycleProofsAllowsPendingOwnersToSharePodScope(t *tes
 func TestBuildExpectedCPUSetByRelRejectsResolvedRelativePathAlias(t *testing.T) {
 	t.Parallel()
 	const sharedRel = "kubepods/shared-leaf"
-	unregister := cgcommon.RegisterRelativeCgroupPathHandlerWithUnregister(cgcommon.RelativeCgroupPathHandler{
-		Name: "lifecycle-proof-relative-path-alias",
-		Handler: func(podUID, containerID string) (string, bool, error) {
-			if (podUID == "pod-a" || podUID == "pod-b") &&
-				(containerID == "id-a" || containerID == "id-b") {
-				return "/" + sharedRel, false, nil
-			}
-			return "", true, nil
-		},
-	})
-	t.Cleanup(unregister)
 	fetcher := &cacheThenFreshSnapshotFetcher{
 		cachedPods: []*v1.Pod{
 			lifecycleProofPod("pod-a", []string{"main"}, map[string]string{"main": "id-a"}),
@@ -920,6 +909,9 @@ func TestBuildExpectedCPUSetByRelRejectsResolvedRelativePathAlias(t *testing.T) 
 	_, err := (&CPUSetTopologyPlugin{
 		cfg:    bulkheadConfigWithPrimary("kubepods"),
 		cgroup: &fakeCgroupClient{existing: map[string]bool{sharedRel: true}},
+		resolveContainerRel: func(_, _ string) (string, error) {
+			return sharedRel, nil
+		},
 	}).buildExpectedCPUSetByRel(context.Background(), pendingScopeTestContext(
 		fetcher,
 		&model.DesiredView{CPUSetPartitionView: model.CPUSetPartitionView{
