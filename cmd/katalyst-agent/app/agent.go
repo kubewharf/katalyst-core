@@ -63,7 +63,10 @@ func Run(
 		return err
 	}
 
-	customLogger := logging.NewCustomLogger(genericCtx, conf.CustomLogDir, conf.LogFileMaxSize, conf.LogFileMaxAge, conf.LogFileMaxBackups, conf.LogBufferSize)
+	customLogger, err := logging.NewCustomLogger(genericCtx, conf.CustomLogDir, conf.LogFileMaxSize, conf.LogFileMaxAge, conf.LogFileMaxBackups, conf.LogBufferSize)
+	if err != nil {
+		return fmt.Errorf("initialize custom logger: %w", err)
+	}
 	defer customLogger.Shutdown()
 
 	for _, genericOption := range genericOptions {

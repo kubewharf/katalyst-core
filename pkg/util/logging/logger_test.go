@@ -20,14 +20,19 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
-
-	katalyst_base "github.com/kubewharf/katalyst-core/cmd/base"
-	"github.com/kubewharf/katalyst-core/cmd/katalyst-agent/app/agent"
-	metrics_pool "github.com/kubewharf/katalyst-core/pkg/metrics/metrics-pool"
+	"k8s.io/klog/v2"
 )
 
 func TestNewCustomLogger(t *testing.T) {
 	t.Parallel()
+	if !runIsolatedLoggerTest(t) {
+		return
+	}
+	checkNewCustomLogger(t)
+}
+
+func checkNewCustomLogger(t *testing.T) {
+	t.Helper()
 	testCases := []struct {
 		name                      string
 		logDir                    string
@@ -38,7 +43,7 @@ func TestNewCustomLogger(t *testing.T) {
 		expectedDiodeWritersCount int
 	}{
 		{
-			name:                      "Disabled logger (logDir is empty), logger is nil",
+			name:                      "Disabled logger (logDir is empty)",
 			logDir:                    "",
 			maxSizeMB:                 10,
 			maxAge:                    0,
@@ -56,33 +61,32 @@ func TestNewCustomLogger(t *testing.T) {
 			expectedDiodeWritersCount: 0,
 		},
 		{
-			name:                      "Asynchronous logger",
+			name:                      "Asynchronous logger with synchronous Fatal",
 			logDir:                    t.TempDir(),
 			maxSizeMB:                 1,
 			maxAge:                    1,
 			maxBackups:                1,
 			bufferSize:                1024,
-			expectedDiodeWritersCount: 4,
+			expectedDiodeWritersCount: 3,
 		},
 	}
-
+	// Constructors and Shutdown change process-global klog outputs; isolate each
+	// case instead of running them concurrently against the same logging state.
 	for _, tc := range testCases {
-		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			agentCtx := &agent.GenericContext{
-				GenericContext: &katalyst_base.GenericContext{
-					EmitterPool: metrics_pool.DummyMetricsEmitterPool{},
-				},
+			state := klog.CaptureState()
+			defer state.Restore()
+			if tc.expectedDiodeWritersCount != 0 {
+				testAsyncLogFlags(t)
 			}
-
-			logger := NewCustomLogger(agentCtx, tc.logDir, tc.maxSizeMB, tc.maxAge, tc.maxBackups, tc.bufferSize)
-
+			logger, err := NewCustomLogger(testLoggerContext(), tc.logDir, tc.maxSizeMB, tc.maxAge, tc.maxBackups, tc.bufferSize)
+			if err != nil {
+				t.Fatal(err)
+			}
 			assert.NotNil(t, logger)
-			assert.Len(t, logger.diodeWriters, tc.expectedDiodeWritersCount)
-			assert.NotPanics(t, func() {
-				logger.Shutdown()
-			})
+			assert.Len(t, logger.asyncWriters, tc.expectedDiodeWritersCount)
+			assert.Equal(t, tc.expectedDiodeWritersCount > 0, logger.reportStop != nil)
+			assert.NotPanics(t, func() { logger.Shutdown() })
 		})
 	}
 }
