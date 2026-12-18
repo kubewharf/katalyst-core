@@ -79,8 +79,10 @@ func (i CPUSetPoolIdentity) Valid() bool {
 }
 
 type DesiredPoolOwner struct {
-	ProofPodUID           string
-	ExpectedCPUSet        machine.CPUSet
+	ProofPodUID    string
+	ExpectedCPUSet machine.CPUSet
+	// ExclusiveCPUSet reserves the complete NUMA domain, not just allocated threads.
+	ExclusiveCPUSet       machine.CPUSet
 	ContainerCPUSetByName map[string]machine.CPUSet
 }
 
@@ -322,6 +324,7 @@ func cloneDesiredPoolOwners(in map[CPUSetPoolIdentity]DesiredPoolOwner) map[CPUS
 		out[identity] = DesiredPoolOwner{
 			ProofPodUID:           owner.ProofPodUID,
 			ExpectedCPUSet:        CloneOptionalCPUSet(owner.ExpectedCPUSet),
+			ExclusiveCPUSet:       CloneOptionalCPUSet(owner.ExclusiveCPUSet),
 			ContainerCPUSetByName: cloneOptionalCPUSetMap(owner.ContainerCPUSetByName),
 		}
 	}
@@ -337,6 +340,7 @@ func equalDesiredPoolOwners(a, b map[CPUSetPoolIdentity]DesiredPoolOwner) bool {
 		if !ok ||
 			ownerA.ProofPodUID != ownerB.ProofPodUID ||
 			!ownerA.ExpectedCPUSet.Equals(ownerB.ExpectedCPUSet) ||
+			!ownerA.ExclusiveCPUSet.Equals(ownerB.ExclusiveCPUSet) ||
 			!equalCPUSetMap(ownerA.ContainerCPUSetByName, ownerB.ContainerCPUSetByName) {
 			return false
 		}
