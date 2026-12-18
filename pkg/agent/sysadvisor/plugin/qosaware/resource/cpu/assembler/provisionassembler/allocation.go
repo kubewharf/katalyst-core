@@ -23,6 +23,7 @@ import (
 
 	configapi "github.com/kubewharf/katalyst-api/pkg/apis/config/v1alpha1"
 	"github.com/kubewharf/katalyst-core/pkg/agent/qrm-plugins/commonstate"
+	"github.com/kubewharf/katalyst-core/pkg/agent/sysadvisor/plugin/qosaware/resource/cpu/cputypes"
 	"github.com/kubewharf/katalyst-core/pkg/agent/sysadvisor/types"
 	"github.com/kubewharf/katalyst-core/pkg/metrics"
 	"github.com/kubewharf/katalyst-core/pkg/util/general"
@@ -478,6 +479,20 @@ func (pa *ProvisionAssemblerCommon) assembleWithoutNUMAExclusivePool(
 	reclaimedCoresSize, _, reclaimedCoresQuota, err := pa.calculateReclaimPool(reclaimPoolData, policy)
 	if err != nil {
 		return err
+	}
+
+	// NUMA-bound shared pools retain the physical overlap range while quota
+	// limits CPU time. Isolation, hard partitions, resource packages and active
+	// reclaim constraints retain their physical range limits.
+	if numaID != commonstate.FakedNUMAID && reclaimedCoresQuota > 0 &&
+		ctx.AllowSharedCoresOverlapReclaimedCores && !effectiveHard &&
+		!dynamicConf.EnableRampUpReclaimHardPartition && ctx.ReclaimConstraint == cputypes.ReclaimConstraintNone &&
+		len(dedicatedRegions) == 0 && len(isolationRegions) == 0 && len(cfg) == 0 {
+		physicalOverlap := 0
+		for _, atom := range reclaimPoolData.overlapAtoms {
+			physicalOverlap += atom.size
+		}
+		reclaimedCoresSize = general.Max(reclaimedCoresSize, physicalOverlap)
 	}
 
 	ratio := ctx.DynamicConfiguration.ReclaimedCPUMaxRatio
