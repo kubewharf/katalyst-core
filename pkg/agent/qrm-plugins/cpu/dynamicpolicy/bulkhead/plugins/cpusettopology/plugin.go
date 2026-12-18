@@ -2220,6 +2220,8 @@ type pendingContainerCPUSet struct {
 	Cause          error
 	NativeQOSClass v1.PodQOSClass
 	ScopeRel       string
+	// Non-zero only when absence classification reused an existing admission lease.
+	leaseExpiresAt time.Time
 	// sharedNonReclaimProjection marks THIS container's CPUs as eligible for the
 	// shared non-reclaim projection. It mirrors topology.PendingProtection and is
 	// resolved from the transient prepare hint (derived from the specific
@@ -2869,6 +2871,9 @@ func (p *CPUSetTopologyPlugin) filterPodOutcomesAgainstFreshPod(
 			if now.Before(protection.protectUntil) && strings.Trim(protection.rel, "/") != "" {
 				classification.ScopeRel = strings.Trim(protection.rel, "/")
 				classification.Stale = false
+				for i := range classification.Pending {
+					classification.Pending[i].leaseExpiresAt = protection.protectUntil
+				}
 			}
 		}
 	}
@@ -3833,6 +3838,9 @@ func (p *CPUSetTopologyPlugin) pendingProtectedCPUSetByRel(ctx context.Context, 
 		active[pending.PodUID] = struct{}{}
 		if index, ok := pendingByPodIndex[pending.PodUID]; ok {
 			aggregatedPending[index].CPUs = aggregatedPending[index].CPUs.Union(pending.CPUs)
+			if !pending.leaseExpiresAt.IsZero() && (aggregatedPending[index].leaseExpiresAt.IsZero() || pending.leaseExpiresAt.Before(aggregatedPending[index].leaseExpiresAt)) {
+				aggregatedPending[index].leaseExpiresAt = pending.leaseExpiresAt
+			}
 			continue
 		}
 		pendingByPodIndex[pending.PodUID] = len(aggregatedPending)
@@ -3841,7 +3849,9 @@ func (p *CPUSetTopologyPlugin) pendingProtectedCPUSetByRel(ctx context.Context, 
 	out := make(map[string]machine.CPUSet, len(aggregatedPending))
 	for _, pending := range aggregatedPending {
 		protection, ok := p.pendingProtections[pending.PodUID]
-		if !ok {
+		if !pending.leaseExpiresAt.IsZero() {
+			protection.protectUntil = pending.leaseExpiresAt
+		} else if !ok {
 			protection = pendingPodProtection{
 				protectUntil: now.Add(defaultPendingPodProtectionTTL),
 			}
@@ -3939,6 +3949,9 @@ func (p *CPUSetTopologyPlugin) pendingProtectionScopes(
 				topology.ErrInvalidPendingProtection, pending.PodUID)
 		}
 		current.CPUs = current.CPUs.Union(pending.CPUs)
+		if !pending.leaseExpiresAt.IsZero() && (current.leaseExpiresAt.IsZero() || pending.leaseExpiresAt.Before(current.leaseExpiresAt)) {
+			current.leaseExpiresAt = pending.leaseExpiresAt
+		}
 		if current.ScopeRel == "" {
 			current.ScopeRel = pending.ScopeRel
 		} else if pending.ScopeRel != "" && current.ScopeRel != pending.ScopeRel {
@@ -3975,7 +3988,9 @@ func (p *CPUSetTopologyPlugin) pendingProtectionScopes(
 	observedByRel := make(map[string]scopeObservation)
 	for podUID, pending := range aggregated {
 		protection, ok := p.pendingProtections[podUID]
-		if !ok || !now.Before(protection.protectUntil) {
+		if !pending.leaseExpiresAt.IsZero() {
+			protection.protectUntil = pending.leaseExpiresAt
+		} else if !ok || !now.Before(protection.protectUntil) {
 			protection.protectUntil = now.Add(defaultPendingPodProtectionTTL)
 		}
 		rel := pending.ScopeRel

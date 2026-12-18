@@ -25,6 +25,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -1668,6 +1669,43 @@ func TestRemovePodIgnoresUnrelatedStalePendingEntry(t *testing.T) {
 	}
 	if fetcher.listCalls != 1 {
 		t.Fatalf("strict fresh pod list calls = %d, want one", fetcher.listCalls)
+	}
+}
+
+func TestAbsentPendingLeaseDoesNotRenewAcrossClassification(t *testing.T) {
+	t.Parallel()
+	for _, reset := range []bool{false, true} {
+		reset := reset
+		t.Run(fmt.Sprint(reset), func(t *testing.T) {
+			t.Parallel()
+			const uid = "absent-lease"
+			expires := time.Unix(100, 0)
+			now := expires.Add(-time.Nanosecond)
+			rel := "kubepods/pod" + uid
+			p := &CPUSetTopologyPlugin{
+				now: func() time.Time { return now },
+				cgroup: &fakeCgroupClient{statErrors: map[string]error{
+					"kubepods/pod" + uid:            syscall.ENOENT,
+					"kubepods/besteffort/pod" + uid: syscall.ENOENT,
+					"kubepods/burstable/pod" + uid:  syscall.ENOENT,
+				}, readErrByRel: map[string]error{rel: syscall.ENOENT}},
+				pendingProtections: map[string]pendingPodProtection{uid: {rel: rel, protectUntil: expires}},
+			}
+			classified, err := p.filterPodOutcomesAgainstFreshPod(context.Background(), uid,
+				&podContainerCPUSetOutcomes{pending: []pendingContainerCPUSet{{PodUID: uid, ContainerName: "main", CPUs: machine.NewCPUSet(0)}}}, nil, false)
+			if err != nil || classified.Stale || len(classified.Pending) != 1 {
+				t.Fatalf("bounded classification=%+v err=%v", classified, err)
+			}
+			now = expires
+			if reset {
+				p.pendingProtectedCPUSetByRel(context.Background(), classified.Pending)
+			} else if _, err := p.pendingProtectionScopes(context.Background(), nil, classified.Pending); err != nil {
+				t.Fatal(err)
+			}
+			if !p.pendingProtections[uid].protectUntil.Equal(expires) {
+				t.Fatal("absent lease was renewed by a later consumer")
+			}
+		})
 	}
 }
 
