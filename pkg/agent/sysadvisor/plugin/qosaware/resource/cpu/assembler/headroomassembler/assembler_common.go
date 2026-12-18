@@ -176,7 +176,7 @@ func (ha *HeadroomAssemblerCommon) getHeadroomDefault(dynamicConfig *dynamic.Con
 
 		headroom := *resource.NewQuantity(int64(math.Ceil(reclaimMetrics.ReclaimedCoresSupply)), resource.DecimalSI)
 		requestedHeadroom += wholeCPUValue(headroom)
-		numaHeadroom[numaID] = clampBindingNUMAHeadroom(headroom, cpuSet)
+		numaHeadroom[numaID] = headroom
 	}
 
 	// get global reclaim headroom
@@ -203,9 +203,18 @@ func (ha *HeadroomAssemblerCommon) getHeadroomDefault(dynamicConfig *dynamic.Con
 
 		headroom := *resource.NewQuantity(int64(math.Ceil(reclaimMetrics.ReclaimedCoresSupply)), resource.DecimalSI)
 		requestedHeadroom += wholeCPUValue(headroom)
-		allocations, err := ha.apportionNonBindingHeadroom(headroom, nonBindingNUMAs, reclaimPoolInfo)
-		if err != nil {
-			return resource.Quantity{}, nil, fmt.Errorf("apportion non-binding headroom failed: %v", err)
+		var allocations map[int]resource.Quantity
+		if dynamicConfig.AllowSharedCoresOverlapReclaimedCores {
+			// Divide supply evenly across NUMAs before truncating each component.
+			allocations = make(map[int]resource.Quantity, len(nonBindingNUMAs))
+			for _, numaID := range nonBindingNUMAs {
+				allocations[numaID] = *resource.NewQuantity(int64(reclaimMetrics.ReclaimedCoresSupply/float64(len(nonBindingNUMAs))), resource.DecimalSI)
+			}
+		} else {
+			allocations, err = ha.apportionNonBindingHeadroom(headroom, nonBindingNUMAs, reclaimPoolInfo)
+			if err != nil {
+				return resource.Quantity{}, nil, fmt.Errorf("apportion non-binding headroom failed: %v", err)
+			}
 		}
 		for numaID, allocation := range allocations {
 			numaHeadroom[numaID] = allocation
@@ -282,7 +291,7 @@ func (ha *HeadroomAssemblerCommon) getHeadroomByUtil(dynamicConfig *dynamic.Conf
 		}
 
 		requestedHeadroom += wholeCPUValue(headroom)
-		numaHeadroom[numaID] = clampBindingNUMAHeadroom(headroom, cpuSet)
+		numaHeadroom[numaID] = headroom
 	}
 
 	// get global reclaim headroom
@@ -357,23 +366,6 @@ func wholeCPUValue(q resource.Quantity) int64 {
 	return q.MilliValue() / 1000
 }
 
-// clampBindingNUMAHeadroom bounds the per-NUMA reclaim headroom to the CPUs the
-// reclaim pool actually owns on that NUMA. headroom is reported as a reclaim
-// capacity hint and is intentionally NOT rounded down to a whole-core multiple,
-// so the reported value reflects the real reclaimable supply instead of losing
-// the sub-core remainder.
-func clampBindingNUMAHeadroom(headroom resource.Quantity, cpuSet machine.CPUSet) resource.Quantity {
-	target := wholeCPUValue(headroom)
-	limit := int64(cpuSet.Size())
-	if target > limit {
-		target = limit
-	}
-	if target < 0 {
-		target = 0
-	}
-	return *resource.NewQuantity(target, resource.DecimalSI)
-}
-
 func (ha *HeadroomAssemblerCommon) apportionNonBindingHeadroom(
 	headroom resource.Quantity,
 	nonBindingNUMAs []int,
@@ -386,12 +378,17 @@ func (ha *HeadroomAssemblerCommon) apportionNonBindingHeadroom(
 		if !ok {
 			return nil, fmt.Errorf("reclaim pool NOT found TopologyAwareAssignments with numaID: %v", numaID)
 		}
-		weights[numaID] = int64(ha.metaServer.NUMAToCPUs.CPUSizeInNUMAs(numaID))
-		limits[numaID] = int64(cpuSet.Size())
+		weight := int64(ha.metaServer.NUMAToCPUs.CPUSizeInNUMAs(numaID))
+		weights[numaID] = weight
+		if !cpuSet.IsEmpty() && weight > 0 {
+			limits[numaID] = wholeCPUValue(headroom)
+		} else {
+			limits[numaID] = 0
+		}
 	}
 
-	// distribute per single logical CPU (quantum=1); headroom is a reclaim
-	// capacity hint and must not be rounded down to a whole-core multiple.
+	// Use the full estimate as each eligible NUMA's limit; physical cpuset
+	// cardinality is not a ceiling on scheduling capacity.
 	allocations, effective, err := machine.ApportionNUMACPU(
 		wholeCPUValue(headroom), weights, limits, 1)
 	if err != nil {

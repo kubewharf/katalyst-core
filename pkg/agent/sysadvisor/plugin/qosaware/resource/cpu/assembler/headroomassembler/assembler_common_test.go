@@ -298,7 +298,7 @@ func TestHeadroomAssemblerCommon_GetHeadroom(t *testing.T) {
 					require.NoError(t, err)
 				},
 			},
-			want: *resource.NewQuantity(10, resource.DecimalSI),
+			want: *resource.NewMilliQuantity(13000, resource.DecimalSI),
 		},
 		{
 			name: "limited by quota",
@@ -452,6 +452,7 @@ func TestHeadroomAssemblerCommon_GetHeadroom(t *testing.T) {
 					require.NoError(t, err)
 				},
 			},
+			// Distribute whole logical CPUs; the 4.5 candidate yields 4.
 			want: *resource.NewQuantity(4, resource.DecimalSI),
 		},
 		{
@@ -572,7 +573,7 @@ func TestHeadroomAssemblerCommon_GetHeadroom(t *testing.T) {
 					require.NoError(t, err)
 				},
 			},
-			want: *resource.NewQuantity(10, resource.DecimalSI),
+			want: *resource.NewQuantity(12, resource.DecimalSI),
 		},
 		{
 			name: "over maximum core utilization",
@@ -639,7 +640,7 @@ func TestHeadroomAssemblerCommon_GetHeadroom(t *testing.T) {
 					require.NoError(t, err)
 				},
 			},
-			want: *resource.NewQuantity(10, resource.DecimalSI),
+			want: *resource.NewQuantity(14, resource.DecimalSI),
 		},
 		{
 			name: "limited by capacity",
@@ -718,7 +719,7 @@ func TestHeadroomAssemblerCommon_GetHeadroom(t *testing.T) {
 					require.NoError(t, err)
 				},
 			},
-			want: *resource.NewQuantity(81, resource.DecimalSI),
+			want: *resource.NewQuantity(96, resource.DecimalSI),
 		},
 		{
 			name: "numa-exclusive region headroom",
@@ -1098,11 +1099,11 @@ func TestHeadroomAssemblerCommon_PreservesGlobalHeadroomAcrossNUMAs(t *testing.T
 	require.Equal(t, int64(76), total.Value())
 	require.Equal(t, map[int]int64{
 		0: 10, 1: 10, 2: 10, 3: 10,
-		4: 10, 5: 10, 6: 8, 7: 8,
+		4: 9, 5: 9, 6: 9, 7: 9,
 	}, headroomValues(numa))
-	for numaID, headroom := range numa {
-		require.LessOrEqual(t, headroom.Value(), int64(assignments[numaID].Size()))
-	}
+	pool, ok := metaCache.GetPoolInfo(commonstate.PoolNameReclaim)
+	require.True(t, ok)
+	require.Equal(t, types.TopologyAwareAssignment(assignments), pool.TopologyAwareAssignments)
 	require.Equal(t, map[string]int64{
 		metricHeadroomApportionRequested:     76,
 		metricHeadroomApportionEffective:     76,
@@ -1114,48 +1115,5 @@ func TestHeadroomAssemblerCommon_PreservesGlobalHeadroomAcrossNUMAs(t *testing.T
 	}
 	for metricName := range emitter.values {
 		require.Equal(t, expectedTags, emitter.tags[metricName])
-	}
-}
-
-func TestClampBindingNUMAHeadroom(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		name     string
-		headroom string
-		limit    int
-		want     int64
-	}{
-		{
-			name:     "clamps to the numa cpu limit",
-			headroom: "13",
-			limit:    10,
-			want:     10,
-		},
-		{
-			name:     "keeps the sub-core remainder instead of aligning down",
-			headroom: "9",
-			limit:    10,
-			want:     9,
-		},
-		{
-			name:     "negative headroom is floored to zero",
-			headroom: "-3",
-			limit:    10,
-			want:     0,
-		},
-	}
-	for _, tt := range tests {
-		tt := tt
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			cpuIDs := make([]int, tt.limit)
-			for cpuID := 0; cpuID < tt.limit; cpuID++ {
-				cpuIDs[cpuID] = cpuID
-			}
-			cpuSet := machine.NewCPUSet(cpuIDs...)
-			got := clampBindingNUMAHeadroom(resource.MustParse(tt.headroom), cpuSet)
-			require.Equal(t, tt.want, got.Value())
-		})
 	}
 }
