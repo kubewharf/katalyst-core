@@ -198,11 +198,13 @@ func getTestDynamicPolicyWithInitialization(
 		consts.PodAnnotationQoSLevelSystemCores:    policyImplement.systemCoresHintHandler,
 	}
 
+	policyImplement.cgroupOps = newCgroupOps()
 	policyImplement.asyncWorkers = asyncworker.NewAsyncWorkers(memoryPluginAsyncWorkersName, policyImplement.emitter)
 
 	policyImplement.defaultAsyncLimitedWorkers = asyncworker.NewAsyncLimitedWorkers(memoryPluginAsyncWorkersName, defaultAsyncWorkLimit, policyImplement.emitter)
 	policyImplement.asyncLimitedWorkersMap = map[string]*asyncworker.AsyncLimitedWorkers{
-		memoryPluginAsyncWorkTopicMovePage: asyncworker.NewAsyncLimitedWorkers(memoryPluginAsyncWorkTopicMovePage, movePagesWorkLimit, policyImplement.emitter),
+		memoryPluginAsyncWorkTopicMovePage:    asyncworker.NewAsyncLimitedWorkers(memoryPluginAsyncWorkTopicMovePage, movePagesWorkLimit, policyImplement.emitter),
+		memoryPluginAsyncWorkTopicMemoryKnobs: asyncworker.NewAsyncLimitedWorkers(memoryPluginAsyncWorkTopicMemoryKnobs, defaultAsyncWorkLimit, policyImplement.emitter),
 	}
 
 	policyImplement.numaAllocationReactor = reactor.DummyAllocationReactor{}
@@ -273,11 +275,13 @@ func getTestDynamicPolicyWithExtraResourcesWithInitialization(
 		consts.PodAnnotationQoSLevelSystemCores:    policyImplement.systemCoresHintHandler,
 	}
 
+	policyImplement.cgroupOps = newCgroupOps()
 	policyImplement.asyncWorkers = asyncworker.NewAsyncWorkers(memoryPluginAsyncWorkersName, policyImplement.emitter)
 
 	policyImplement.defaultAsyncLimitedWorkers = asyncworker.NewAsyncLimitedWorkers(memoryPluginAsyncWorkersName, defaultAsyncWorkLimit, policyImplement.emitter)
 	policyImplement.asyncLimitedWorkersMap = map[string]*asyncworker.AsyncLimitedWorkers{
-		memoryPluginAsyncWorkTopicMovePage: asyncworker.NewAsyncLimitedWorkers(memoryPluginAsyncWorkTopicMovePage, movePagesWorkLimit, policyImplement.emitter),
+		memoryPluginAsyncWorkTopicMovePage:    asyncworker.NewAsyncLimitedWorkers(memoryPluginAsyncWorkTopicMovePage, movePagesWorkLimit, policyImplement.emitter),
+		memoryPluginAsyncWorkTopicMemoryKnobs: asyncworker.NewAsyncLimitedWorkers(memoryPluginAsyncWorkTopicMemoryKnobs, defaultAsyncWorkLimit, policyImplement.emitter),
 	}
 
 	policyImplement.numaAllocationReactor = reactor.DummyAllocationReactor{}
@@ -4120,7 +4124,7 @@ func TestHandleAdvisorResp(t *testing.T) {
 		}
 
 		memoryadvisor.RegisterControlKnobHandler(memoryadvisor.ControlKnobKeyMemoryLimitInBytes,
-			memoryadvisor.ControlKnobHandlerWithChecker(dynamicPolicy.handleAdvisorMemoryLimitInBytes))
+			memoryadvisor.ControlKnobHandlerWithChecker(dynamicPolicy.handleAdvisorMemoryLimits), memoryadvisor.ControlKnobKeyMemoryHigh)
 		memoryadvisor.RegisterControlKnobHandler(memoryadvisor.ControlKnobKeyCPUSetMems,
 			memoryadvisor.ControlKnobHandlerWithChecker(dynamicPolicy.handleAdvisorCPUSetMems))
 		memoryadvisor.RegisterControlKnobHandler(memoryadvisor.ControlKnobKeyDropCache,
