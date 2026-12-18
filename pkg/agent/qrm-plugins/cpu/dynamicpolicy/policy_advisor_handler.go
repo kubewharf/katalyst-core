@@ -3297,6 +3297,19 @@ func (p *DynamicPolicy) buildAdjustmentCommitOverrideFromPodEntriesWithDynamicCo
 		if err != nil {
 			return nil, err
 		}
+		// A soft logical partition may overlap dedicated CPUs even when shared
+		// overlap is disabled. Preserve the view's shared projection/placeholder
+		// handling, but restore only dedicated overlap allowed by this frame.
+		// Physical topology and hard partitioning retain the original view target.
+		if !disableDedicatedCoresOverlapReclaimedCores &&
+			!exposedRampUpNeedsPhysicalDisjoint(dynamicConf, allowSharedCoresOverlapReclaimedCores) {
+			allowedDedicated := view.ReclaimRaw.Intersection(view.Dedicated).
+				Difference(view.Reserve).
+				Difference(view.TransientProtectedNonReclaim).
+				Difference(reclaimDisallowedCPUSet(newEntries,
+					allowSharedCoresOverlapReclaimedCores, disableDedicatedCoresOverlapReclaimedCores))
+			view.ReclaimEffective = view.ReclaimEffective.Union(allowedDedicated)
+		}
 	}
 	if view == nil {
 		return nil, nil
@@ -3582,8 +3595,27 @@ func (p *DynamicPolicy) validateAdvisorPartitionBeforeCommitWithDynamicConfig(
 		)
 	}
 
+	disallowedSharedPartition := reclaimDisallowedCPUSet(newEntries,
+		allowSharedCoresOverlapReclaimedCores, disableDedicatedCoresOverlapReclaimedCores)
+	if overlap := reclaimPool.AllocationResult.Intersection(disallowedSharedPartition); !overlap.IsEmpty() {
+		return fmt.Errorf("reclaim pool overlaps disallowed shared partition before commit: %s", overlap.String())
+	}
+	return p.validatePendingAdvisorPartitionViewWithDynamicConfig(
+		newEntries,
+		newMachineState,
+		allowSharedCoresOverlapReclaimedCores,
+		disableDedicatedCoresOverlapReclaimedCores,
+		dynamicConf,
+	)
+}
+
+// reclaimDisallowedCPUSet is shared by logical materialization and validation so
+// dedicated and shared overlap switches retain their independent semantics.
+func reclaimDisallowedCPUSet(entries state.PodEntries, allowSharedCoresOverlapReclaimedCores,
+	disableDedicatedCoresOverlapReclaimedCores bool,
+) machine.CPUSet {
 	disallowedSharedPartition := machine.NewCPUSet()
-	for name, containerEntries := range newEntries {
+	for name, containerEntries := range entries {
 		if containerEntries == nil {
 			continue
 		}
@@ -3607,16 +3639,7 @@ func (p *DynamicPolicy) validateAdvisorPartitionBeforeCommitWithDynamicConfig(
 			disallowedSharedPartition = disallowedSharedPartition.Union(ai.AllocationResult)
 		}
 	}
-	if overlap := reclaimPool.AllocationResult.Intersection(disallowedSharedPartition); !overlap.IsEmpty() {
-		return fmt.Errorf("reclaim pool overlaps disallowed shared partition before commit: %s", overlap.String())
-	}
-	return p.validatePendingAdvisorPartitionViewWithDynamicConfig(
-		newEntries,
-		newMachineState,
-		allowSharedCoresOverlapReclaimedCores,
-		disableDedicatedCoresOverlapReclaimedCores,
-		dynamicConf,
-	)
+	return disallowedSharedPartition
 }
 
 // validateRampUpReclaimMutualExclusion enforces the ramp-up reclaim hard

@@ -5292,6 +5292,9 @@ func TestDynamicPolicyApplyBlocksOverridesReclaimDedicatedOverlapBeforeCommit(t 
 	policy, err := getTestDynamicPolicyWithoutInitialization(topology, tmpDir)
 	require.NoError(t, err)
 	policy.config.dynamicConfig.GetDynamicConfiguration().EnableReclaim = true
+	// This test asserts physical dedicated/reclaim isolation, not soft logical overlap.
+	policy.config.dynamicConfig.GetDynamicConfiguration().BulkheadConfig.Enable = true
+	policy.config.dynamicConfig.GetDynamicConfiguration().BulkheadConfig.EnableBulkheadCpusetTopology = true
 	policy.state.SetPodEntries(state.PodEntries{
 		"pod-dedicated": {
 			"main": &state.AllocationInfo{
