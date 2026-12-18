@@ -65,6 +65,14 @@ type runtimePodFetcherImpl struct {
 }
 
 func NewRuntimePodFetcher(baseConf *global.BaseConfiguration) (RuntimePodFetcher, error) {
+	fetcher, err := newRuntimePodFetcher(baseConf)
+	if err != nil {
+		return nil, err
+	}
+	return fetcher, nil
+}
+
+func newRuntimePodFetcher(baseConf *global.BaseConfiguration) (*runtimePodFetcherImpl, error) {
 	runtimeService, err := remote.NewRemoteRuntimeService(baseConf.RuntimeEndpoint, 2*time.Minute)
 	if err != nil {
 		return nil, fmt.Errorf("create remote runtime service failed %s", err)
@@ -165,6 +173,12 @@ func (r *runtimePodFetcherImpl) getKubeletContainers(allContainers bool) ([]*run
 		}
 	}
 
+	return r.listContainers(filter)
+}
+
+// listContainers lets local identity checks bypass sandbox enumeration without
+// exposing CRI filters to runtime cgroup handlers.
+func (r *runtimePodFetcherImpl) listContainers(filter *runtimeapi.ContainerFilter) ([]*runtimeapi.Container, error) {
 	containers, err := r.runtimeService.ListContainers(filter)
 	if err != nil {
 		klog.ErrorS(err, "ListContainers failed")
