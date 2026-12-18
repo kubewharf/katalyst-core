@@ -72,22 +72,24 @@ func deriveAdvisorIsolationSourceDomain(
 // isolation, and reclaim blocks are excluded because they are not source share pools.
 func buildAdvisorSourceBlockByPool(numaToBlocks map[int][]*advisorapi.BlockInfo) map[string]string {
 	sourceBlockByPool := make(map[string]string)
+	ambiguousPools := sets.NewString()
 	for _, blocks := range numaToBlocks {
 		for _, block := range blocks {
-			if block == nil {
+			if classifyFakeNUMABlock(block) != fakeNUMABlockClassNormalShare {
 				continue
 			}
 			for ownerPoolName := range block.OwnerPoolEntryMap {
-				if ownerPoolName == commonstate.PoolNameDedicated ||
-					ownerPoolName == commonstate.PoolNameReclaim ||
-					commonstate.IsIsolationPool(ownerPoolName) {
-					continue
+				if previous, found := sourceBlockByPool[ownerPoolName]; found && previous != block.BlockId {
+					ambiguousPools.Insert(ownerPoolName)
 				}
-				if _, found := sourceBlockByPool[ownerPoolName]; !found {
-					sourceBlockByPool[ownerPoolName] = block.BlockId
-				}
+				sourceBlockByPool[ownerPoolName] = block.BlockId
 			}
 		}
+	}
+	// Ambiguous multi-block sources use the existing independent allocation
+	// path rather than choosing a donor by map order or crossing NUMA domains.
+	for pool := range ambiguousPools {
+		delete(sourceBlockByPool, pool)
 	}
 	return sourceBlockByPool
 }

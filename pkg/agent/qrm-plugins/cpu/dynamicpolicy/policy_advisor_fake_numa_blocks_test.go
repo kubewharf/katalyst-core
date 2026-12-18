@@ -17,6 +17,7 @@ limitations under the License.
 package dynamicpolicy
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -24,6 +25,7 @@ import (
 	"github.com/kubewharf/katalyst-core/pkg/agent/qrm-plugins/commonstate"
 	advisorapi "github.com/kubewharf/katalyst-core/pkg/agent/qrm-plugins/cpu/dynamicpolicy/cpuadvisor"
 	"github.com/kubewharf/katalyst-core/pkg/agent/qrm-plugins/cpu/dynamicpolicy/state"
+	"github.com/kubewharf/katalyst-core/pkg/agent/qrm-plugins/cpu/dynamicpolicy/validator"
 	"github.com/kubewharf/katalyst-core/pkg/util/machine"
 )
 
@@ -281,6 +283,243 @@ func newLegacyHardPartitionTestPolicy(t *testing.T) *DynamicPolicy {
 	policy.config.dynamicConfig.GetDynamicConfiguration().EnableReclaim = true
 	policy.config.dynamicConfig.GetDynamicConfiguration().EnableRampUpReclaimHardPartition = true
 	return policy
+}
+
+func TestGenerateLegacyBlockCPUSet_SharedReclaimAlias(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name    string
+		allowed bool
+		partial bool
+		frozen  bool
+	}{
+		{name: "full overlap", allowed: true},
+		{name: "partial overlap", allowed: true, partial: true},
+		{name: "frozen partial overlap", allowed: true, partial: true, frozen: true},
+		{name: "overlap disabled"},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			p := newLegacyHardPartitionTestPolicy(t)
+			p.config.dynamicConfig.GetDynamicConfiguration().EnableRampUpReclaimHardPartition = false
+			if tc.frozen {
+				p.config.dynamicConfig.GetDynamicConfiguration().EnableReclaim = false
+				setReclaimPoolCPUSet(t, p, machine.NewCPUSet(0, 1, 2, 3))
+			}
+			resp := legacyFakeReclaimResponse(4, true)
+			resp.AllowSharedCoresOverlapReclaimedCores = tc.allowed
+			alias := resp.Entries[commonstate.PoolNameReclaim].Entries[commonstate.FakedContainerName].CalculationResultsByNumas[commonstate.FakedNUMAID].Blocks[0]
+			shareBlocks := []*advisorapi.Block{alias}
+			if tc.partial {
+				shareBlocks = append(shareBlocks, &advisorapi.Block{BlockId: "share-only", Result: 4})
+			}
+			resp.Entries[commonstate.PoolNameShare] = &advisorapi.CalculationEntries{Entries: map[string]*advisorapi.CalculationInfo{
+				commonstate.FakedContainerName: {
+					OwnerPoolName: commonstate.PoolNameShare,
+					CalculationResultsByNumas: map[int64]*advisorapi.NumaCalculationResult{
+						commonstate.FakedNUMAID: {Blocks: shareBlocks},
+					},
+				},
+			}}
+			before := p.state.GetPodEntries()
+			frozen := newFrozenReclaimPlacementConstraint(before, p.config.dynamicConfig.GetDynamicConfiguration(), tc.allowed, false)
+			got, err := p.generateLegacyBlockCPUSetWithDynamicConfig(resp, false, p.config.dynamicConfig.GetDynamicConfiguration(), frozen)
+			if !tc.allowed {
+				require.Error(t, err)
+				require.Nil(t, got)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, 4, got[alias.BlockId].Size())
+				if tc.frozen {
+					require.Equal(t, machine.NewCPUSet(0, 1, 2, 3), got[alias.BlockId])
+				}
+				if tc.partial {
+					require.Equal(t, 4, got["share-only"].Size())
+					require.True(t, got["share-only"].Intersection(got[alias.BlockId]).IsEmpty())
+				}
+			}
+			require.Equal(t, before, p.state.GetPodEntries(), "planning must not publish state")
+		})
+	}
+}
+
+func TestGenerateLegacyBlockCPUSet_FrozenAliasAndRemainingReclaim(t *testing.T) {
+	t.Parallel()
+	for _, pureQuantity := range []uint64{2, 3} {
+		pureQuantity := pureQuantity
+		t.Run(fmt.Sprintf("pure=%d", pureQuantity), func(t *testing.T) {
+			t.Parallel()
+			p := newLegacyHardPartitionTestPolicy(t)
+			conf := p.config.dynamicConfig.GetDynamicConfiguration()
+			conf.EnableReclaim = false
+			conf.EnableRampUpReclaimHardPartition = false
+			frozenCPUs := machine.NewCPUSet(0, 1, 2, 3)
+			setReclaimPoolCPUSet(t, p, frozenCPUs)
+			resp := legacyFakeReclaimResponse(2, true)
+			resp.AllowSharedCoresOverlapReclaimedCores = true
+			alias := resp.Entries[commonstate.PoolNameReclaim].Entries[commonstate.FakedContainerName].CalculationResultsByNumas[commonstate.FakedNUMAID].Blocks[0]
+			resp.Entries[commonstate.PoolNameReclaim].Entries[commonstate.FakedContainerName].CalculationResultsByNumas[commonstate.FakedNUMAID].Blocks = append(
+				[]*advisorapi.Block{alias}, &advisorapi.Block{BlockId: "pure", Result: pureQuantity})
+			resp.Entries[commonstate.PoolNameShare] = &advisorapi.CalculationEntries{Entries: map[string]*advisorapi.CalculationInfo{
+				commonstate.FakedContainerName: {OwnerPoolName: commonstate.PoolNameShare, CalculationResultsByNumas: map[int64]*advisorapi.NumaCalculationResult{
+					commonstate.FakedNUMAID: {Blocks: []*advisorapi.Block{alias, {BlockId: "share-only", Result: 3}}},
+				}},
+			}}
+			require.NoError(t, validator.NewCPUAdvisorValidator(p.state, p.machine.machineInfo).Validate(resp))
+			before := p.state.GetPodEntries()
+			got, err := p.generateLegacyBlockCPUSetWithDynamicConfig(resp, false, conf,
+				newFrozenReclaimPlacementConstraint(before, conf, true, false))
+			if pureQuantity == 2 {
+				require.NoError(t, err)
+				reclaim := got[alias.BlockId].Union(got["pure"])
+				require.Equal(t, frozenCPUs, reclaim)
+				require.True(t, got[alias.BlockId].Intersection(got["pure"]).IsEmpty())
+				require.True(t, got["share-only"].Intersection(reclaim).IsEmpty())
+			} else {
+				require.Error(t, err, "reclaim must not spill beyond the frozen identity")
+				require.Nil(t, got)
+			}
+			require.Equal(t, before, p.state.GetPodEntries(), "planning never publishes state")
+		})
+	}
+}
+
+func TestGenerateLegacyBlockCPUSet_PinnedAliasDoesNotLoseCapacityToShared(t *testing.T) {
+	t.Parallel()
+	p := newLegacyHardPartitionTestPolicy(t)
+	conf := p.config.dynamicConfig.GetDynamicConfiguration()
+	conf.EnableRampUpReclaimHardPartition = false
+	pinned := machine.NewCPUSet(0, 1, 4, 5)
+	ms := p.state.GetMachineState()
+	ms[0] = &state.NUMANodeState{ResourcePackageStates: map[string]*state.ResourcePackageState{"pkg": {PinnedCPUSet: pinned}}}
+	require.NoError(t, p.state.SetMachineState(ms, false))
+	resp := legacyFakeReclaimResponse(4, true)
+	resp.AllowSharedCoresOverlapReclaimedCores = true
+	alias := resp.Entries[commonstate.PoolNameReclaim].Entries[commonstate.FakedContainerName].CalculationResultsByNumas[commonstate.FakedNUMAID].Blocks[0]
+	alias.OverlapTargets[0].OverlapTargetPoolName = "pkg/share"
+	resp.Entries["pkg/share"] = &advisorapi.CalculationEntries{Entries: map[string]*advisorapi.CalculationInfo{
+		commonstate.FakedContainerName: {OwnerPoolName: "pkg/share", CalculationResultsByNumas: map[int64]*advisorapi.NumaCalculationResult{
+			commonstate.FakedNUMAID: {Blocks: []*advisorapi.Block{alias}},
+		}},
+	}}
+	resp.Entries[commonstate.PoolNameShare] = &advisorapi.CalculationEntries{Entries: map[string]*advisorapi.CalculationInfo{
+		commonstate.FakedContainerName: {OwnerPoolName: commonstate.PoolNameShare, CalculationResultsByNumas: map[int64]*advisorapi.NumaCalculationResult{
+			commonstate.FakedNUMAID: {Blocks: []*advisorapi.Block{{BlockId: "ordinary", Result: 4}}},
+		}},
+	}}
+	require.NoError(t, validator.NewCPUAdvisorValidator(p.state, p.machine.machineInfo).Validate(resp))
+	before := p.state.GetPodEntries()
+	got, err := p.generateLegacyBlockCPUSetWithDynamicConfig(resp, false, conf,
+		newFrozenReclaimPlacementConstraint(before, conf, true, false))
+	require.NoError(t, err)
+	require.Equal(t, pinned, got[alias.BlockId])
+	require.Equal(t, p.machine.machineInfo.CPUDetails.CPUs().Difference(pinned), got["ordinary"])
+	require.Equal(t, before, p.state.GetPodEntries())
+}
+
+func TestGenerateLegacyBlockCPUSet_AliasUsesReclaimablePinnedCPUs(t *testing.T) {
+	t.Parallel()
+	for _, nonReclaimable := range []bool{false, true} {
+		nonReclaimable := nonReclaimable
+		t.Run(fmt.Sprintf("non-reclaimable=%t", nonReclaimable), func(t *testing.T) {
+			t.Parallel()
+			p := newLegacyHardPartitionTestPolicy(t)
+			conf := p.config.dynamicConfig.GetDynamicConfiguration()
+			conf.EnableRampUpReclaimHardPartition = false
+			conf.DisableReclaimPinnedCPUSetResourcePackageSelector = "disable-reclaim=true"
+			ms := p.state.GetMachineState()
+			for numaID, numaState := range ms {
+				numaState.ResourcePackageStates = map[string]*state.ResourcePackageState{"pkg": {
+					Attributes:   map[string]string{"disable-reclaim": fmt.Sprint(nonReclaimable)},
+					PinnedCPUSet: p.machine.machineInfo.CPUDetails.CPUsInNUMANodes(numaID),
+				}}
+			}
+			require.NoError(t, p.state.SetMachineState(ms, false))
+			resp := legacyFakeReclaimResponse(4, true)
+			resp.AllowSharedCoresOverlapReclaimedCores = true
+			alias := resp.Entries[commonstate.PoolNameReclaim].Entries[commonstate.FakedContainerName].CalculationResultsByNumas[commonstate.FakedNUMAID].Blocks[0]
+			resp.Entries[commonstate.PoolNameShare] = &advisorapi.CalculationEntries{Entries: map[string]*advisorapi.CalculationInfo{
+				commonstate.FakedContainerName: {OwnerPoolName: commonstate.PoolNameShare, CalculationResultsByNumas: map[int64]*advisorapi.NumaCalculationResult{
+					commonstate.FakedNUMAID: {Blocks: []*advisorapi.Block{alias}},
+				}},
+			}}
+			require.NoError(t, validator.NewCPUAdvisorValidator(p.state, p.machine.machineInfo).Validate(resp))
+			before := p.state.GetPodEntries()
+			got, err := p.generateLegacyBlockCPUSetWithDynamicConfig(resp, false, conf,
+				newFrozenReclaimPlacementConstraint(before, conf, true, false))
+			if nonReclaimable {
+				require.Error(t, err)
+				require.Nil(t, got)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, 4, got[alias.BlockId].Size())
+			}
+			require.Equal(t, before, p.state.GetPodEntries())
+		})
+	}
+}
+
+func TestGenerateLegacyBlockCPUSet_JointAliasesPreserveConstrainedCapacity(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name                 string
+		frozen, insufficient bool
+	}{
+		{name: "a-share"},
+		{name: "z-share"},
+		{name: "frozen", frozen: true},
+		{name: "insufficient", insufficient: true},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			p := newLegacyHardPartitionTestPolicy(t)
+			conf := p.config.dynamicConfig.GetDynamicConfiguration()
+			conf.EnableRampUpReclaimHardPartition = false
+			conf.EnableReclaim = !tc.frozen
+			pinned := machine.NewCPUSet(0, 1, 2, 3)
+			prior := pinned
+			if tc.frozen {
+				prior = p.machine.machineInfo.CPUDetails.CPUs()
+			}
+			setReclaimPoolCPUSet(t, p, prior)
+			ms := p.state.GetMachineState()
+			ms[0] = &state.NUMANodeState{ResourcePackageStates: map[string]*state.ResourcePackageState{"pkg": {PinnedCPUSet: pinned}}}
+			require.NoError(t, p.state.SetMachineState(ms, false))
+			ordinary := &advisorapi.Block{BlockId: "ordinary-alias", Result: 4}
+			narrow := &advisorapi.Block{BlockId: "narrow-alias", Result: 4}
+			if tc.insufficient {
+				ordinary.Result = 3
+				narrow.Result = 5
+			}
+			resp := &advisorapi.ListAndWatchResponse{AllowSharedCoresOverlapReclaimedCores: true, Entries: map[string]*advisorapi.CalculationEntries{}}
+			add := func(pool string, blocks ...*advisorapi.Block) {
+				resp.Entries[pool] = &advisorapi.CalculationEntries{Entries: map[string]*advisorapi.CalculationInfo{
+					commonstate.FakedContainerName: {OwnerPoolName: pool, CalculationResultsByNumas: map[int64]*advisorapi.NumaCalculationResult{
+						commonstate.FakedNUMAID: {Blocks: blocks},
+					}},
+				}}
+			}
+			add(commonstate.PoolNameReclaim, ordinary, narrow)
+			add(tc.name, ordinary)
+			add("pkg/share", narrow)
+			require.NoError(t, validator.NewCPUAdvisorValidator(p.state, p.machine.machineInfo).Validate(resp))
+			before := p.state.GetPodEntries()
+			got, err := p.generateLegacyBlockCPUSetWithDynamicConfig(resp, false, conf,
+				newFrozenReclaimPlacementConstraint(before, conf, true, false))
+			if tc.insufficient {
+				require.Error(t, err)
+				require.Nil(t, got)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, pinned, got[narrow.BlockId])
+				require.Equal(t, machine.NewCPUSet(4, 5, 6, 7), got[ordinary.BlockId])
+			}
+			require.Equal(t, before, p.state.GetPodEntries(), "planning never publishes partial state")
+		})
+	}
 }
 
 func legacyFakeReclaimResponse(quantity uint64, overlap bool) *advisorapi.ListAndWatchResponse {

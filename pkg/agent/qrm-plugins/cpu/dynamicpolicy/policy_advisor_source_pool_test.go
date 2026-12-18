@@ -34,6 +34,30 @@ import (
 	resourcepackage "github.com/kubewharf/katalyst-core/pkg/util/resource-package"
 )
 
+func TestAdvisorSourceBlocksExcludeAliasesAndAmbiguousDomains(t *testing.T) {
+	t.Parallel()
+	block := func(id string, owners ...string) *advisorapi.BlockInfo {
+		b := &advisorapi.BlockInfo{Block: advisorapi.Block{BlockId: id}, OwnerPoolEntryMap: map[string]advisorapi.BlockEntry{}}
+		for _, owner := range owners {
+			b.OwnerPoolEntryMap[owner] = advisorapi.BlockEntry{EntryName: owner}
+		}
+		return b
+	}
+	got := buildAdvisorSourceBlockByPool(map[int][]*advisorapi.BlockInfo{
+		commonstate.FakedNUMAID: {
+			block("alias", commonstate.PoolNameShare, commonstate.PoolNameReclaim),
+			block("independent", commonstate.PoolNameShare),
+			block("multi-a", "multi"), block("multi-b", "multi"),
+			block("isolation", "isolation-a"), block("snb", "share-NUMA0"),
+		},
+	})
+	require.Equal(t, map[string]string{commonstate.PoolNameShare: "independent"}, got)
+	got = buildAdvisorSourceBlockByPool(map[int][]*advisorapi.BlockInfo{
+		0: {block("numa0", "source")}, 1: {block("numa1", "source")},
+	})
+	require.Empty(t, got, "a source must not be picked across NUMAs by map order")
+}
+
 func TestAdvisorDescriptorRequestQuantityUsesElasticActualFloor(t *testing.T) {
 	t.Parallel()
 
