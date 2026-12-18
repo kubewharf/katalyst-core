@@ -17,7 +17,9 @@ limitations under the License.
 package cpu
 
 import (
+	"fmt"
 	"io/ioutil"
+	"math"
 	"os"
 	"testing"
 
@@ -27,13 +29,118 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/util/sets"
 
+	configapi "github.com/kubewharf/katalyst-api/pkg/apis/config/v1alpha1"
 	"github.com/kubewharf/katalyst-core/pkg/agent/qrm-plugins/commonstate"
 	"github.com/kubewharf/katalyst-core/pkg/agent/sysadvisor/metacache"
+	"github.com/kubewharf/katalyst-core/pkg/agent/sysadvisor/plugin/qosaware/resource/cpu/region"
+	"github.com/kubewharf/katalyst-core/pkg/agent/sysadvisor/plugin/qosaware/resource/cpu/region/regulator"
 	"github.com/kubewharf/katalyst-core/pkg/agent/sysadvisor/types"
 	"github.com/kubewharf/katalyst-core/pkg/metaserver"
 	"github.com/kubewharf/katalyst-core/pkg/metaserver/agent"
+	"github.com/kubewharf/katalyst-core/pkg/metrics"
 	"github.com/kubewharf/katalyst-core/pkg/util/machine"
 )
+
+func TestCPUResourceAdvisorDedicatedRequirementBounds(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name                         string
+		request, limit, lower, upper float64
+		binding                      machine.CPUSet
+		exclusive                    bool
+	}{
+		{name: "small request without limit", request: 2, lower: 2, upper: 2},
+		{name: "small request with burst limit", request: 2, limit: 8, lower: 2, upper: 8},
+		{name: "limit below request cannot shrink ceiling", request: 2, limit: 1, lower: 2, upper: 2},
+		{name: "fractional request without limit", request: 1.5, lower: 2, upper: 2},
+		{name: "large request retains historical floor", request: 8, limit: 10, lower: 4, upper: 10},
+		{name: "fractional request rounds up", request: 1.5, limit: 1.5, lower: 2, upper: 2},
+		{name: "zero request retains one cpu", lower: 1, upper: 1},
+		{name: "numa local request", request: 6, limit: 10, binding: machine.NewCPUSet(0), lower: 3, upper: 5},
+		{name: "exclusive keeps fixed floor", request: 2, binding: machine.NewCPUSet(0), exclusive: true, lower: 4, upper: 30},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			conf := generateTestConfiguration(t, t.TempDir(), t.TempDir())
+			cache := metacache.NewDummyMetaCacheImp()
+			r := region.NewQoSRegionBase("dedicated", commonstate.PoolNameDedicated, "", configapi.QoSRegionTypeDedicated,
+				conf, nil, !tc.binding.IsEmpty(), tc.exclusive, cache, nil, metrics.DummyMetrics{})
+			r.SetBindingNumas(tc.binding)
+			ci := &types.ContainerInfo{
+				PodUID: "pod", ContainerName: "main", CPURequest: tc.request, CPULimit: tc.limit,
+				TopologyAwareAssignments: types.TopologyAwareAssignment{0: machine.NewCPUSet(0, 1), 1: machine.NewCPUSet(2, 3)},
+			}
+			require.NoError(t, cache.SetContainerInfo("pod", "main", ci))
+			require.NoError(t, r.AddContainer(ci))
+			// Same Pod, different container not owned by this region must not count.
+			require.NoError(t, cache.SetContainerInfo("pod", "unowned", &types.ContainerInfo{PodUID: "pod", ContainerName: "unowned", CPURequest: 100, CPULimit: 100}))
+			advisor := &cpuResourceAdvisor{metaCache: cache, conf: conf, numaAvailable: map[int]int{0: 32}, reservedForReclaim: map[int]int{0: 2}}
+			lower := advisor.getRegionMinRequirement(r)
+			upper := advisor.getRegionMaxRequirement(r, nil, nil)
+			require.Equal(t, tc.lower, lower)
+			require.Equal(t, tc.upper, upper)
+			if !tc.exclusive {
+				require.LessOrEqual(t, lower, upper)
+				reg := regulator.NewCPURegulator(types.ResourceEssentials{ResourceLowerBound: lower, ResourceUpperBound: upper}, regulator.RegulatorOptions{NeedHTAligned: func() bool { return false }})
+				reg.Regulate(types.ControlKnobItem{Value: tc.request}, nil)
+				require.GreaterOrEqual(t, float64(reg.GetRequirement()), lower)
+				require.LessOrEqual(t, float64(reg.GetRequirement()), upper)
+			}
+		})
+	}
+}
+
+func TestCPUResourceAdvisorDedicatedBoundsPreserveFractionalPrecision(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name         string
+		milli        []int64
+		local, total int
+		want         float64
+	}{
+		{name: "four cpu integer boundary", milli: []int64{2873, 1118, 9}, local: 1, total: 1, want: 4},
+		{name: "two cpu integer boundary", milli: []int64{136, 1749, 115}, local: 1, total: 1, want: 2},
+		{name: "real fraction above integer", milli: []int64{3001}, local: 1, total: 3, want: 2},
+		{name: "four cpu numa integer boundary", milli: []int64{2873, 1118, 9}, local: 1, total: 2, want: 2},
+		{name: "above integer", milli: []int64{4001}, local: 1, total: 1, want: 5},
+		{name: "below integer", milli: []int64{3999}, local: 1, total: 1, want: 4},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			conf := generateTestConfiguration(t, t.TempDir(), t.TempDir())
+			cache := metacache.NewDummyMetaCacheImp()
+			r := region.NewQoSRegionBase("dedicated", commonstate.PoolNameDedicated, "", configapi.QoSRegionTypeDedicated,
+				conf, nil, true, false, cache, nil, metrics.DummyMetrics{})
+			r.SetBindingNumas(machine.NewCPUSet(0))
+			for i, milli := range tc.milli {
+				local, remote := machine.NewCPUSet(), machine.NewCPUSet()
+				for cpu := 0; cpu < tc.total; cpu++ {
+					if cpu < tc.local {
+						local.Add(cpu)
+					} else {
+						remote.Add(cpu)
+					}
+				}
+				name := fmt.Sprintf("container-%d", i)
+				ci := &types.ContainerInfo{
+					PodUID: "pod", ContainerName: name,
+					CPURequest: float64(milli) / 1000, CPULimit: float64(milli) / 1000,
+					TopologyAwareAssignments: types.TopologyAwareAssignment{0: local, 1: remote},
+				}
+				require.NoError(t, cache.SetContainerInfo("pod", name, ci))
+				require.NoError(t, r.AddContainer(ci))
+			}
+			advisor := &cpuResourceAdvisor{metaCache: cache, conf: conf}
+			// Repeated cache iteration covers differing container map orders.
+			for iteration := 0; iteration < 100; iteration++ {
+				require.Equal(t, tc.want, advisor.getRegionMaxRequirement(r, nil, nil))
+				require.Equal(t, math.Min(4, tc.want), advisor.getRegionMinRequirement(r))
+			}
+		})
+	}
+}
 
 func TestCPUResourceAdvisorUpdateNUMAsAvailableUsesRealNUMAIDs(t *testing.T) {
 	t.Parallel()

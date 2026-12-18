@@ -18,6 +18,8 @@ package cpu
 
 import (
 	"fmt"
+	"math"
+	"math/big"
 
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -452,22 +454,9 @@ func (cra *cpuResourceAdvisor) getRegionMaxRequirement(
 				res += float64(cra.numaAvailable[numaID] - cra.getEffectiveReservedForReclaim(numaID))
 			}
 		} else {
-			// ResourceUpperBound is the ceiling of CPUs this region may ever burst
-			// to, not its steady demand estimate. It deliberately sums CPULimit: the
-			// region is allowed to spike to its container limit, and reserving the
-			// limit keeps reclaim from stealing CPUs the region may need. This is a
-			// different quantity from PolicyCanonical.estimateCPUUsage, which -- per
-			// the reclaim-disabled non-exclusive dedicated contract -- estimates
-			// demand from CPURequest. The two views must not be conflated: the
-			// estimate drives the NonReclaimedCPURequirement knob, while this upper
-			// bound only caps how far the provision policy may grow the region.
-			cra.metaCache.RangeContainer(func(podUID string, containerName string, ci *types.ContainerInfo) bool {
-				if _, ok := r.GetPods()[podUID]; ok {
-					res += ci.CPULimit
-				}
-				return true
-			})
-			res = general.MaxFloat64(1, res)
+			// Preserve NUMA-local burst capacity rather than the steady demand
+			// estimate. A missing limit must not cap the region below its request.
+			res = cra.getDedicatedRegionCPURequirement(r, true)
 		}
 	default:
 		pkgName := r.GetResourcePackageName()
@@ -510,11 +499,63 @@ func (cra *cpuResourceAdvisor) getRegionMinRequirement(r region.QoSRegion) float
 		res = general.MaxFloat64(1, res)
 		return res
 	case configapi.QoSRegionTypeDedicated:
-		return types.MinDedicatedCPURequirement
+		if r.IsNumaExclusive() {
+			return types.MinDedicatedCPURequirement
+		}
+		// Keep the historical floor for large regions, but never inflate a
+		// non-exclusive region beyond its NUMA-local request.
+		return general.MinFloat64(types.MinDedicatedCPURequirement, cra.getDedicatedRegionCPURequirement(r, false))
 	default:
 		klog.Errorf("[qosaware-cpu] unknown region type %v", r.Type())
 		return 0.0
 	}
+}
+
+// getDedicatedRegionCPURequirement sums declared CPU quantities exactly in
+// millicores, including their NUMA placement fractions, and rounds only once.
+// Rounding each local fraction to millicores could erase a real value above an
+// integer CPU boundary; summing float64 values could instead invent that value.
+func (cra *cpuResourceAdvisor) getDedicatedRegionCPURequirement(r region.QoSRegion, useLimit bool) float64 {
+	pods := r.GetPods()
+	bindingNUMAs := r.GetBindingNumas().ToSliceInt()
+	var totalMilli big.Rat
+	cra.metaCache.RangeContainer(func(podUID, containerName string, ci *types.ContainerInfo) bool {
+		if containers, ok := pods[podUID]; !ok || !containers.Has(containerName) {
+			return true
+		}
+		quantity := ci.CPURequest
+		if useLimit {
+			quantity = general.MaxFloat64(quantity, ci.CPULimit)
+		}
+		// Requests and limits enter the cache at Kubernetes millicore precision.
+		milli := int64(math.Round(quantity * 1000))
+		contribution := new(big.Rat).SetInt64(milli)
+		if len(bindingNUMAs) > 0 {
+			assigned := machine.CountCPUAssignmentCPUs(ci.TopologyAwareAssignments)
+			if assigned == 0 {
+				return true
+			}
+			local := 0
+			for _, numaID := range bindingNUMAs {
+				local += ci.TopologyAwareAssignments[numaID].Size()
+			}
+			contribution.Mul(contribution, big.NewRat(int64(local), int64(assigned)))
+		}
+		totalMilli.Add(&totalMilli, contribution)
+		return true
+	})
+	// A region always retains at least one CPU, as in the existing bounds.
+	if totalMilli.Cmp(big.NewRat(1000, 1)) <= 0 {
+		return 1
+	}
+	totalMilli.Quo(&totalMilli, big.NewRat(1000, 1))
+	var rounded, remainder big.Int
+	rounded.QuoRem(totalMilli.Num(), totalMilli.Denom(), &remainder)
+	if remainder.Sign() > 0 {
+		rounded.Add(&rounded, big.NewInt(1))
+	}
+	result, _ := new(big.Float).SetInt(&rounded).Float64()
+	return result
 }
 
 func (cra *cpuResourceAdvisor) getRegionReservedForReclaim(r region.QoSRegion) float64 {
