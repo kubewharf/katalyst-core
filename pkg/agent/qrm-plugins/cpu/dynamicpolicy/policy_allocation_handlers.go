@@ -2957,19 +2957,37 @@ func supplementPodEntriesWithCurrentNonPool(pending, current state.PodEntries) s
 	return merged
 }
 
+// ErrDefaultShareResidualEmptyWithOwner reports that the default non-NUMA-binding
+// share pool materialized to zero CPUs while non-ramp-up shared containers still
+// own CPU. It is a fail-closed capacity handover rejection: the fixed pools of
+// this adjustment consumed the whole eligible set.
+var ErrDefaultShareResidualEmptyWithOwner = errors.New("default share residual is empty with live owner")
+
 func hasLiveDefaultShareOwner(entries state.PodEntries) bool {
+	count, _ := liveDefaultShareOwnerStats(entries)
+	return count > 0
+}
+
+// liveDefaultShareOwnerStats returns how many non-ramp-up shared containers
+// currently own CPU and their union. The caller uses it only on the failure
+// path, so the extra scan never runs during a successful adjustment.
+func liveDefaultShareOwnerStats(entries state.PodEntries) (int, machine.CPUSet) {
+	owners := machine.NewCPUSet()
+	count := 0
 	for _, containers := range entries {
 		if containers.IsPoolEntry() {
 			continue
 		}
 		for _, allocationInfo := range containers {
-			if allocationInfo != nil && !allocationInfo.RampUp &&
-				allocationInfo.GetPoolName() == commonstate.PoolNameShare {
-				return true
+			if allocationInfo == nil || allocationInfo.RampUp ||
+				allocationInfo.GetPoolName() != commonstate.PoolNameShare {
+				continue
 			}
+			count++
+			owners = owners.Union(allocationInfo.AllocationResult)
 		}
 	}
-	return false
+	return count, owners
 }
 
 // materializeDefaultShareCPUSetForMode derives the residual from the final fixed
@@ -3045,7 +3063,21 @@ func (p *DynamicPolicy) finalizeDefaultShareEntryForMode(
 			delete(newPodEntries, commonstate.PoolNameShare)
 			return nil
 		}
-		return fmt.Errorf("default share residual is empty with live owner")
+		// The residual is empty while non-ramp-up shared containers still own
+		// CPUs. That is a capacity handover rejection, not a materialization bug
+		// on its own, so record the inputs that decide which of the two it is.
+		// Without these numbers the failure is indistinguishable from a
+		// computation defect in the eligible/fixed sets.
+		ownerCount, ownerCPUs := liveDefaultShareOwnerStats(ownershipEntries)
+		general.Warningf("default share residual is empty with live owner: expectedQuantity=%d candidate=%d fixed=%d ownerContainers=%d ownerCPUs=%d fixedCPUs=%s",
+			expectedQuantity,
+			candidate.Size(),
+			unionPoolCPUSet(finalPools, commonstate.PoolNameShare).Size(),
+			ownerCount,
+			ownerCPUs.Size(),
+			unionPoolCPUSet(finalPools, commonstate.PoolNameShare).String())
+		return fmt.Errorf("%w: expectedQuantity=%d candidate=%d ownerContainers=%d ownerCPUs=%d",
+			ErrDefaultShareResidualEmptyWithOwner, expectedQuantity, candidate.Size(), ownerCount, ownerCPUs.Size())
 	}
 	topologyAwareAssignments, err := machine.GetNumaAwareAssignments(p.machine.machineInfo.CPUTopology, share)
 	if err != nil {

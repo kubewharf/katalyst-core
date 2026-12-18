@@ -367,7 +367,7 @@ func TestGenerateLegacyBlockCPUSet_FrozenAliasAndRemainingReclaim(t *testing.T) 
 					commonstate.FakedNUMAID: {Blocks: []*advisorapi.Block{alias, {BlockId: "share-only", Result: 3}}},
 				}},
 			}}
-			require.NoError(t, validator.NewCPUAdvisorValidator(p.state, p.machine.machineInfo).Validate(resp))
+			require.NoError(t, validator.NewCPUAdvisorValidator(p.state, p.machine.machineInfo).Validate(resp, false))
 			before := p.state.GetPodEntries()
 			got, err := p.generateLegacyBlockCPUSetWithDynamicConfig(resp, false, conf,
 				newFrozenReclaimPlacementConstraint(before, conf, true, false))
@@ -409,7 +409,7 @@ func TestGenerateLegacyBlockCPUSet_PinnedAliasDoesNotLoseCapacityToShared(t *tes
 			commonstate.FakedNUMAID: {Blocks: []*advisorapi.Block{{BlockId: "ordinary", Result: 4}}},
 		}},
 	}}
-	require.NoError(t, validator.NewCPUAdvisorValidator(p.state, p.machine.machineInfo).Validate(resp))
+	require.NoError(t, validator.NewCPUAdvisorValidator(p.state, p.machine.machineInfo).Validate(resp, false))
 	before := p.state.GetPodEntries()
 	got, err := p.generateLegacyBlockCPUSetWithDynamicConfig(resp, false, conf,
 		newFrozenReclaimPlacementConstraint(before, conf, true, false))
@@ -445,7 +445,7 @@ func TestGenerateLegacyBlockCPUSet_AliasUsesReclaimablePinnedCPUs(t *testing.T) 
 					commonstate.FakedNUMAID: {Blocks: []*advisorapi.Block{alias}},
 				}},
 			}}
-			require.NoError(t, validator.NewCPUAdvisorValidator(p.state, p.machine.machineInfo).Validate(resp))
+			require.NoError(t, validator.NewCPUAdvisorValidator(p.state, p.machine.machineInfo).Validate(resp, false))
 			before := p.state.GetPodEntries()
 			got, err := p.generateLegacyBlockCPUSetWithDynamicConfig(resp, false, conf,
 				newFrozenReclaimPlacementConstraint(before, conf, true, false))
@@ -505,7 +505,7 @@ func TestGenerateLegacyBlockCPUSet_JointAliasesPreserveConstrainedCapacity(t *te
 			add(commonstate.PoolNameReclaim, ordinary, narrow)
 			add(tc.name, ordinary)
 			add("pkg/share", narrow)
-			require.NoError(t, validator.NewCPUAdvisorValidator(p.state, p.machine.machineInfo).Validate(resp))
+			require.NoError(t, validator.NewCPUAdvisorValidator(p.state, p.machine.machineInfo).Validate(resp, false))
 			before := p.state.GetPodEntries()
 			got, err := p.generateLegacyBlockCPUSetWithDynamicConfig(resp, false, conf,
 				newFrozenReclaimPlacementConstraint(before, conf, true, false))

@@ -1680,7 +1680,7 @@ func (p *DynamicPolicy) waitForPendingAdvisorPostCommitTargetLocked(
 ) error {
 	for {
 		if err := ctx.Err(); err != nil {
-			return fmt.Errorf("%s blocked by pending advisor post-commit target: %w", source, err)
+			return &pendingPostCommitBlockedError{source: source, err: err}
 		}
 		target, changed := p.currentAdvisorPostCommitTargetAndChange()
 		if target == nil {
@@ -1720,9 +1720,12 @@ func (p *DynamicPolicy) waitForPendingAdvisorPostCommitTargetLocked(
 		}
 		p.Lock()
 		if err := ctx.Err(); err != nil {
-			return fmt.Errorf(
-				"%s blocked by pending advisor post-commit revision %d: %w",
-				source, target.revision, err)
+			return &pendingPostCommitBlockedError{
+				source:   source,
+				revision: target.revision,
+				withRev:  true,
+				err:      err,
+			}
 		}
 	}
 }
@@ -1868,9 +1871,21 @@ func (p *DynamicPolicy) Allocate(ctx context.Context,
 				}
 			}
 
+			// error_code is a bounded enum and stays constant for the same
+			// mechanism, so it can be grouped and alerted on. error_message is
+			// the raw text and is truncated by the metrics layer at
+			// MaxTagLength, which makes it unusable as a grouping key.
+			// error_detail carries only the mechanism numbers, bounded well
+			// below the truncation limit.
+			failureCode, failureDetail := allocateFailureDiagnostics(respErr)
 			metricTags := []metrics.MetricTag{
+				{Key: "error_code", Val: failureCode},
 				{Key: "error_message", Val: metric.MetricTagValueFormat(respErr)},
 				{Key: util.MetricTagNameInplaceUpdateResizing, Val: strconv.FormatBool(inplaceUpdateResizing)},
+			}
+			if failureDetail != "" {
+				metricTags = append(metricTags,
+					metrics.MetricTag{Key: "error_detail", Val: metric.MetricTagValueFormat(failureDetail)})
 			}
 			if existReallocAnno {
 				metricTags = append(metricTags, metrics.MetricTag{Key: "reallocation", Val: isReallocation})
