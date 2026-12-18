@@ -415,7 +415,17 @@ func (c TopologyCoordinator) Converge(ctx context.Context, in CoordinatorInput) 
 		result.FinalSnapshot = nil
 		result.FinalSnapshotCurrent = false
 		result.State = ConvergenceStateNonConverged
-		return result, fmt.Errorf("admission parent-safe deadline exceeded: %w; last_report=%s", deadlineErr, deadlineSummary)
+		deadlineFailure := fmt.Errorf("admission parent-safe deadline exceeded: %w; last_report=%s", deadlineErr, deadlineSummary)
+		if err != nil {
+			// Keep the execution/rollback cause as the primary chain while also
+			// exposing cancellation to errors.Is without changing replan authority.
+			return result, &executionRelatedError{
+				execution: err,
+				relation:  "admission deadline",
+				related:   deadlineFailure,
+			}
+		}
+		return result, deadlineFailure
 	}
 	var snapshotErr *SnapshotError
 	if errors.As(err, &snapshotErr) && snapshotErr.Class == HierarchyErrorStale {

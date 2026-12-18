@@ -52,6 +52,48 @@ func TestTracePreflightRejectsInitialSnapshotDriftWithoutWrites(t *testing.T) {
 	require.Equal(t, initialState, driver.snapshot())
 }
 
+func TestFrozenFinalSnapshotDriftPreservesDiagnostics(t *testing.T) {
+	t.Parallel()
+	cause := errors.New("required holder disappeared")
+	stale := &PlanStaleError{
+		Rel: "primary/holder", Resource: "identity",
+		Current: "absent", Target: "original-generation", Err: cause,
+	}
+	before, after := &CompleteSnapshot{}, &CompleteSnapshot{}
+	before.ID[0], after.ID[0] = 1, 2
+	for _, tc := range []struct {
+		name       string
+		err        *frozenFinalSnapshotDriftError
+		wantHashes bool
+	}{
+		{name: "complete", err: &frozenFinalSnapshotDriftError{current: after, expected: before, stale: stale}, wantHashes: true},
+		{name: "missing current", err: &frozenFinalSnapshotDriftError{expected: before, stale: stale}},
+		{name: "missing expected", err: &frozenFinalSnapshotDriftError{current: after, stale: stale}},
+		{name: "no stale", err: &frozenFinalSnapshotDriftError{current: after, expected: before}, wantHashes: true},
+		{name: "nil"},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			text := tc.err.Error()
+			require.Contains(t, text, "frozen trace final snapshot drift")
+			if tc.wantHashes {
+				require.Contains(t, text, fmt.Sprintf("current=%x expected=%x", after.ID, before.ID))
+			}
+			if tc.err != nil && tc.err.stale != nil {
+				require.Contains(t, text, stale.Error())
+				require.ErrorIs(t, tc.err, cause)
+				var got *PlanStaleError
+				require.ErrorAs(t, tc.err, &got)
+				require.Same(t, stale, got)
+			} else {
+				require.NotContains(t, text, cause.Error())
+				require.Nil(t, tc.err.Unwrap())
+			}
+		})
+	}
+}
+
 func TestCheckEngineDeadlinePreservesBudgetAndContextErrors(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithCancel(context.Background())

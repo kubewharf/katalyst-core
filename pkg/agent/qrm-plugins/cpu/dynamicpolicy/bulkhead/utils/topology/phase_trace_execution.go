@@ -215,11 +215,18 @@ type frozenFinalSnapshotDriftError struct {
 }
 
 func (e *frozenFinalSnapshotDriftError) Error() string {
-	if e == nil || e.current == nil || e.expected == nil {
-		return "frozen trace final snapshot drift"
+	message := "frozen trace final snapshot drift"
+	if e == nil {
+		return message
 	}
-	return fmt.Sprintf("frozen trace final snapshot drift: current=%x expected=%x",
-		e.current.ID, e.expected.ID)
+	if e.current != nil && e.expected != nil {
+		message = fmt.Sprintf("%s: current=%x expected=%x", message,
+			e.current.ID, e.expected.ID)
+	}
+	if e.stale != nil {
+		message += ": " + e.stale.Error()
+	}
+	return message
 }
 
 func (e *frozenFinalSnapshotDriftError) Unwrap() error {
