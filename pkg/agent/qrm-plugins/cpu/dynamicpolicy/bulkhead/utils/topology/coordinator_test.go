@@ -650,6 +650,62 @@ func TestTopologyCoordinatorAdmissionDeadlineCoversFreshProofAndFailsClosed(t *t
 	}
 }
 
+func TestTopologyCoordinatorAdmissionDeadlinePreservesExecutionCauses(t *testing.T) {
+	t.Parallel()
+	for _, rollbackFailure := range []bool{false, true} {
+		rollbackFailure := rollbackFailure
+		t.Run(fmt.Sprint(rollbackFailure), func(t *testing.T) {
+			t.Parallel()
+			dag, cg, driver := newCoordinatorSnapshotTestFixture(t)
+			ctx := newTriggeredDeadlineContext(context.Background())
+			executionCause := errors.New("hierarchy execution failed")
+			rollbackCause := errors.New("hierarchy recovery failed")
+			var dependencyErr error = executionCause
+			if rollbackFailure {
+				dependencyErr = newExecutionRollbackError(executionCause, rollbackCause)
+			}
+			injected := false
+			driver.beforeCall = func(op HierarchyOperation, rel string) error {
+				if op == HierarchyOperationStat && rel == "primary" {
+					injected = true
+					ctx.expire()
+					return dependencyErr
+				}
+				return nil
+			}
+			published := false
+			result, err := (TopologyCoordinator{}).Converge(ctx, CoordinatorInput{
+				DAG: dag, Cgroup: cg, Objective: ConvergenceObjectiveParentSafe,
+				CPUDetails: machine.CPUDetails{0: {NUMANodeID: 0}},
+				PublishFinalSnapshot: func(*CompleteSnapshot) error {
+					published = true
+					return nil
+				},
+			})
+			require.True(t, injected)
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			require.ErrorIs(t, err, executionCause)
+			require.ErrorContains(t, err, executionCause.Error())
+			var snapshotErr *SnapshotError
+			require.ErrorAs(t, err, &snapshotErr)
+			require.Same(t, dependencyErr, snapshotErr.Err)
+			if rollbackFailure {
+				require.ErrorIs(t, err, rollbackCause)
+				require.ErrorContains(t, err, "rollback failed")
+				require.ErrorContains(t, err, rollbackCause.Error())
+			}
+			require.False(t, result.Converged)
+			require.False(t, result.ParentSafe)
+			require.False(t, result.FinalSnapshotCurrent)
+			require.Nil(t, result.FinalSnapshot)
+			require.False(t, result.Published)
+			require.False(t, published)
+			require.Equal(t, ReplanNotAllowed, result.ReplanDisposition)
+			require.Zero(t, driver.PhysicalWriteCount())
+		})
+	}
+}
+
 func TestTopologyCoordinatorPreservesPublishedSuccessfulProofWhenContextExpiresAtReturn(t *testing.T) {
 	t.Parallel()
 	dag, cg, _ := newCoordinatorSnapshotTestFixture(t)
