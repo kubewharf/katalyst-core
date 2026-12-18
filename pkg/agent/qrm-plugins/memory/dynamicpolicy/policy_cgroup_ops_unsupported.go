@@ -19,6 +19,19 @@ limitations under the License.
 
 package dynamicpolicy
 
+import (
+	"fmt"
+	"os"
+)
+
+func statAdvisorMemoryCgroup(rel string) (os.FileInfo, error) {
+	return nil, fmt.Errorf("memory cgroup stat is unsupported on this platform")
+}
+
+func writeAdvisorMemoryKnob(rel, file, value string) error {
+	return fmt.Errorf("memory knob writes are unsupported on this platform")
+}
+
 func setDefaultIsUnified(ops *cgroupOps) {
 	ops.isCgroup2UnifiedMode = func() bool { return false }
 }

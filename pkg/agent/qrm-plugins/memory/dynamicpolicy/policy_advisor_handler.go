@@ -31,6 +31,7 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	v1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/util/errors"
 	"k8s.io/apimachinery/pkg/util/uuid"
 	"k8s.io/apimachinery/pkg/util/wait"
 	pluginapi "k8s.io/kubelet/pkg/apis/resourceplugin/v1alpha1"
@@ -287,7 +288,8 @@ func (p *DynamicPolicy) handleAdvisorResp(advisorResp *advisorsvc.ListAndWatchRe
 
 	podResourceEntries := p.state.GetPodResourceEntries()
 
-	handlers := memoryadvisor.GetRegisteredControlKnobHandlers()
+	handlers := memoryadvisor.GetRegisteredControlKnobHandlerDispatches()
+	var handlerErrors []error
 
 	for entryName, entry := range advisorResp.PodEntries {
 		if entry == nil {
@@ -303,19 +305,22 @@ func (p *DynamicPolicy) handleAdvisorResp(advisorResp *advisorsvc.ListAndWatchRe
 				continue
 			}
 
-			for controlKnobName, controlKnobValue := range calculationInfo.CalculationResult.Values {
+			for controlKnobName, handler := range handlers.ForValues(calculationInfo.CalculationResult.Values) {
+				controlKnobValue := calculationInfo.CalculationResult.Values[string(controlKnobName)]
 				general.InfoS("try to handle control knob",
 					"entryName", entryName,
 					"subEntryName", subEntryName,
 					"controlKnobName", controlKnobName,
 					"controlKnobValue", controlKnobValue)
-				handler := handlers[memoryadvisor.MemoryControlKnobName(controlKnobName)]
 				if handler != nil {
 					err := handler(nil, nil, nil,
 						p.emitter, p.metaServer,
 						entryName, subEntryName, calculationInfo, podResourceEntries)
 
 					if err != nil {
+						if queueErr, ok := err.(*memoryadvisor.ControlKnobHandlerResponseError); ok {
+							handlerErrors = append(handlerErrors, queueErr)
+						}
 						general.ErrorS(err, "handle control knob failed",
 							"entryName", entryName,
 							"subEntryName", subEntryName,
@@ -348,18 +353,21 @@ func (p *DynamicPolicy) handleAdvisorResp(advisorResp *advisorsvc.ListAndWatchRe
 			continue
 		}
 
-		for controlKnobName, controlKnobValue := range calculationInfo.CalculationResult.Values {
+		for controlKnobName, handler := range handlers.ForValues(calculationInfo.CalculationResult.Values) {
+			controlKnobValue := calculationInfo.CalculationResult.Values[string(controlKnobName)]
 			general.InfoS("try to handle control knob",
 				"cgroupPath", calculationInfo.CgroupPath,
 				"controlKnobName", controlKnobName,
 				"controlKnobValue", controlKnobValue)
-			handler := handlers[memoryadvisor.MemoryControlKnobName(controlKnobName)]
 			if handler != nil {
 				err := handler(nil, nil, nil,
 					p.emitter, p.metaServer,
 					"", "", calculationInfo, podResourceEntries)
 
 				if err != nil {
+					if queueErr, ok := err.(*memoryadvisor.ControlKnobHandlerResponseError); ok {
+						handlerErrors = append(handlerErrors, queueErr)
+					}
 					general.ErrorS(err, "handle control knob failed",
 						"cgroupPath", calculationInfo.CgroupPath,
 						"controlKnobName", controlKnobName,
@@ -382,7 +390,7 @@ func (p *DynamicPolicy) handleAdvisorResp(advisorResp *advisorsvc.ListAndWatchRe
 	resourcesMachineState, err := state.GenerateMachineStateFromPodEntries(p.state.GetMachineInfo(), p.state.GetMemoryTopology(), podResourceEntries,
 		p.state.GetMachineState(), p.state.GetReservedMemory(), p.extraResourceNames)
 	if err != nil {
-		return fmt.Errorf("calculate machineState by updated pod entries failed with error: %v", err)
+		return errors.NewAggregate(append(handlerErrors, fmt.Errorf("calculate machineState by updated pod entries failed with error: %v", err)))
 	}
 
 	p.state.SetPodResourceEntries(podResourceEntries, false)
@@ -390,63 +398,65 @@ func (p *DynamicPolicy) handleAdvisorResp(advisorResp *advisorsvc.ListAndWatchRe
 	if err := p.state.StoreState(); err != nil {
 		general.ErrorS(err, "store state failed")
 	}
-	return nil
+	return errors.NewAggregate(handlerErrors)
 }
 
-func (p *DynamicPolicy) handleAdvisorMemoryLimitInBytes(
+func (p *DynamicPolicy) handleAdvisorMemoryLimits(
 	_ *config.Configuration,
 	_ interface{},
 	_ *dynamicconfig.DynamicAgentConfiguration,
 	emitter metrics.MetricEmitter,
-	metaServer *metaserver.MetaServer,
+	_ *metaserver.MetaServer,
 	entryName, subEntryName string,
 	calculationInfo *advisorsvc.CalculationInfo, podResourceEntries state.PodResourceEntries,
 ) error {
-	calculatedLimitInBytes := calculationInfo.CalculationResult.Values[string(memoryadvisor.ControlKnobKeyMemoryLimitInBytes)]
+	values := calculationInfo.CalculationResult.Values
+	if calculationInfo.CgroupPath != "" {
+		var tags []metrics.MetricTag
+		if entryName != "" {
+			tags = metrics.ConvertMapToTags(map[string]string{"entryName": entryName, "subEntryName": subEntryName})
+		}
+		if err := p.queueAdvisorMemoryKnobs(calculationInfo.CgroupPath, values, emitter, tags...); err != nil {
+			return &memoryadvisor.ControlKnobHandlerResponseError{Err: err}
+		}
+		return nil
+	}
+
+	// Without a high-level cgroup path high is a validated no-op, while the
+	// independent hard limit keeps its scalar OCI checkpoint representation.
+	var knobErrors []error
+	if high, ok := values[string(memoryadvisor.ControlKnobKeyMemoryHigh)]; ok {
+		if _, err := strconv.ParseInt(high, 10, 64); err != nil {
+			knobErrors = append(knobErrors, fmt.Errorf("parse memory high %q: %w", high, err))
+		}
+	}
+	if limit, ok := values[string(memoryadvisor.ControlKnobKeyMemoryLimitInBytes)]; ok {
+		knobErrors = append(knobErrors, p.setAdvisorMemoryLimitOCI(limit, emitter, entryName, subEntryName, podResourceEntries))
+	}
+	return errors.NewAggregate(knobErrors)
+}
+
+func (p *DynamicPolicy) setAdvisorMemoryLimitOCI(calculatedLimitInBytes string, emitter metrics.MetricEmitter,
+	entryName, subEntryName string, podResourceEntries state.PodResourceEntries,
+) error {
 	calculatedLimitInBytesInt64, err := strconv.ParseInt(calculatedLimitInBytes, 10, 64)
 	if err != nil {
 		return fmt.Errorf("parse %s: %s failed with error: %v", memoryadvisor.ControlKnobKeyMemoryLimitInBytes, calculatedLimitInBytes, err)
 	}
-
-	if calculationInfo.CgroupPath != "" {
-		setExtraCGMemLimitWorkName := util.GetAsyncWorkNameByPrefix(calculationInfo.CgroupPath, memoryPluginAsyncWorkTopicSetExtraCGMemLimit)
-		err = p.asyncWorkers.AddWork(setExtraCGMemLimitWorkName,
-			&asyncworker.Work{
-				Fn:          cgroupmgr.SetExtraCGMemLimitWithTimeoutAndRelCGPath,
-				Params:      []interface{}{calculationInfo.CgroupPath, setExtraCGMemLimitTimeoutSeconds, calculatedLimitInBytesInt64},
-				DeliveredAt: time.Now(),
-			}, asyncworker.DuplicateWorkPolicyDiscard)
-		if err != nil {
-			return fmt.Errorf("add work: %s pod: %s container: %s failed with error: %v",
-				setExtraCGMemLimitWorkName, entryName, subEntryName, err)
-		}
-
-		_ = emitter.StoreInt64(util.MetricNameMemoryHandleAdvisorMemoryLimit, calculatedLimitInBytesInt64,
-			metrics.MetricTypeNameRaw, metrics.ConvertMapToTags(map[string]string{
-				"cgroupPath": calculationInfo.CgroupPath,
-			})...)
-		return nil
-	}
-
 	allocationInfo := podResourceEntries[v1.ResourceMemory][entryName][subEntryName]
 	if allocationInfo == nil {
 		return fmt.Errorf("high level cgroup path and pod resource entry are both nil")
 	} else if allocationInfo.ExtraControlKnobInfo == nil {
 		allocationInfo.ExtraControlKnobInfo = make(map[string]commonstate.ControlKnobInfo)
 	}
-
-	allocationInfo.
-		ExtraControlKnobInfo[string(memoryadvisor.ControlKnobKeyMemoryLimitInBytes)] = commonstate.ControlKnobInfo{
+	allocationInfo.ExtraControlKnobInfo[string(memoryadvisor.ControlKnobKeyMemoryLimitInBytes)] = commonstate.ControlKnobInfo{
 		ControlKnobValue: calculatedLimitInBytes,
 		OciPropertyName:  util.OCIPropertyNameMemoryLimitInBytes,
 	}
-
 	_ = emitter.StoreInt64(util.MetricNameMemoryHandleAdvisorMemoryLimit, calculatedLimitInBytesInt64,
 		metrics.MetricTypeNameRaw, metrics.ConvertMapToTags(map[string]string{
-			"entryName":    entryName,
-			"subEntryName": subEntryName,
+			"entryName": entryName, "subEntryName": subEntryName,
 		})...)
-
 	return nil
 }
 
