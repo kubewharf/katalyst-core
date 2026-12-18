@@ -2002,7 +2002,7 @@ func (p *DynamicPolicy) putAllocationsAndAdjustAllocationEntriesResizeAwareAtRev
 	isolatedQuantityMap := state.GetIsolatedQuantityMapFromPodEntries(entries, allocationInfos, p.getContainerRequestedCores)
 	err = p.adjustPoolsAndIsolatedEntriesWithRampUpFloorForModeAtRevision(
 		ctx, poolsQuantityMap, isolatedQuantityMap, entries, machineState, persistCheckpoint,
-		machine.NewCPUSet(), true, expectedRevision, defaultShareMaterializationNormal, dynamicConf)
+		machine.NewCPUSet(), true, expectedRevision, defaultShareMaterializationNormal, dynamicConf, false)
 	if err != nil {
 		return fmt.Errorf("adjustpoolsandisolatedentries failed with error: %s", strings.ToLower(err.Error()))
 	}
@@ -2109,6 +2109,7 @@ type adjustAllocationOptions struct {
 	runCPUSetHandlers   bool
 	defaultShareMode    defaultShareMaterializationMode
 	dynamicConfig       *dynamicconfig.Configuration
+	replanPoolTargets   bool
 }
 
 func (p *DynamicPolicy) adjustAllocationEntries(
@@ -2209,18 +2210,40 @@ func (p *DynamicPolicy) adjustAllocationEntriesAfterDeletionAtRevisionWithContex
 	if p.adjustAfterDeletionAtRevisionWithContextHook != nil {
 		return p.adjustAfterDeletionAtRevisionWithContextHook(ctx, entries, machineState, persistCheckpoint, expectedRevision)
 	}
-	// Preserve the normal adjustment path when current advisor quantities can
-	// represent the deletion. If only the default-share quantity gate is stale,
-	// retry the same CAS in recovery mode and leave cgroup convergence dirty.
+	// Keep the advised targets when they can represent deletion. Default-share
+	// recovery retains its existing quantity contract; a reclaim-empty failure
+	// needs one owner-derived replan under the same CAS before cgroup convergence.
 	p.cleanPoolsFromPodEntries(entries)
+	// A stale zero-sized default pool cannot represent its remaining owners.
+	// Reconstruct only its legal residual before attempting the deletion commit;
+	// do not let unrelated owners prevent QRM from retiring the requested Pod.
+	if entries.CheckPoolEmpty(commonstate.PoolNameShare) && hasLiveDefaultShareOwner(entries) {
+		return p.adjustAllocationEntriesForRecoveryAtRevisionWithContext(
+			ctx, entries, machineState, persistCheckpoint, expectedRevision)
+	}
 	err := p.adjustAllocationEntriesAtRevisionWithContext(
 		ctx, entries, machineState, persistCheckpoint, expectedRevision)
-	if err == nil || !isDefaultShareResidualQuantityGateError(err) {
+	if err == nil {
+		return nil
+	}
+	if isDefaultShareResidualQuantityGateError(err) {
+		return p.adjustAllocationEntriesForRecoveryAtRevisionWithContext(
+			ctx, entries, machineState, persistCheckpoint, expectedRevision)
+	}
+	if !errors.Is(err, errReclaimFallbackEmptyRequired) {
 		return err
 	}
-	general.Warningf("retry pod deletion in default-share recovery mode: %v", err)
-	return p.adjustAllocationEntriesForRecoveryAtRevisionWithContext(
-		ctx, entries, machineState, persistCheckpoint, expectedRevision)
+	general.Warningf("retry pod deletion with recovery pool targets: %v", err)
+	if err := p.adjustAllocationEntriesWithOptions(ctx, entries, machineState, persistCheckpoint,
+		adjustAllocationOptions{
+			expectedRevision:  expectedRevision,
+			defaultShareMode:  defaultShareMaterializationRecovery,
+			replanPoolTargets: true,
+		}); err != nil {
+		return err
+	}
+	p.markCPUSetAdjustmentDirty(dynamicpolicyutil.RetryReasonRecoveryCommit)
+	return nil
 }
 
 func (p *DynamicPolicy) adjustAllocationEntriesWithRampUpFloorAtRevision(
@@ -2305,7 +2328,7 @@ func (p *DynamicPolicy) adjustAllocationEntriesWithOptions(
 		defaultShareMode != defaultShareMaterializationRecovery && !advisorHealthy {
 		return fmt.Errorf("default share residual quantity requires a healthy cpu advisor")
 	}
-	if advisorHealthy {
+	if advisorHealthy && !opts.replanPoolTargets {
 		poolsCPUSetMap, err := entries.GetFilteredPoolsCPUSetMap(state.IsResidentPool, commonstate.IsSystemPool)
 		if err != nil {
 			return fmt.Errorf("GetFilteredPoolsCPUSetMap failed with error: %v", err)
@@ -2328,7 +2351,7 @@ func (p *DynamicPolicy) adjustAllocationEntriesWithOptions(
 
 	err := p.adjustPoolsAndIsolatedEntriesWithRampUpFloorForModeAtRevision(
 		ctx, poolsQuantityMap, isolatedQuantityMap, entries, machineState, persistCheckpoint,
-		explicitRampUpFloor, runCPUSetHandlers, expectedRevision, defaultShareMode, dynamicConf)
+		explicitRampUpFloor, runCPUSetHandlers, expectedRevision, defaultShareMode, dynamicConf, opts.replanPoolTargets)
 	if err != nil {
 		return fmt.Errorf("adjustpoolsandisolatedentries failed with error: %w", err)
 	}
@@ -2355,6 +2378,7 @@ func (p *DynamicPolicy) adjustPoolsAndIsolatedEntriesWithRampUpFloorForModeAtRev
 	expectedRevision uint64,
 	defaultShareMode defaultShareMaterializationMode,
 	dynamicConf *dynamicconfig.Configuration,
+	recoveryTargets bool,
 ) error {
 	rampUpReclaimFloor := explicitRampUpFloor.Clone()
 	hardPartitionEnabled := isRampUpReclaimHardPartitionEnabledWithConfig(dynamicConf)
@@ -2416,7 +2440,12 @@ func (p *DynamicPolicy) adjustPoolsAndIsolatedEntriesWithRampUpFloorForModeAtRev
 			fixedPoolsQuantityMap, rampUpReclaimFloor, p.machine.machineInfo.CPUTopology)
 	}
 	defaultSharePlan := defaultShareMaterializationPlan{mode: defaultShareMode}
-	if dynamicConf != nil && dynamicConf.FillDefaultSharePoolWithNonReclaimCPUs {
+	// Recovery reconstructs the residual only in a non-overlap partition with
+	// default-share owners. An overlap partition may assign every eligible CPU
+	// to reclaim, so its default share must retain the normal allocation path.
+	if (defaultShareMode == defaultShareMaterializationRecovery &&
+		!p.state.GetAllowSharedCoresOverlapReclaimedCores() && hasLiveDefaultShareOwner(entries)) ||
+		(dynamicConf != nil && dynamicConf.FillDefaultSharePoolWithNonReclaimCPUs) {
 		defaultSharePlan.enabled = true
 		quantityByNUMA, ok := fixedPoolsQuantityMap[commonstate.PoolNameShare]
 		if !ok {
@@ -2444,9 +2473,12 @@ func (p *DynamicPolicy) adjustPoolsAndIsolatedEntriesWithRampUpFloorForModeAtRev
 	poolsCPUSet, isolatedCPUSet, err := p.groupAndAllocatePoolsWithPlacement(
 		fixedPoolsQuantityMap, isolatedQuantityMap, availableCPUs,
 		rpPinnedCPUSet, reclaimOverlapShareRatio, dynamicConf,
-		entries, machineState.GetNUMAResourcePackagePinnedCPUSet(), rampUpReclaimFloor)
+		entries, machineState.GetNUMAResourcePackagePinnedCPUSet(), generatePoolsAndIsolationOptions{
+			rampUpReclaimFloor:       rampUpReclaimFloor,
+			preserveRecoveryPresence: recoveryTargets,
+		})
 	if err != nil {
-		return fmt.Errorf("groupAndAllocatePools failed with error: %v", err)
+		return fmt.Errorf("groupAndAllocatePools failed with error: %w", err)
 	}
 	if hardPartitionWithExplicitFloor {
 		if err := p.validateOwnedPoolsQuantity(
@@ -2565,15 +2597,15 @@ func (p *DynamicPolicy) getNotAllocatablePoolCPUs(entries state.PodEntries) mach
 	)
 }
 
-// saturatedReclaimPresence reserves one complete core in every NUMA before a
-// soft default-share target consumes the residual capacity. Committed reclaim
-// is only a placement preference because earlier hard allocations own capacity.
-func (p *DynamicPolicy) saturatedReclaimPresence(available, committed machine.CPUSet) (machine.CPUSet, error) {
+// saturatedReclaimPresence reserves a complete core in each eligible scope
+// before soft default-share allocation. Caller-owned exclusive NUMAs are not
+// part of that scope; committed reclaim is a placement preference.
+func (p *DynamicPolicy) saturatedReclaimPresence(available, committed, numaScope machine.CPUSet) (machine.CPUSet, error) {
 	presence := machine.NewCPUSet()
 	if p.machine.machineInfo == nil || p.machine.machineInfo.CPUTopology == nil {
 		return presence, nil
 	}
-	for _, numaID := range p.machine.machineInfo.CPUDetails.NUMANodes().ToSliceInt() {
+	for _, numaID := range numaScope.ToSliceInt() {
 		numaCPUs := p.machine.machineInfo.CPUDetails.CPUsInNUMANodes(numaID)
 		seed, seedErr := selectReclaimSeed(p.machine.machineInfo.CPUTopology,
 			available.Intersection(numaCPUs), committed.Intersection(numaCPUs), 0)
@@ -2594,12 +2626,14 @@ func (p *DynamicPolicy) groupAndAllocatePoolsWithPlacement(
 	dynamicConf *dynamicconfig.Configuration,
 	entries state.PodEntries,
 	numaResourcePackagePinnedCPUSet map[int]map[string]machine.CPUSet,
-	rampUpReclaimFloors ...machine.CPUSet,
+	options ...generatePoolsAndIsolationOptions,
 ) (map[string]machine.CPUSet, map[string]map[string]machine.CPUSet, error) {
-	rampUpReclaimFloor := machine.NewCPUSet()
-	if len(rampUpReclaimFloors) > 0 {
-		rampUpReclaimFloor = rampUpReclaimFloors[0].Clone()
+	generateOptions := generatePoolsAndIsolationOptions{}
+	if len(options) > 0 {
+		generateOptions = options[0]
 	}
+	generateOptions.enforceReclaimMinimum = true
+	generateOptions.dynamicConf = dynamicConf
 	// 1. Separate pools into pinned and common
 	pinnedPoolsQuantityMap := make(map[string]map[int]int)
 	commonPoolsQuantityMap := make(map[string]map[int]int)
@@ -2698,17 +2732,12 @@ func (p *DynamicPolicy) groupAndAllocatePoolsWithPlacement(
 	placement := buildPoolPlacementSnapshot(
 		entries, numaResourcePackagePinnedCPUSet,
 		commonPoolsQuantityMap, isolatedQuantityMap, commonAvailableCPUs, true)
+	generateOptions.placement = placement
 	cPools, cIso, err := p.generatePoolsAndIsolation(
 		commonPoolsQuantityMap, isolatedQuantityMap, commonAvailableCPUs,
-		reclaimOverlapShareRatio,
-		generatePoolsAndIsolationOptions{
-			rampUpReclaimFloor:    rampUpReclaimFloor,
-			enforceReclaimMinimum: true,
-			dynamicConf:           dynamicConf,
-			placement:             placement,
-		})
+		reclaimOverlapShareRatio, generateOptions)
 	if err != nil {
-		return nil, nil, fmt.Errorf("generatePoolsAndIsolation failed with error: %v", err)
+		return nil, nil, fmt.Errorf("generatePoolsAndIsolation failed with error: %w", err)
 	}
 
 	for k, v := range cPools {
@@ -2980,7 +3009,8 @@ func liveDefaultShareOwnerStats(entries state.PodEntries) (int, machine.CPUSet) 
 		}
 		for _, allocationInfo := range containers {
 			if allocationInfo == nil || allocationInfo.RampUp ||
-				allocationInfo.GetPoolName() != commonstate.PoolNameShare {
+				allocationInfo.GetPoolName() != commonstate.PoolNameShare ||
+				isZeroCPUDefaultShareWithoutOwnership(allocationInfo) {
 				continue
 			}
 			count++
@@ -3843,6 +3873,9 @@ type generatePoolsAndIsolationOptions struct {
 	enforceReclaimMinimum bool
 	dynamicConf           *dynamicconfig.Configuration
 	placement             *poolPlacementSnapshot
+	// Recovery plans the surviving owners, not stale advised pool sizes. Reserve
+	// whole-core presence before binding pools so they cannot consume its scope.
+	preserveRecoveryPresence bool
 }
 
 func (p *DynamicPolicy) generatePoolsAndIsolation(
@@ -3856,12 +3889,14 @@ func (p *DynamicPolicy) generatePoolsAndIsolation(
 	enforceReclaimMinimum := true
 	var dynamicConf *dynamicconfig.Configuration
 	var placement *poolPlacementSnapshot
+	preserveRecoveryPresence := false
 	if len(options) > 0 {
 		generateOptions := options[0]
 		rampUpReclaimFloor = generateOptions.rampUpReclaimFloor.Clone()
 		enforceReclaimMinimum = generateOptions.enforceReclaimMinimum
 		dynamicConf = generateOptions.dynamicConf
 		placement = generateOptions.placement
+		preserveRecoveryPresence = generateOptions.preserveRecoveryPresence
 	}
 	poolsBindingNUMAs, nonBindingPoolsQuantityMap, explicitReclaimQuantity, parseErr := p.parsePoolAndIsolationQuantities(poolsQuantityMap, isolatedQuantityMap)
 	if parseErr != nil {
@@ -3905,6 +3940,22 @@ func (p *DynamicPolicy) generatePoolsAndIsolation(
 	}
 
 	poolsCPUSet = make(map[string]machine.CPUSet)
+	eligibleNUMAScope := p.machine.machineInfo.CPUDetails.KeepOnly(availableCPUs).NUMANodes()
+	if preserveRecoveryPresence && enableReclaim && !allowOverlap && !strictDisjointReclaim &&
+		explicitReclaimQuantity == 0 && rampUpReclaimFloor.IsEmpty() {
+		// The caller already excluded reserve, system, package and exclusive
+		// ownership. Only those eligible NUMAs belong to this recovery planner;
+		// an exclusive NUMA is handled by its own advisor partition.
+		prior := committedReclaimPoolCPUs(p.state.GetPodEntries())
+		presence, presenceErr := p.saturatedReclaimPresence(availableCPUs, prior, eligibleNUMAScope)
+		if presenceErr != nil {
+			err = presenceErr
+			return
+		}
+		poolsCPUSet[commonstate.PoolNameReclaim] = presence
+		configuredReclaimMinimum = presence
+		availableCPUs = availableCPUs.Difference(presence)
+	}
 	var nbpErr error
 	availableCPUs, nbpErr = p.generateNUMABindingPoolsCPUSetInPlace(poolsCPUSet, poolsQuantityMap, availableCPUs, dynamicConf, placement)
 	if nbpErr != nil {
@@ -4024,13 +4075,16 @@ func (p *DynamicPolicy) generatePoolsAndIsolation(
 	// reclaim identity and prevents a later seed from double-debiting the
 	// advisor quantity.
 	if enableReclaim && !allowOverlap && !strictDisjointReclaim &&
-		rampUpReclaimFloor.IsEmpty() && enforceReclaimMinimum {
+		rampUpReclaimFloor.IsEmpty() && configuredReclaimMinimum.IsEmpty() && enforceReclaimMinimum {
 		prior, _ := p.state.GetPodEntries().GetCPUSetForPool(commonstate.PoolNameReclaim)
 		quantity := nonBindingPoolsQuantityMap[commonstate.PoolNameReclaim]
 		presence := machine.NewCPUSet()
 		shareQuantity := nonBindingPoolsQuantityMap[commonstate.PoolNameShare]
 		if len(isolatedQuantityMap) == 0 && shareQuantity > 0 {
-			fullPresence, fullPresenceErr := p.saturatedReclaimPresence(availableCPUs, prior)
+			// Exclude caller-owned exclusive/forbidden scopes, but retain each
+			// eligible binding NUMA's presence obligation. A binding pool that
+			// consumed its whole NUMA requires recovery before a deletion commits.
+			fullPresence, fullPresenceErr := p.saturatedReclaimPresence(availableCPUs, prior, eligibleNUMAScope)
 			if fullPresenceErr == nil {
 				shareCapacityAfterPresence := nonBindingAvailableSize -
 					fullPresence.Intersection(nonBindingAvailableCPUs).Size()

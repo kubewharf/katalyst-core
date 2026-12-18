@@ -445,7 +445,7 @@ func TestDynamicPolicy_exclusiveDNBPreservesNearMachinePhysicalAllocationThrough
 		false,
 		p.state.GetRevision(),
 		defaultShareMaterializationNormal,
-		p.config.dynamicConfig.GetDynamicConfiguration(),
+		p.config.dynamicConfig.GetDynamicConfiguration(), false,
 	)
 	require.NoError(t, err)
 
