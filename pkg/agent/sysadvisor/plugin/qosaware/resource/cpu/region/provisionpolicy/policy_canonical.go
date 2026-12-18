@@ -30,6 +30,7 @@ import (
 	"github.com/kubewharf/katalyst-core/pkg/agent/sysadvisor/types"
 	"github.com/kubewharf/katalyst-core/pkg/config"
 	"github.com/kubewharf/katalyst-core/pkg/metaserver"
+	metaserverpod "github.com/kubewharf/katalyst-core/pkg/metaserver/agent/pod"
 	"github.com/kubewharf/katalyst-core/pkg/metrics"
 	"github.com/kubewharf/katalyst-core/pkg/util/general"
 	"github.com/kubewharf/katalyst-core/pkg/util/machine"
@@ -104,7 +105,13 @@ func (p *PolicyCanonical) estimateCPUUsage() (float64, error) {
 	for podUID, containerSet := range p.podSet {
 		enableReclaim, err := helper.PodEnableReclaim(context.Background(), p.metaServer, podUID, p.EnableReclaim)
 		if err != nil {
-			return 0, err
+			if !metaserverpod.IsPodNotFound(err) {
+				return 0, err
+			}
+			// QRM owns retirement and may send an admitted Pod before the local
+			// cache observes it. Keep its metadata and conservatively use demand
+			// rather than reclaiming capacity from an unavailable Pod.
+			enableReclaim = false
 		}
 
 		for containerName := range containerSet {

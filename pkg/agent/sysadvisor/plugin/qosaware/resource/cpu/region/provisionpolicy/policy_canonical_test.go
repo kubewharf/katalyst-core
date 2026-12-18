@@ -17,6 +17,8 @@ limitations under the License.
 package provisionpolicy
 
 import (
+	"context"
+	"errors"
 	"os"
 	"testing"
 
@@ -848,6 +850,59 @@ func TestPolicyCanonicalEstimateCPUUsageDedicatedBinding(t *testing.T) {
 				"expected %.2f got %.2f", tt.wantEstimation, estimation)
 		})
 	}
+}
+
+func TestPolicyCanonicalEstimateCPUUsageUnavailablePodUsesRequest(t *testing.T) {
+	t.Parallel()
+	ci := types.ContainerInfo{
+		PodUID: "not-yet-visible", PodName: "not-yet-visible", ContainerName: "main",
+		ContainerType: resourcepluginv1alpha1.ContainerType_MAIN, QoSLevel: apiconsts.PodAnnotationQoSLevelSharedCores, CPURequest: 3,
+	}
+	pods := make(types.PodSet)
+	pods.Insert(ci.PodUID, ci.ContainerName)
+	mf := metric.NewFakeMetricsFetcher(metrics.DummyMetrics{})
+	mf.(*metric.FakeMetricsFetcher).SetContainerMetric(ci.PodUID, ci.ContainerName,
+		consts.MetricCPUUsageContainer, metricutil.MetricData{Value: 0.1})
+	policy := newTestPolicyCanonical(t, t.TempDir(), t.TempDir(), t.TempDir(),
+		types.RegionInfo{RegionName: "share", RegionType: v1alpha1.QoSRegionTypeShare}, mf, pods).(*PolicyCanonical)
+	policy.metaServer.MetaAgent.SetPodFetcher(&pod.PodFetcherStub{})
+	require.NoError(t, policy.metaReader.(*metacache.MetaCacheImp).AddContainer(ci.PodUID, ci.ContainerName, &ci))
+	policy.SetEssentials(types.ResourceEssentials{EnableReclaim: true}, types.ControlEssentials{ControlKnobs: types.ControlKnob{
+		v1alpha1.ControlKnobNonReclaimedCPURequirement: {Value: 4},
+	}})
+	require.NoError(t, policy.Update())
+	knobs, err := policy.GetControlKnobAdjusted()
+	require.NoError(t, err)
+	require.Equal(t, 3.0, knobs[v1alpha1.ControlKnobNonReclaimedCPURequirement].Value)
+	_, exists := policy.metaReader.GetContainerInfo(ci.PodUID, ci.ContainerName)
+	require.True(t, exists, "PodNotFound must not retire QRM metadata")
+}
+
+type canonicalErrorPodFetcher struct {
+	pod.PodFetcherStub
+	err error
+}
+
+func (f *canonicalErrorPodFetcher) GetPod(context.Context, string) (*v1.Pod, error) {
+	return nil, f.err
+}
+
+func TestPolicyCanonicalEstimateCPUUsagePropagatesPodError(t *testing.T) {
+	t.Parallel()
+	errExpected := errors.New("pod cache unavailable")
+	pods := make(types.PodSet)
+	pods.Insert("pod", "main")
+	policy := newTestPolicyCanonical(t, t.TempDir(), t.TempDir(), t.TempDir(),
+		types.RegionInfo{RegionName: "share", RegionType: v1alpha1.QoSRegionTypeShare},
+		metric.NewFakeMetricsFetcher(metrics.DummyMetrics{}), pods).(*PolicyCanonical)
+	policy.metaServer.MetaAgent.SetPodFetcher(&canonicalErrorPodFetcher{err: errExpected})
+	policy.SetEssentials(types.ResourceEssentials{EnableReclaim: true}, types.ControlEssentials{ControlKnobs: types.ControlKnob{
+		v1alpha1.ControlKnobNonReclaimedCPURequirement: {Value: 4},
+	}})
+	require.ErrorIs(t, policy.Update(), errExpected)
+	knobs, err := policy.GetControlKnobAdjusted()
+	require.NoError(t, err)
+	require.Empty(t, knobs, "failed estimation must not publish a partial result")
 }
 
 func TestPolicyCanonicalEstimateCPUUsageNonBindingUnchanged(t *testing.T) {
