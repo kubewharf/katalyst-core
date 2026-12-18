@@ -4100,6 +4100,72 @@ func TestDynamicPolicyApplyBlocksReusesRampUpAllocationWhenRampUpCPUsEmptyWithou
 		got.AllocationResult.String())
 }
 
+// TestAdvisorSNBRampUpKeepsAdmittedNUMA verifies the container stage before
+// bulkhead builds its exact SNB protection. Global ramp-up CPUs are on NUMA0;
+// the admitted SNB must stay on NUMA1 and release only advised reclaim cores.
+func TestAdvisorSNBRampUpKeepsAdmittedNUMA(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name                      string
+		advised, overlap, nilInfo bool
+		reclaim, want             machine.CPUSet
+		wantErr                   string
+	}{
+		{name: "advised disjoint", advised: true, reclaim: machine.NewCPUSet(2, 6), want: machine.NewCPUSet(3, 7)},
+		{name: "advised overlap", advised: true, overlap: true, reclaim: machine.NewCPUSet(2, 6), want: machine.NewCPUSet(2, 3, 6, 7)},
+		{name: "unadvised exact protection", reclaim: machine.NewCPUSet(2, 6), want: machine.NewCPUSet(2, 3, 6, 7)},
+		{name: "no NUMA-local remainder", advised: true, reclaim: machine.NewCPUSet(2, 3, 6, 7), wantErr: "completely covered"},
+		{name: "no complete core", advised: true, reclaim: machine.NewCPUSet(2, 7), wantErr: "no complete physical core"},
+		{name: "nil advised entry", advised: true, nilInfo: true, reclaim: machine.NewCPUSet(2, 6), wantErr: "nil calculation info"},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			p, topology := newRampUpOverlapTestPolicy(t, false)
+			ai := compatibilityPoolEntry(t, topology, "", machine.NewCPUSet(2, 3, 6, 7))
+			ai.AllocationMeta = commonstate.AllocationMeta{
+				PodUid: "snb", ContainerName: "main", QoSLevel: apiconsts.PodAnnotationQoSLevelSharedCores,
+				Annotations: map[string]string{"numa_binding": "true", "numa_hint": "1"},
+			}
+			ai.RampUp, ai.RequestQuantity = true, 2
+			current := state.PodEntries{"snb": {"main": ai}}
+			require.NoError(t, p.state.SetPodEntries(current, false))
+			before, revision := p.state.GetPodEntries(), p.state.GetRevision()
+			pending := state.PodEntries{commonstate.PoolNameReclaim: {"": compatibilityPoolEntry(t, topology, commonstate.PoolNameReclaim, tc.reclaim)}}
+			resp := &advisorapi.ListAndWatchResponse{AllowSharedCoresOverlapReclaimedCores: tc.overlap, Entries: map[string]*advisorapi.CalculationEntries{}}
+			if tc.advised {
+				var info *advisorapi.CalculationInfo
+				if !tc.nilInfo {
+					info = &advisorapi.CalculationInfo{OwnerPoolName: "share-NUMA1"}
+				}
+				resp.Entries["snb"] = &advisorapi.CalculationEntries{Entries: map[string]*advisorapi.CalculationInfo{"main": info}}
+			}
+			global := machine.NewCPUSet(1, 5)
+			assignments, err := machine.GetNumaAwareAssignments(topology, global)
+			require.NoError(t, err)
+			err = p.applyAdvisorNonPoolContainerEntries(current, pending, resp, global, assignments, machine.NewCPUSet(), false, machine.NewCPUSet())
+			require.Equal(t, before, current, "planning must not modify its source snapshot")
+			require.Equal(t, before, p.state.GetPodEntries(), "planning must not publish partial state")
+			require.Equal(t, revision, p.state.GetRevision())
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			got := pending["snb"]["main"]
+			require.True(t, tc.want.Equals(got.AllocationResult), "got %s want %s", got.AllocationResult, tc.want)
+			require.True(t, got.OriginalAllocationResult.Equals(tc.want))
+			require.True(t, got.TopologyAwareAssignments[1].Equals(tc.want))
+			require.True(t, got.OriginalTopologyAwareAssignments[1].Equals(tc.want))
+			require.Empty(t, got.TopologyAwareAssignments[0])
+			require.Equal(t, "1", got.Annotations["numa_hint"])
+			require.Equal(t, float64(2), got.RequestQuantity)
+			require.True(t, got.RampUp)
+			require.Empty(t, got.OwnerPoolName)
+		})
+	}
+}
+
 // TestDynamicPolicyApplyBlocksSNBRampUpOverlapRematerializes covers the
 // unadvised SNB ramp-up branch: with AO=true no adjustment commit override is
 // built, so the raw advisor reclaim overlaps the original SNB allocation. The
