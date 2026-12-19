@@ -149,45 +149,127 @@ func TestAllocationResourcesMap_CalculateTargetDevicesToAllocate(t *testing.T) {
 
 	tests := []struct {
 		name                          string
-		ratio                         float64
+		accompanyTotal                int
+		targetTotal                   int
 		accompanyAllocatedDeviceCount int
+		roundUp                       bool
 		want                          int
 		wantErr                       bool
 	}{
 		{
-			name:                          "ratio <= 0 falls back to 1",
-			ratio:                         -1.0,
+			name:                          "empty accompany inventory falls back to 1",
+			targetTotal:                   2,
 			accompanyAllocatedDeviceCount: 3,
 			want:                          3,
-			wantErr:                       false,
 		},
 		{
 			name:                          "whole number division",
-			ratio:                         2.0,
+			accompanyTotal:                4,
+			targetTotal:                   2,
 			accompanyAllocatedDeviceCount: 4,
 			want:                          2,
-			wantErr:                       false,
 		},
 		{
-			name:                          "whole number division resulting in < 1 falls back to 1",
-			ratio:                         5.0,
+			name:                          "fractional result below one returns error",
+			accompanyTotal:                5,
+			targetTotal:                   1,
 			accompanyAllocatedDeviceCount: 2,
-			want:                          0,
 			wantErr:                       true,
 		},
 		{
 			name:                          "fractional result returns error (4/3)",
-			ratio:                         3.0,
+			accompanyTotal:                3,
+			targetTotal:                   1,
 			accompanyAllocatedDeviceCount: 4,
-			want:                          0,
 			wantErr:                       true,
 		},
 		{
 			name:                          "fractional result returns error (5/2)",
-			ratio:                         2.0,
+			accompanyTotal:                4,
+			targetTotal:                   2,
 			accompanyAllocatedDeviceCount: 5,
-			want:                          0,
 			wantErr:                       true,
+		},
+		{
+			name:           "zero allocation without round up still allocates one",
+			accompanyTotal: 4,
+			targetTotal:    2,
+			want:           1,
+		},
+		{
+			name:                          "empty target inventory falls back to 1",
+			accompanyTotal:                8,
+			accompanyAllocatedDeviceCount: 3,
+			want:                          3,
+		},
+		{
+			name:                          "round up fractional result",
+			accompanyTotal:                8,
+			targetTotal:                   2,
+			accompanyAllocatedDeviceCount: 5,
+			roundUp:                       true,
+			want:                          2,
+		},
+		{
+			name:                          "round up partial allocation",
+			accompanyTotal:                8,
+			targetTotal:                   2,
+			accompanyAllocatedDeviceCount: 2,
+			roundUp:                       true,
+			want:                          1,
+		},
+		{
+			name:                          "round up exact result with non-integral inventory ratio",
+			accompanyTotal:                15,
+			targetTotal:                   13,
+			accompanyAllocatedDeviceCount: 15,
+			roundUp:                       true,
+			want:                          13,
+		},
+		{
+			name:                          "round up partial allocation with non-integral inventory ratio",
+			accompanyTotal:                8,
+			targetTotal:                   3,
+			accompanyAllocatedDeviceCount: 3,
+			roundUp:                       true,
+			want:                          2,
+		},
+		{
+			name:                          "round up full inventory allocation",
+			accompanyTotal:                8,
+			targetTotal:                   3,
+			accompanyAllocatedDeviceCount: 8,
+			roundUp:                       true,
+			want:                          3,
+		},
+		{
+			name:           "round up zero devices",
+			accompanyTotal: 8,
+			targetTotal:    2,
+			roundUp:        true,
+			want:           0,
+		},
+		{
+			name:                          "round up with empty accompany inventory falls back to 1",
+			targetTotal:                   2,
+			accompanyAllocatedDeviceCount: 1,
+			roundUp:                       true,
+			want:                          1,
+		},
+		{
+			name:                          "round up with empty target inventory falls back to 1",
+			accompanyTotal:                8,
+			accompanyAllocatedDeviceCount: 1,
+			roundUp:                       true,
+			want:                          1,
+		},
+		{
+			name:                          "round up with negative inventory falls back to 1",
+			accompanyTotal:                -1,
+			targetTotal:                   2,
+			accompanyAllocatedDeviceCount: 1,
+			roundUp:                       true,
+			want:                          1,
 		},
 	}
 
@@ -196,7 +278,12 @@ func TestAllocationResourcesMap_CalculateTargetDevicesToAllocate(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			arm := AllocationResourcesMap{}
-			got, err := arm.CalculateTargetDevicesToAllocate(tt.ratio, tt.accompanyAllocatedDeviceCount)
+			got, err := arm.CalculateTargetDevicesToAllocate(
+				tt.accompanyTotal,
+				tt.targetTotal,
+				tt.accompanyAllocatedDeviceCount,
+				tt.roundUp,
+			)
 
 			if (err != nil) != tt.wantErr {
 				t.Errorf("CalculateTargetDevicesToAllocate() error = %v, wantErr %v", err, tt.wantErr)

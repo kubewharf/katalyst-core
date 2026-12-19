@@ -39,6 +39,12 @@ func registerDefaultFilterStrategies(manager *StrategyManager) {
 	if err := manager.RegisterFilteringStrategy(scheduler.NewSchedulerStrategy()); err != nil {
 		general.Errorf("Failed to register filtering strategy: %v", err)
 	}
+
+	if manager.Cfg != nil && manager.Cfg.EnableHybridAccompanyResourceAllocation {
+		if err := manager.RegisterFilteringStrategy(accompanyresource.NewAccompanyResourceStrategy()); err != nil {
+			general.Errorf("Failed to register filtering strategy AccompanyResource: %v", err)
+		}
+	}
 }
 
 // registerDefaultSortingStrategies register sorting strategies
