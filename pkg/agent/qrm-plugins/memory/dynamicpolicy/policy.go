@@ -65,22 +65,21 @@ import (
 	"github.com/kubewharf/katalyst-core/pkg/util/metric"
 	"github.com/kubewharf/katalyst-core/pkg/util/native"
 	"github.com/kubewharf/katalyst-core/pkg/util/process"
+	"github.com/kubewharf/katalyst-core/pkg/util/reclaim"
 	"github.com/kubewharf/katalyst-core/pkg/util/timemonitor"
 )
 
 const (
 	MemoryResourcePluginPolicyNameDynamic = string(apiconsts.ResourcePluginPolicyNameDynamic)
 
-	memoryPluginStateFileName                    = "memory_plugin_state"
-	memoryPluginAsyncWorkersName                 = "qrm_memory_plugin_async_workers"
-	memoryPluginAsyncWorkTopicDropCache          = "qrm_memory_plugin_drop_cache"
-	memoryPluginAsyncWorkTopicSetExtraCGMemLimit = "qrm_memory_plugin_set_extra_mem_limit"
-	memoryPluginAsyncWorkTopicMovePage           = "qrm_memory_plugin_move_page"
-	memoryPluginAsyncWorkTopicMemoryOffloading   = "qrm_memory_plugin_mem_offload"
-	memoryPluginAsyncWorkTopicDyingMemcgReclaim  = "qrm_memory_plugin_dying_memcg_reclaim"
+	memoryPluginStateFileName                   = "memory_plugin_state"
+	memoryPluginAsyncWorkersName                = "qrm_memory_plugin_async_workers"
+	memoryPluginAsyncWorkTopicDropCache         = "qrm_memory_plugin_drop_cache"
+	memoryPluginAsyncWorkTopicMovePage          = "qrm_memory_plugin_move_page"
+	memoryPluginAsyncWorkTopicMemoryOffloading  = "qrm_memory_plugin_mem_offload"
+	memoryPluginAsyncWorkTopicDyingMemcgReclaim = "qrm_memory_plugin_dying_memcg_reclaim"
 
-	dropCacheTimeoutSeconds          = 30
-	setExtraCGMemLimitTimeoutSeconds = 60
+	dropCacheTimeoutSeconds = 30
 )
 
 const (
@@ -150,6 +149,9 @@ type DynamicPolicy struct {
 	// asyncLimitedWorkersMap is workers map for plugin can define its own limit.
 	defaultAsyncLimitedWorkers *asyncworker.AsyncLimitedWorkers
 	asyncLimitedWorkersMap     map[string]*asyncworker.AsyncLimitedWorkers
+	advisorMemoryKnobsLock     sync.Mutex
+	advisorMemoryKnobs         map[string]*advisorMemoryKnobs
+	advisorMemoryKnobsStopCh   <-chan struct{}
 
 	enableSettingMemoryMigrate bool
 	enableSettingSockMem       bool
@@ -173,6 +175,7 @@ type DynamicPolicy struct {
 	enableReclaimNUMABinding                      bool
 	enableSNBHighNumaPreference                   bool
 	enableNonBindingShareCoresMemoryResourceCheck bool
+	enableReclaimedResourceAllocatableReporting   bool
 
 	numaAllocationReactor                         reactor.AllocationReactor
 	numaBindResultResourceAllocationAnnotationKey string
@@ -180,6 +183,17 @@ type DynamicPolicy struct {
 	allocationHooks                               []AllocationHook
 
 	extraResourceNames []string
+
+	reclaimConsumersForKCNR []string
+
+	// cgroupOps bundles cgroup filesystem calls used by advisor handlers.
+	// It is wired to the real cgroupmgr functions in NewDynamicPolicy and may
+	// be replaced by tests via SetCgroupOpsForTest.
+	cgroupOps *cgroupOps
+
+	// addAsyncWorkFn is a test hook for capturing advisor work without starting workers.
+	// Production handlers select the topic-specific limited worker.
+	addAsyncWorkFn func(work *asyncworker.Work, policy asyncworker.DuplicateWorkPolicy) error
 }
 
 func NewDynamicPolicy(agentCtx *agent.GenericContext, conf *config.Configuration,
@@ -235,6 +249,7 @@ func NewDynamicPolicy(agentCtx *agent.GenericContext, conf *config.Configuration
 		podLabelKeptKeys:            conf.PodLabelKeptKeys,
 		asyncWorkers:                asyncworker.NewAsyncWorkers(memoryPluginAsyncWorkersName, wrappedEmitter),
 		defaultAsyncLimitedWorkers:  asyncworker.NewAsyncLimitedWorkers(memoryPluginAsyncWorkersName, defaultAsyncWorkLimit, wrappedEmitter),
+		cgroupOps:                   newCgroupOps(),
 		enableSettingMemoryMigrate:  conf.EnableSettingMemoryMigrate,
 		enableSettingSockMem:        conf.EnableSettingSockMem,
 		enableMemoryAdvisor:         conf.EnableMemoryAdvisor,
@@ -248,11 +263,18 @@ func NewDynamicPolicy(agentCtx *agent.GenericContext, conf *config.Configuration
 		numaMemCompactCheckInterval: conf.NumaMemCompactCheckInterval,
 		enableReclaimNUMABinding:    conf.EnableReclaimNUMABinding,
 		enableSNBHighNumaPreference: conf.EnableSNBHighNumaPreference,
-		resctrlHinter:               newResctrlHinter(&conf.ResctrlConfig, wrappedEmitter, stateImpl),
+		enableReclaimedResourceAllocatableReporting: conf.EnableReclaimedResourceAllocatableReporting,
+		resctrlHinter: newResctrlHinter(
+			conf.ResctrlConfig,
+			conf.DynamicAgentConfiguration,
+			wrappedEmitter,
+			stateImpl,
+		),
 		enableNonBindingShareCoresMemoryResourceCheck: conf.EnableNonBindingShareCoresMemoryResourceCheck,
 		numaBindResultResourceAllocationAnnotationKey: conf.NUMABindResultResourceAllocationAnnotationKey,
 		topologyAllocationAnnotationKey:               conf.TopologyAllocationAnnotationKey,
 		extraResourceNames:                            conf.ExtraMemoryResources,
+		reclaimConsumersForKCNR:                       conf.ReclaimConsumersForKCNR,
 	}
 
 	policyImplement.RegisterAllocationHook(policyImplement.topologyAllocationHook)
@@ -272,7 +294,8 @@ func NewDynamicPolicy(agentCtx *agent.GenericContext, conf *config.Configuration
 	}
 
 	policyImplement.asyncLimitedWorkersMap = map[string]*asyncworker.AsyncLimitedWorkers{
-		memoryPluginAsyncWorkTopicMovePage: asyncworker.NewAsyncLimitedWorkers(memoryPluginAsyncWorkTopicMovePage, movePagesWorkLimit, wrappedEmitter),
+		memoryPluginAsyncWorkTopicMovePage:    asyncworker.NewAsyncLimitedWorkers(memoryPluginAsyncWorkTopicMovePage, movePagesWorkLimit, wrappedEmitter),
+		memoryPluginAsyncWorkTopicMemoryKnobs: asyncworker.NewAsyncLimitedWorkers(memoryPluginAsyncWorkTopicMemoryKnobs, defaultAsyncWorkLimit, wrappedEmitter),
 	}
 
 	if policyImplement.enableOOMPriority {
@@ -289,9 +312,8 @@ func NewDynamicPolicy(agentCtx *agent.GenericContext, conf *config.Configuration
 	}
 
 	memoryadvisor.RegisterControlKnobHandler(memoryadvisor.ControlKnobKeyMemoryLimitInBytes,
-		memoryadvisor.ControlKnobHandlerWithChecker(policyImplement.handleAdvisorMemoryLimitInBytes))
-	memoryadvisor.RegisterControlKnobHandler(memoryadvisor.ControlKnobKeyMemoryHigh,
-		memoryadvisor.ControlKnobHandlerWithChecker(policyImplement.handleAdvisorMemoryHigh))
+		memoryadvisor.ControlKnobHandlerWithChecker(policyImplement.handleAdvisorMemoryLimits),
+		memoryadvisor.ControlKnobKeyMemoryHigh)
 	memoryadvisor.RegisterControlKnobHandler(memoryadvisor.ControlKnobKeyCPUSetMems,
 		memoryadvisor.ControlKnobHandlerWithChecker(policyImplement.handleAdvisorCPUSetMems))
 	memoryadvisor.RegisterControlKnobHandler(memoryadvisor.ControlKnobKeyDropCache,
@@ -942,9 +964,65 @@ func (p *DynamicPolicy) GetTopologyAwareAllocatableResources(context.Context,
 		}
 	}
 
+	p.addReclaimedMemoryAllocatable(allocatableResources, numaNodes, p.reclaimConsumersForKCNR)
+
 	return &pluginapi.GetTopologyAwareAllocatableResourcesResponse{
 		AllocatableResources: allocatableResources,
 	}, nil
+}
+
+// addReclaimedMemoryAllocatable inserts a ReclaimedResourceMemory entry
+// into allocatableResources when ReclaimConsumersForKCNR is configured.
+// The reported value is (headroom * summed_percentage / 100) where
+// summed_percentage is the sum of GetReclaimedPercentage across every
+// configured consumer name, capped at 100 (unknown names contribute 0
+// and are logged by GetReclaimedPercentage).
+func (p *DynamicPolicy) addReclaimedMemoryAllocatable(
+	allocatableResources map[string]*pluginapi.AllocatableTopologyAwareResource,
+	numaNodes []int,
+	consumerNames []string,
+) {
+	if !p.enableReclaimedResourceAllocatableReporting {
+		return
+	}
+
+	if len(consumerNames) == 0 {
+		return
+	}
+
+	numaHeadroom := p.state.GetNUMAHeadroom()
+	numaHeadroomValues := make(map[int]float64, len(numaHeadroom))
+	for numaNode, headroom := range numaHeadroom {
+		numaHeadroomValues[numaNode] = float64(headroom)
+	}
+	reclaimedNUMAHeadroom := reclaim.GetReclaimedNUMAHeadroom(
+		numaHeadroomValues, p.dynamicConf.GetDynamicConfiguration(), consumerNames...)
+
+	topologyAwareList := make([]*pluginapi.TopologyAwareQuantity, 0, len(numaNodes))
+	for _, numaNode := range numaNodes {
+		topologyAwareList = append(topologyAwareList, &pluginapi.TopologyAwareQuantity{
+			ResourceValue: reclaimedNUMAHeadroom[numaNode],
+			Node:          uint64(numaNode),
+		})
+	}
+
+	// Aggregate only over the topology NUMAs the caller asked about, so the
+	// reported scalar matches the sum of the topology-aware list and does not
+	// fold in headroom from NUMAs outside the node's CPU topology.
+	var totalReclaimedHeadroom float64
+	for _, numaNode := range numaNodes {
+		totalReclaimedHeadroom += reclaimedNUMAHeadroom[numaNode]
+	}
+	aggregated := totalReclaimedHeadroom
+
+	allocatableResources[string(apiconsts.ReclaimedResourceMemory)] = &pluginapi.AllocatableTopologyAwareResource{
+		IsNodeResource:                       false,
+		IsScalarResource:                     true,
+		AggregatedAllocatableQuantity:        aggregated,
+		TopologyAwareAllocatableQuantityList: topologyAwareList,
+		AggregatedCapacityQuantity:           aggregated,
+		TopologyAwareCapacityQuantityList:    topologyAwareList,
+	}
 }
 
 // GetResourcePluginOptions returns options to be communicated with Resource Manager
