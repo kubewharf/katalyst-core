@@ -17,7 +17,8 @@ limitations under the License.
 package dynamicpolicy
 
 import (
-	cgroupcommon "github.com/kubewharf/katalyst-core/pkg/util/cgroup/common"
+	"os"
+
 	cgroupmgr "github.com/kubewharf/katalyst-core/pkg/util/cgroup/manager"
 	"github.com/kubewharf/katalyst-core/pkg/util/machine"
 )
@@ -30,7 +31,8 @@ type cgroupOps struct {
 	disableSwapMaxRecursive func(string) error
 	getEffectiveCPUSet      func(string) (machine.CPUSet, machine.CPUSet, error)
 	isCgroup2UnifiedMode    func() bool
-	applyMemory             func(string, *cgroupcommon.MemoryData) error
+	writeMemoryKnob         func(string, string, string) error
+	statMemoryCgroup        func(string) (os.FileInfo, error)
 }
 
 // defaultCgroupOps wires the cross-platform cgroupmgr functions. The
@@ -41,7 +43,8 @@ func defaultCgroupOps() *cgroupOps {
 		setSwapMaxRecursive:     cgroupmgr.SetSwapMaxWithAbsolutePathRecursive,
 		disableSwapMaxRecursive: cgroupmgr.DisableSwapMaxWithAbsolutePathRecursive,
 		getEffectiveCPUSet:      cgroupmgr.GetEffectiveCPUSetWithAbsolutePath,
-		applyMemory:             cgroupmgr.ApplyMemoryWithRelativePath,
+		writeMemoryKnob:         writeAdvisorMemoryKnob,
+		statMemoryCgroup:        statAdvisorMemoryCgroup,
 	}
 }
 

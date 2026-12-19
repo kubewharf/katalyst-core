@@ -1,6 +1,3 @@
-//go:build linux
-// +build linux
-
 /*
 Copyright 2026 The Katalyst Authors.
 
@@ -20,6 +17,7 @@ limitations under the License.
 package dynamicpolicy
 
 import (
+	"context"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -27,10 +25,10 @@ import (
 	"github.com/kubewharf/katalyst-core/pkg/agent/qrm-plugins/advisorsvc"
 	"github.com/kubewharf/katalyst-core/pkg/agent/qrm-plugins/memory/dynamicpolicy/memoryadvisor"
 	"github.com/kubewharf/katalyst-core/pkg/metrics"
-	cgroupcommon "github.com/kubewharf/katalyst-core/pkg/util/cgroup/common"
+	"github.com/kubewharf/katalyst-core/pkg/util/asyncworker"
 )
 
-func TestDynamicPolicy_handleAdvisorMemoryHigh(t *testing.T) {
+func TestDynamicPolicy_handleAdvisorMemoryLimits(t *testing.T) {
 	t.Parallel()
 
 	t.Run("invalid memory high value", func(t *testing.T) {
@@ -45,7 +43,7 @@ func TestDynamicPolicy_handleAdvisorMemoryHigh(t *testing.T) {
 			},
 		}
 
-		err := p.handleAdvisorMemoryHigh(nil, nil, nil, metrics.DummyMetrics{}, nil, "", "", calculationInfo, nil)
+		err := p.handleAdvisorMemoryLimits(nil, nil, nil, metrics.DummyMetrics{}, nil, "", "", calculationInfo, nil)
 		assert.Error(t, err)
 	})
 
@@ -56,7 +54,7 @@ func TestDynamicPolicy_handleAdvisorMemoryHigh(t *testing.T) {
 		p := &DynamicPolicy{}
 		p.cgroupOps = &cgroupOps{
 			isCgroup2UnifiedMode: func() bool { return false },
-			applyMemory: func(string, *cgroupcommon.MemoryData) error {
+			writeMemoryKnob: func(string, string, string) error {
 				applyCalled = true
 				return nil
 			},
@@ -70,7 +68,7 @@ func TestDynamicPolicy_handleAdvisorMemoryHigh(t *testing.T) {
 			},
 		}
 
-		err := p.handleAdvisorMemoryHigh(nil, nil, nil, metrics.DummyMetrics{}, nil, "", "", calculationInfo, nil)
+		err := p.handleAdvisorMemoryLimits(nil, nil, nil, metrics.DummyMetrics{}, nil, "", "", calculationInfo, nil)
 		assert.NoError(t, err)
 		assert.False(t, applyCalled)
 	})
@@ -91,7 +89,7 @@ func TestDynamicPolicy_handleAdvisorMemoryHigh(t *testing.T) {
 			},
 		}
 
-		err := p.handleAdvisorMemoryHigh(nil, nil, nil, metrics.DummyMetrics{}, nil, "", "", calculationInfo, nil)
+		err := p.handleAdvisorMemoryLimits(nil, nil, nil, metrics.DummyMetrics{}, nil, "", "", calculationInfo, nil)
 		assert.NoError(t, err)
 	})
 
@@ -99,15 +97,16 @@ func TestDynamicPolicy_handleAdvisorMemoryHigh(t *testing.T) {
 		t.Parallel()
 
 		var capturedCgroupPath string
-		var capturedMemoryData *cgroupcommon.MemoryData
+		var capturedValue string
 		applyMemoryCalled := false
 
 		p := &DynamicPolicy{}
 		p.cgroupOps = &cgroupOps{
 			isCgroup2UnifiedMode: func() bool { return true },
-			applyMemory: func(cgroupPath string, memoryData *cgroupcommon.MemoryData) error {
+			writeMemoryKnob: func(cgroupPath, file, value string) error {
 				capturedCgroupPath = cgroupPath
-				capturedMemoryData = memoryData
+				capturedValue = value
+				assert.Equal(t, "memory.high", file)
 				applyMemoryCalled = true
 				return nil
 			},
@@ -121,10 +120,15 @@ func TestDynamicPolicy_handleAdvisorMemoryHigh(t *testing.T) {
 			},
 		}
 
-		err := p.handleAdvisorMemoryHigh(nil, nil, nil, metrics.DummyMetrics{}, nil, "", "", calculationInfo, nil)
+		var queued *asyncworker.Work
+		p.addAsyncWorkFn = func(work *asyncworker.Work, _ asyncworker.DuplicateWorkPolicy) error { queued = work; return nil }
+		err := p.handleAdvisorMemoryLimits(nil, nil, nil, metrics.DummyMetrics{}, nil, "", "", calculationInfo, nil)
 		assert.NoError(t, err)
+		assert.False(t, applyMemoryCalled, "handler must not synchronously write")
+		assert.NotNil(t, queued)
+		assert.NoError(t, queued.Fn.(func(context.Context) error)(context.Background()))
 		assert.True(t, applyMemoryCalled)
 		assert.Equal(t, "/kubepods/besteffort", capturedCgroupPath)
-		assert.Equal(t, int64(228000000000), capturedMemoryData.HighInBytes)
+		assert.Equal(t, "228000000000", capturedValue)
 	})
 }

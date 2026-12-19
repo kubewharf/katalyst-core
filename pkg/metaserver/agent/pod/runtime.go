@@ -65,6 +65,14 @@ type runtimePodFetcherImpl struct {
 }
 
 func NewRuntimePodFetcher(baseConf *global.BaseConfiguration) (RuntimePodFetcher, error) {
+	fetcher, err := newRuntimePodFetcher(baseConf)
+	if err != nil {
+		return nil, err
+	}
+	return fetcher, nil
+}
+
+func newRuntimePodFetcher(baseConf *global.BaseConfiguration) (*runtimePodFetcherImpl, error) {
 	runtimeService, err := remote.NewRemoteRuntimeService(baseConf.RuntimeEndpoint, 2*time.Minute)
 	if err != nil {
 		return nil, fmt.Errorf("create remote runtime service failed %s", err)
@@ -165,6 +173,12 @@ func (r *runtimePodFetcherImpl) getKubeletContainers(allContainers bool) ([]*run
 		}
 	}
 
+	return r.listContainers(filter)
+}
+
+// listContainers lets local identity checks bypass sandbox enumeration without
+// exposing CRI filters to runtime cgroup handlers.
+func (r *runtimePodFetcherImpl) listContainers(filter *runtimeapi.ContainerFilter) ([]*runtimeapi.Container, error) {
 	containers, err := r.runtimeService.ListContainers(filter)
 	if err != nil {
 		klog.ErrorS(err, "ListContainers failed")
@@ -177,13 +191,14 @@ func (r *runtimePodFetcherImpl) getKubeletContainers(allContainers bool) ([]*run
 // GetContainerInfo returns the additional runtime info of a container based on container id
 func (r *runtimePodFetcherImpl) GetContainerInfo(containerId string) (map[string]string, error) {
 	containerStatus, err := r.runtimeService.ContainerStatus(containerId, true)
-	if containerStatus == nil || err != nil {
-		klog.ErrorS(err, "GetContainerStatus failed")
-		return nil, fmt.Errorf("get container status failed, err: %v", err)
+	if err != nil {
+		return nil, fmt.Errorf("get container status failed: %w", err)
+	}
+	if containerStatus == nil {
+		return nil, fmt.Errorf("container status is nil")
 	}
 
 	if containerStatus.Info == nil {
-		klog.ErrorS(err, "ContainerStatus has no info")
 		return nil, fmt.Errorf("containerStatus has no info")
 	}
 

@@ -72,16 +72,14 @@ import (
 const (
 	MemoryResourcePluginPolicyNameDynamic = string(apiconsts.ResourcePluginPolicyNameDynamic)
 
-	memoryPluginStateFileName                    = "memory_plugin_state"
-	memoryPluginAsyncWorkersName                 = "qrm_memory_plugin_async_workers"
-	memoryPluginAsyncWorkTopicDropCache          = "qrm_memory_plugin_drop_cache"
-	memoryPluginAsyncWorkTopicSetExtraCGMemLimit = "qrm_memory_plugin_set_extra_mem_limit"
-	memoryPluginAsyncWorkTopicMovePage           = "qrm_memory_plugin_move_page"
-	memoryPluginAsyncWorkTopicMemoryOffloading   = "qrm_memory_plugin_mem_offload"
-	memoryPluginAsyncWorkTopicDyingMemcgReclaim  = "qrm_memory_plugin_dying_memcg_reclaim"
+	memoryPluginStateFileName                   = "memory_plugin_state"
+	memoryPluginAsyncWorkersName                = "qrm_memory_plugin_async_workers"
+	memoryPluginAsyncWorkTopicDropCache         = "qrm_memory_plugin_drop_cache"
+	memoryPluginAsyncWorkTopicMovePage          = "qrm_memory_plugin_move_page"
+	memoryPluginAsyncWorkTopicMemoryOffloading  = "qrm_memory_plugin_mem_offload"
+	memoryPluginAsyncWorkTopicDyingMemcgReclaim = "qrm_memory_plugin_dying_memcg_reclaim"
 
-	dropCacheTimeoutSeconds          = 30
-	setExtraCGMemLimitTimeoutSeconds = 60
+	dropCacheTimeoutSeconds = 30
 )
 
 const (
@@ -151,6 +149,9 @@ type DynamicPolicy struct {
 	// asyncLimitedWorkersMap is workers map for plugin can define its own limit.
 	defaultAsyncLimitedWorkers *asyncworker.AsyncLimitedWorkers
 	asyncLimitedWorkersMap     map[string]*asyncworker.AsyncLimitedWorkers
+	advisorMemoryKnobsLock     sync.Mutex
+	advisorMemoryKnobs         map[string]*advisorMemoryKnobs
+	advisorMemoryKnobsStopCh   <-chan struct{}
 
 	enableSettingMemoryMigrate bool
 	enableSettingSockMem       bool
@@ -190,9 +191,8 @@ type DynamicPolicy struct {
 	// be replaced by tests via SetCgroupOpsForTest.
 	cgroupOps *cgroupOps
 
-	// addAsyncWorkFn enqueues a dying-memcg-reclaim async work. It defaults to
-	// p.defaultAsyncLimitedWorkers.AddWork; tests override it to capture the work
-	// without spawning real goroutines.
+	// addAsyncWorkFn is a test hook for capturing advisor work without starting workers.
+	// Production handlers select the topic-specific limited worker.
 	addAsyncWorkFn func(work *asyncworker.Work, policy asyncworker.DuplicateWorkPolicy) error
 }
 
@@ -294,7 +294,8 @@ func NewDynamicPolicy(agentCtx *agent.GenericContext, conf *config.Configuration
 	}
 
 	policyImplement.asyncLimitedWorkersMap = map[string]*asyncworker.AsyncLimitedWorkers{
-		memoryPluginAsyncWorkTopicMovePage: asyncworker.NewAsyncLimitedWorkers(memoryPluginAsyncWorkTopicMovePage, movePagesWorkLimit, wrappedEmitter),
+		memoryPluginAsyncWorkTopicMovePage:    asyncworker.NewAsyncLimitedWorkers(memoryPluginAsyncWorkTopicMovePage, movePagesWorkLimit, wrappedEmitter),
+		memoryPluginAsyncWorkTopicMemoryKnobs: asyncworker.NewAsyncLimitedWorkers(memoryPluginAsyncWorkTopicMemoryKnobs, defaultAsyncWorkLimit, wrappedEmitter),
 	}
 
 	if policyImplement.enableOOMPriority {
@@ -311,9 +312,8 @@ func NewDynamicPolicy(agentCtx *agent.GenericContext, conf *config.Configuration
 	}
 
 	memoryadvisor.RegisterControlKnobHandler(memoryadvisor.ControlKnobKeyMemoryLimitInBytes,
-		memoryadvisor.ControlKnobHandlerWithChecker(policyImplement.handleAdvisorMemoryLimitInBytes))
-	memoryadvisor.RegisterControlKnobHandler(memoryadvisor.ControlKnobKeyMemoryHigh,
-		memoryadvisor.ControlKnobHandlerWithChecker(policyImplement.handleAdvisorMemoryHigh))
+		memoryadvisor.ControlKnobHandlerWithChecker(policyImplement.handleAdvisorMemoryLimits),
+		memoryadvisor.ControlKnobKeyMemoryHigh)
 	memoryadvisor.RegisterControlKnobHandler(memoryadvisor.ControlKnobKeyCPUSetMems,
 		memoryadvisor.ControlKnobHandlerWithChecker(policyImplement.handleAdvisorCPUSetMems))
 	memoryadvisor.RegisterControlKnobHandler(memoryadvisor.ControlKnobKeyDropCache,
