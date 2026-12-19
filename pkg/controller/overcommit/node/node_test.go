@@ -20,12 +20,15 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/watch"
+	coretesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
 	cliflag "k8s.io/component-base/cli/flag"
 
@@ -342,9 +345,25 @@ func TestReconcile(t *testing.T) {
 				assert.NoError(t, err)
 			}
 
+			watchReady := make(chan struct{})
+			var watchOnce sync.Once
+			fakeInternalClient := controlCtx.Client.InternalClient.(coretesting.FakeClient)
+			fakeInternalClient.PrependWatchReactor("nodeovercommitconfigs", func(action coretesting.Action) (bool, watch.Interface, error) {
+				watcher, err := fakeInternalClient.Tracker().Watch(action.GetResource(), action.GetNamespace())
+				if err == nil {
+					watchOnce.Do(func() { close(watchReady) })
+				}
+				return true, watcher, err
+			})
 			controlCtx.StartInformer(nocController.ctx)
 			syncd := cache.WaitForCacheSync(nocController.ctx.Done(), nocController.syncedFunc...)
 			assert.True(t, syncd)
+			// The fake tracker does not replay events between its initial List and Watch.
+			select {
+			case <-watchReady:
+			case <-time.After(30 * time.Second):
+				t.Fatal("node overcommit config watch did not start")
+			}
 			assert.Equal(t, 5*time.Second, nocController.reconcilePeriod)
 			err = nocController.matcher.Reconcile()
 			assert.NoError(t, err)
@@ -383,7 +402,20 @@ func TestReconcile(t *testing.T) {
 				err = controlCtx.Client.InternalClient.OvercommitV1alpha1().NodeOvercommitConfigs().Delete(ctx, config, metav1.DeleteOptions{})
 				assert.NoError(t, err)
 			}
-			time.Sleep(6 * time.Second)
+			assert.Eventually(t, func() bool {
+				for nodeName, annotations := range tc.result {
+					node, err := nocController.nodeLister.Get(nodeName)
+					if err != nil {
+						return false
+					}
+					for key, value := range annotations {
+						if node.Annotations[key] != value {
+							return false
+						}
+					}
+				}
+				return true
+			}, 30*time.Second, 10*time.Millisecond, "reconciled annotations must reach the expected state")
 
 			for nodeName, annotations := range tc.result {
 				for k, v := range annotations {

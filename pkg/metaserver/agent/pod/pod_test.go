@@ -19,6 +19,7 @@ package pod
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"sync/atomic"
@@ -36,10 +37,19 @@ import (
 func Test_getCgroupRootPaths(t *testing.T) {
 	t.Parallel()
 
-	root := "/sys/fs/cgroup/cpu"
-	if common.CheckCgroup2UnifiedMode() {
-		root = "/sys/fs/cgroup"
+	const subprocessEnv = "KATALYST_TEST_GET_CGROUP_ROOT_PATHS_SUBPROCESS"
+	if os.Getenv(subprocessEnv) != "1" {
+		cmd := exec.Command(os.Args[0], "-test.run=^Test_getCgroupRootPaths$")
+		cmd.Env = append(os.Environ(), subprocessEnv+"=1")
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("subprocess failed: %v\n%s", err, output)
+		}
+		return
 	}
+
+	undo := common.SetCgroup2UnifiedModeOverride(false)
+	defer undo()
+	root := "/sys/fs/cgroup/cpu"
 	want := []string{
 		filepath.Join(root, "kubepods"),
 		filepath.Join(root, "kubepods/besteffort"),
