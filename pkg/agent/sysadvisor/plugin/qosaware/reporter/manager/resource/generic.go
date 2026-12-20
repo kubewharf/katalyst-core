@@ -26,7 +26,6 @@ import (
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/util/wait"
-	"k8s.io/klog/v2"
 
 	"github.com/kubewharf/katalyst-core/pkg/agent/sysadvisor/metacache"
 	hmadvisor "github.com/kubewharf/katalyst-core/pkg/agent/sysadvisor/plugin/qosaware/resource"
@@ -51,11 +50,19 @@ type NUMAResultApportioner func(
 	current map[int]resource.Quantity,
 ) (resource.Quantity, map[int]resource.Quantity, error)
 
+type SlidingWindowFactory func(general.SmoothWindowOpts) general.SmoothWindow
+
 type GenericHeadroomManagerOption func(*GenericHeadroomManager)
 
 func WithNUMAResultApportioner(apportioner NUMAResultApportioner) GenericHeadroomManagerOption {
 	return func(manager *GenericHeadroomManager) {
 		manager.numaResultApportioner = apportioner
+	}
+}
+
+func WithSlidingWindowFactory(factory SlidingWindowFactory) GenericHeadroomManagerOption {
+	return func(manager *GenericHeadroomManager) {
+		manager.windowFactory = factory
 	}
 }
 
@@ -91,6 +98,7 @@ type GenericHeadroomManager struct {
 	emitter                 metrics.MetricEmitter
 	useMilliValue           bool
 	slidingWindowOptions    GenericSlidingWindowOptions
+	windowFactory           SlidingWindowFactory
 	reportSlidingWindow     general.SmoothWindow
 	reportNUMASlidingWindow map[int]general.SmoothWindow
 
@@ -109,11 +117,6 @@ func NewGenericHeadroomManager(name v1.ResourceName, useMilliValue, reportMilliV
 	metaCache metacache.MetaCache,
 	opts ...GenericHeadroomManagerOption,
 ) *GenericHeadroomManager {
-	// Sliding window size and ttl are calculated by SlidingWindowTime and syncPeriod,
-	// the valid lifetime of all samples is twice the duration of the sliding window.
-	slidingWindowSize := int(slidingWindowOptions.SlidingWindowTime / syncPeriod)
-	slidingWindowTTL := slidingWindowOptions.SlidingWindowTime * 2
-
 	reportResultTransformer := func(quantity resource.Quantity) resource.Quantity {
 		if reportMilliValue {
 			return *resource.NewQuantity(quantity.MilliValue(), quantity.Format)
@@ -129,15 +132,6 @@ func NewGenericHeadroomManager(name v1.ResourceName, useMilliValue, reportMilliV
 		headroomAdvisor:         headroomAdvisor,
 		useMilliValue:           useMilliValue,
 		slidingWindowOptions:    slidingWindowOptions,
-		reportSlidingWindow: general.NewCappedSmoothWindow(
-			slidingWindowOptions.MinStep,
-			slidingWindowOptions.MaxStep,
-			general.NewAggregatorSmoothWindow(general.SmoothWindowOpts{
-				WindowSize: slidingWindowSize,
-				TTL:        slidingWindowTTL, UsedMillValue: useMilliValue, AggregateFunc: slidingWindowOptions.AggregateFunc,
-				AggregateArgs: slidingWindowOptions.AggregateArgs,
-			}),
-		),
 		reportNUMASlidingWindow: make(map[int]general.SmoothWindow),
 		emitter:                 emitter,
 		getReclaimOptions:       getReclaimOptions,
@@ -147,6 +141,7 @@ func NewGenericHeadroomManager(name v1.ResourceName, useMilliValue, reportMilliV
 	for _, opt := range opts {
 		opt(manager)
 	}
+	manager.reportSlidingWindow = manager.newSlidingWindow()
 	return manager
 }
 
@@ -214,17 +209,34 @@ func (m *GenericHeadroomManager) setLastReportResult(q resource.Quantity) {
 }
 
 func (m *GenericHeadroomManager) newSlidingWindow() general.SmoothWindow {
-	slidingWindowSize := int(m.slidingWindowOptions.SlidingWindowTime / m.syncPeriod)
-	slidingWindowTTL := m.slidingWindowOptions.SlidingWindowTime * 2
-	return general.NewCappedSmoothWindow(
-		m.slidingWindowOptions.MinStep,
-		m.slidingWindowOptions.MaxStep,
-		general.NewAggregatorSmoothWindow(general.SmoothWindowOpts{
-			WindowSize: slidingWindowSize,
-			TTL:        slidingWindowTTL, UsedMillValue: m.useMilliValue, AggregateFunc: m.slidingWindowOptions.AggregateFunc,
-			AggregateArgs: m.slidingWindowOptions.AggregateArgs,
-		}),
-	)
+	opts := general.SmoothWindowOpts{
+		WindowSize:    int(m.slidingWindowOptions.SlidingWindowTime / m.syncPeriod),
+		TTL:           m.slidingWindowOptions.SlidingWindowTime * 2,
+		UsedMillValue: m.useMilliValue,
+		AggregateFunc: m.slidingWindowOptions.AggregateFunc,
+		AggregateArgs: m.slidingWindowOptions.AggregateArgs,
+	}
+	if m.windowFactory != nil {
+		return m.windowFactory(opts)
+	}
+	return general.NewCappedSmoothWindow(m.slidingWindowOptions.MinStep, m.slidingWindowOptions.MaxStep, general.NewAggregatorSmoothWindow(opts))
+}
+
+func (m *GenericHeadroomManager) numaSlidingWindow(numaID int) general.SmoothWindow {
+	window, ok := m.reportNUMASlidingWindow[numaID]
+	if !ok {
+		window = m.newSlidingWindow()
+		m.reportNUMASlidingWindow[numaID] = window
+	}
+	return window
+}
+
+func (m *GenericHeadroomManager) advisorHeadroom() (resource.Quantity, map[int]resource.Quantity, error) {
+	subAdvisor, err := m.headroomAdvisor.GetSubAdvisor(types.QoSResourceName(m.resourceName))
+	if err != nil {
+		return resource.Quantity{}, nil, err
+	}
+	return subAdvisor.GetHeadroom()
 }
 
 func (m *GenericHeadroomManager) sync(_ context.Context) {
@@ -242,15 +254,9 @@ func (m *GenericHeadroomManager) sync(_ context.Context) {
 		return
 	}
 
-	subAdvisor, err := m.headroomAdvisor.GetSubAdvisor(types.QoSResourceName(m.resourceName))
+	originResultFromAdvisor, numaResult, err := m.advisorHeadroom()
 	if err != nil {
-		klog.Errorf("get SubAdvisor with resource %v failed: %v", m.resourceName, err)
-		return
-	}
-
-	originResultFromAdvisor, numaResult, err := subAdvisor.GetHeadroom()
-	if err != nil {
-		klog.Errorf("get origin result %s from headroomAdvisor failed: %v", m.resourceName, err)
+		general.ErrorS(err, "get advisor headroom", "resource", m.resourceName)
 		return
 	}
 
@@ -260,15 +266,9 @@ func (m *GenericHeadroomManager) sync(_ context.Context) {
 	numaResultReady := true
 	numaSum := 0.0
 	for numaID, ret := range numaResult {
-		numaWindow, ok := m.reportNUMASlidingWindow[numaID]
-		if !ok {
-			numaWindow = m.newSlidingWindow()
-			m.reportNUMASlidingWindow[numaID] = numaWindow
-		}
-
-		result := numaWindow.GetWindowedResources(ret)
+		result := m.numaSlidingWindow(numaID).GetWindowedResources(ret)
 		if result == nil {
-			klog.Infof("numa %d result if not ready", numaID)
+			general.Infof("numa %d result is not ready", numaID)
 			numaResultReady = false
 			continue
 		}
@@ -278,7 +278,7 @@ func (m *GenericHeadroomManager) sync(_ context.Context) {
 	}
 
 	if reportResult == nil || !numaResultReady {
-		klog.Infof("skip update reclaimed resource %s without enough valid sample: %v", m.resourceName, numaResultReady)
+		general.Infof("skip update reclaimed resource %s without enough valid sample: %v", m.resourceName, numaResultReady)
 		return
 	}
 
@@ -287,7 +287,7 @@ func (m *GenericHeadroomManager) sync(_ context.Context) {
 		reportResult = &reclaimOptions.MinReclaimedResourceForReport
 	}
 
-	klog.Infof("headroom manager for %s with originResultFromAdvisor: %s, reportResult: %s, "+
+	general.Infof("headroom manager for %s with originResultFromAdvisor: %s, reportResult: %s, "+
 		"reservedResourceForReport: %s", m.resourceName, originResultFromAdvisor.String(),
 		reportResult.String(), reclaimOptions.ReservedResourceForReport.String())
 
@@ -307,11 +307,11 @@ func (m *GenericHeadroomManager) sync(_ context.Context) {
 		apportionRequested = &requested
 		effective, apportioned, apportionErr := m.numaResultApportioner(requested.DeepCopy(), strategyInput)
 		if apportionErr != nil {
-			klog.Errorf("apportion numa result failed: %v", apportionErr)
+			general.ErrorS(apportionErr, "apportion numa result failed", "resource", m.resourceName)
 			return
 		}
 		if err := validateNUMAResult(requested, validationBaseline, effective, apportioned); err != nil {
-			klog.Errorf("validate apportioned numa result failed: %v", err)
+			general.ErrorS(err, "validate apportioned numa result failed", "resource", m.resourceName)
 			return
 		}
 		effective = effective.DeepCopy()
@@ -329,29 +329,40 @@ func (m *GenericHeadroomManager) sync(_ context.Context) {
 		}
 	}
 
+	m.publishHeadroom(*reportResult, allocations, apportionRequested)
+}
+
+// publishHeadroom updates the cache and the baseline used by report readers.
+// The caller holds the manager lock.
+func (m *GenericHeadroomManager) publishHeadroom(total resource.Quantity, allocations map[int]resource.Quantity, apportionRequested *resource.Quantity) bool {
 	headroomInfo := &types.HeadroomInfo{
-		TotalHeadroom: float64(reportResult.MilliValue()) / 1000,
+		TotalHeadroom: float64(total.MilliValue()) / 1000,
 		NUMAHeadroom:  make(map[int]float64, len(allocations)),
 	}
 	for numaID, quantity := range allocations {
 		headroomInfo.NUMAHeadroom[numaID] = float64(quantity.MilliValue()) / 1000
 	}
 
-	if err = m.metaCache.SetHeadroomEntries(string(m.resourceName), headroomInfo); err != nil {
-		klog.Errorf("set headroom entries failed: %v", err)
-		return
+	if err := m.metaCache.SetHeadroomEntries(string(m.resourceName), headroomInfo); err != nil {
+		general.ErrorS(err, "set headroom entries failed", "resource", m.resourceName)
+		return false
 	}
 
 	if apportionRequested != nil {
-		m.emitCPUApportionMetrics(*apportionRequested, *reportResult)
+		m.emitCPUApportionMetrics(*apportionRequested, total)
 	}
-	m.setLastReportResult(*reportResult)
-	m.lastNUMAReportResult = allocations
+	committed := make(map[int]resource.Quantity, len(allocations))
 	for numaID, quantity := range allocations {
+		committed[numaID] = quantity.DeepCopy()
+	}
+	m.setLastReportResult(total)
+	m.lastNUMAReportResult = committed
+	for numaID, quantity := range committed {
 		result := m.reportResultTransformer(quantity)
 		m.emitNUMAResourceToMetric(numaID, metricsNameHeadroomReportNUMAResult, result)
-		klog.V(4).Infof("%s headroom manager for NUMA: %d, headroom: %d", m.resourceName, numaID, result.Value())
+		general.InfofV(4, "%s headroom manager for NUMA: %d, headroom: %d", m.resourceName, numaID, result.Value())
 	}
+	return true
 }
 
 func validateNUMAResult(
