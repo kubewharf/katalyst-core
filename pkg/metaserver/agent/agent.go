@@ -41,6 +41,7 @@ import (
 	"github.com/kubewharf/katalyst-core/pkg/metrics"
 	"github.com/kubewharf/katalyst-core/pkg/util/cgroup/common"
 	"github.com/kubewharf/katalyst-core/pkg/util/machine"
+	"github.com/kubewharf/katalyst-core/pkg/util/reclaim"
 )
 
 // ObjectFetcher is used to get object information.
@@ -79,8 +80,13 @@ func NewMetaAgent(conf *config.Configuration, clientSet *client.GenericClientSet
 		return nil, err
 	}
 
-	// init cgroup paths
+	// init cgroup paths FIRST, before reclaim consumers boot, so any consumer
+	// construction/runtime that reads the k8s cgroup path list sees it populated.
 	common.InitKubernetesCGroupPath(common.CgroupType(conf.CgroupType), getAllAdditionalK8sCgroupPaths(conf, machineInfo))
+
+	if err = reclaim.SetupConsumers(conf, machineInfo); err != nil {
+		return nil, err
+	}
 
 	// init pod fetcher
 	podFetcher, err := pod.NewPodFetcher(conf.BaseConfiguration, conf.MetaServerConfiguration.PodConfiguration,
