@@ -149,10 +149,15 @@ func (w *podFetcherImpl) GetContainerID(podUID, containerName string) (string, e
 
 	pod := kubeletPodsCache[podUID]
 	if pod == nil {
-		return "", fmt.Errorf("pod of uid: %s isn't found", podUID)
+		return "", fmt.Errorf("%w: uid=%s", ErrPodNotFound, podUID)
 	}
 
-	return native.GetContainerID(pod, containerName)
+	containerID, err := native.GetContainerID(pod, containerName)
+	if err != nil {
+		return "", fmt.Errorf("%w: pod=%s container=%s: %v",
+			ErrContainerNotFound, podUID, containerName, err)
+	}
+	return containerID, nil
 }
 
 // startSyncKubeletPods starts the kubelet pod cache synchronization loop driven by
