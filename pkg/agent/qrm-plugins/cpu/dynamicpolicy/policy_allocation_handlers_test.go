@@ -4120,7 +4120,7 @@ func TestAdjustPoolsAndIsolatedEntriesUsesFrozenAttemptConfiguration(t *testing.
 		false,
 		p.state.GetRevision(),
 		defaultShareMaterializationNormal,
-		attemptConf,
+		attemptConf, false,
 	)
 	require.ErrorContains(t, err,
 		`insufficient capacity for owned pool "share-numa0" in numa 0: requested 6 cpus, allocated 4`)
@@ -7218,6 +7218,20 @@ func TestBuildDefaultShareEligibleCPUSetUsesFullTopologyAfterDNBMigration(t *tes
 		"old DNB NUMA must return to default-share eligibility after migration")
 	require.True(t, got.Intersection(numa1).IsEmpty(),
 		"new exclusive DNB NUMA must be excluded as a whole")
+}
+
+func TestMaterializeDefaultShareCPUSetFrozenResidualIgnoresLegacyQuantity(t *testing.T) {
+	t.Parallel()
+
+	got, err := materializeDefaultShareCPUSetForMode(
+		2,
+		machine.NewCPUSet(0, 1, 2, 3),
+		map[string]machine.CPUSet{commonstate.PoolNameReclaim: machine.NewCPUSet(0)},
+		nil,
+		defaultShareMaterializationFrozenResidual,
+	)
+	require.NoError(t, err)
+	require.True(t, got.Equals(machine.NewCPUSet(1, 2, 3)), "got=%s want=1-3", got)
 }
 
 func TestMaterializeDefaultShareCPUSetRejectsQuantityMismatch(t *testing.T) {
