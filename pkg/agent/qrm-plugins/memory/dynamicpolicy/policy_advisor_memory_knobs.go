@@ -33,12 +33,13 @@ import (
 	"github.com/kubewharf/katalyst-core/pkg/agent/qrm-plugins/util"
 	"github.com/kubewharf/katalyst-core/pkg/metrics"
 	"github.com/kubewharf/katalyst-core/pkg/util/asyncworker"
+	cgroupcommon "github.com/kubewharf/katalyst-core/pkg/util/cgroup/common"
 	"github.com/kubewharf/katalyst-core/pkg/util/general"
 )
 
 const memoryPluginAsyncWorkTopicMemoryKnobs = "qrm_memory_plugin_memory_knobs"
 
-var errAdvisorMemoryCgroupIdentityChanged = errors.New("memory cgroup identity changed")
+var errAdvisorMemoryCgroupIdentityChanged = cgroupcommon.ErrCgroupIdentityChanged
 
 func advisorMemoryKnobCancelled(err error) bool {
 	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
@@ -160,10 +161,7 @@ func (p *DynamicPolicy) queueAdvisorMemoryKnobs(rel string, values map[string]st
 }
 
 func (p *DynamicPolicy) applyAdvisorMemoryKnobs(ctx context.Context, stopCh <-chan struct{}, rel string, knobs *advisorMemoryKnobs, emitter metrics.MetricEmitter) error {
-	limitFile := "memory.limit_in_bytes"
-	if p.cgroupOps.isCgroup2UnifiedMode() {
-		limitFile = "memory.max"
-	}
+	limitFile := cgroupcommon.GetMemoryLimitFile(p.cgroupOps.isCgroup2UnifiedMode())
 	// Keep high before max, but a knob-specific failure does not revoke independent
 	// hard-limit advice. Continuation is fenced by cancellation and cgroup identity.
 	var knobErrors []error

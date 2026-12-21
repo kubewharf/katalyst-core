@@ -22,3 +22,7 @@ import "errors"
 // current cgroup version or build tag. Callers may use errors.Is to detect the
 // condition and decide whether to short-circuit or propagate.
 var ErrNotSupported = errors.New("operation not supported by this cgroup manager")
+
+// ErrCgroupIdentityChanged indicates that a cgroup directory was replaced while
+// an operation was in progress (for example, a different inode now occupies the path).
+var ErrCgroupIdentityChanged = errors.New("memory cgroup identity changed")

@@ -32,6 +32,10 @@ const (
 	CgroupTasksFileV1 = "tasks"
 	// CgroupTasksFileV2 thread id file for cgroupv2
 	CgroupTasksFileV2 = "cgroup.threads"
+	// CgroupMemoryLimitFileV1 memory hard-limit file for cgroupv1
+	CgroupMemoryLimitFileV1 = "memory.limit_in_bytes"
+	// CgroupMemoryLimitFileV2 memory hard-limit file for cgroupv2
+	CgroupMemoryLimitFileV2 = "memory.max"
 
 	CgroupSubsysCPUSet = "cpuset"
 	CgroupSubsysMemory = "memory"
@@ -265,4 +269,13 @@ type AbsoluteCgroupPathHandler struct {
 type RelativeCgroupPathHandler struct {
 	Name    string
 	Handler func(podUID, containerId string) (string, bool, error)
+}
+
+// GetMemoryLimitFile returns the cgroup memory hard-limit control file name
+// for cgroup v2 unified mode or legacy cgroup v1.
+func GetMemoryLimitFile(isCgroup2UnifiedMode bool) string {
+	if isCgroup2UnifiedMode {
+		return CgroupMemoryLimitFileV2
+	}
+	return CgroupMemoryLimitFileV1
 }

@@ -43,8 +43,8 @@ func defaultCgroupOps() *cgroupOps {
 		setSwapMaxRecursive:     cgroupmgr.SetSwapMaxWithAbsolutePathRecursive,
 		disableSwapMaxRecursive: cgroupmgr.DisableSwapMaxWithAbsolutePathRecursive,
 		getEffectiveCPUSet:      cgroupmgr.GetEffectiveCPUSetWithAbsolutePath,
-		writeMemoryKnob:         writeAdvisorMemoryKnob,
-		statMemoryCgroup:        statAdvisorMemoryCgroup,
+		writeMemoryKnob:         cgroupmgr.WriteMemoryKnobWithRelativePath,
+		statMemoryCgroup:        cgroupmgr.StatMemoryCgroupWithRelativePath,
 	}
 }
 

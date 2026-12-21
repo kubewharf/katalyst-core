@@ -174,3 +174,11 @@ func TestIsContainerCgroupFileExist(t *testing.T) {
 	_, err := IsContainerCgroupFileExist("cpuset", "fake-pod-uid", "fake-container-id", "nonexistentfile")
 	as.NotNil(err)
 }
+
+func TestGetMemoryLimitFile(t *testing.T) {
+	t.Parallel()
+
+	as := require.New(t)
+	as.Equal("memory.max", GetMemoryLimitFile(true))
+	as.Equal("memory.limit_in_bytes", GetMemoryLimitFile(false))
+}
