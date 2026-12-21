@@ -43,19 +43,65 @@ type MemoryControlKnobHandler func(
 	calculationInfo *advisorsvc.CalculationInfo,
 	podResourceEntries state.PodResourceEntries) error
 
+// ControlKnobHandlerResponseError marks failures that must also be returned by
+// the advisor response loop, rather than only logged at the entry boundary.
+type ControlKnobHandlerResponseError struct {
+	Err error
+}
+
+func (e *ControlKnobHandlerResponseError) Error() string { return e.Err.Error() }
+func (e *ControlKnobHandlerResponseError) Unwrap() error { return e.Err }
+
 var memoryControlKnobHandlers sync.Map
 
-func RegisterControlKnobHandler(name MemoryControlKnobName, handler MemoryControlKnobHandler) {
-	memoryControlKnobHandlers.Store(name, handler)
+// Aliases registered in one call share a handler identity and are dispatched
+// once per calculation entry. Separate registration calls remain independent.
+func RegisterControlKnobHandler(name MemoryControlKnobName, handler MemoryControlKnobHandler, aliases ...MemoryControlKnobName) {
+	memoryControlKnobHandlers.Store(name, &handler)
+	for _, alias := range aliases {
+		memoryControlKnobHandlers.Store(alias, &handler)
+	}
 }
 
 func GetRegisteredControlKnobHandlers() map[MemoryControlKnobName]MemoryControlKnobHandler {
 	res := make(map[MemoryControlKnobName]MemoryControlKnobHandler)
 	memoryControlKnobHandlers.Range(func(key, value interface{}) bool {
-		res[key.(MemoryControlKnobName)] = value.(MemoryControlKnobHandler)
+		res[key.(MemoryControlKnobName)] = *value.(*MemoryControlKnobHandler)
 		return true
 	})
 	return res
+}
+
+// ControlKnobHandlerDispatches is a registration snapshot for one response.
+type ControlKnobHandlerDispatches map[MemoryControlKnobName]*MemoryControlKnobHandler
+
+func GetRegisteredControlKnobHandlerDispatches() ControlKnobHandlerDispatches {
+	res := make(ControlKnobHandlerDispatches)
+	memoryControlKnobHandlers.Range(func(key, value interface{}) bool {
+		res[key.(MemoryControlKnobName)] = value.(*MemoryControlKnobHandler)
+		return true
+	})
+	return res
+}
+
+// ForValues selects each registered handler once, using an actual incoming key
+// as its representative. Deduplication never carries over to another entry.
+func (handlers ControlKnobHandlerDispatches) ForValues(values map[string]string) map[MemoryControlKnobName]MemoryControlKnobHandler {
+	selected := make(map[MemoryControlKnobName]MemoryControlKnobHandler)
+	seen := make(map[*MemoryControlKnobHandler]struct{})
+	for name := range values {
+		key := MemoryControlKnobName(name)
+		handler := handlers[key]
+		if handler == nil || *handler == nil {
+			continue
+		}
+		if _, ok := seen[handler]; ok {
+			continue
+		}
+		seen[handler] = struct{}{}
+		selected[key] = *handler
+	}
+	return selected
 }
 
 func ControlKnobHandlerWithChecker(handler MemoryControlKnobHandler) MemoryControlKnobHandler {

@@ -444,11 +444,7 @@ func SetExtraCGMemLimitWithTimeoutAndAbsCGPath(timeoutSecs int, absCgroupPath st
 		return fmt.Errorf("invalid memory limit nbytes: %d", nbytes)
 	}
 
-	cgroupFile := "memory.max"
-	if !common.CheckCgroup2UnifiedMode() {
-		// cgv1
-		cgroupFile = "memory.limit_in_bytes"
-	}
+	cgroupFile := common.GetMemoryLimitFile(common.CheckCgroup2UnifiedMode())
 
 	return setExtraCGMemLimitFile(absCgroupPath, timeoutSecs, nbytes, cgroupFile)
 }

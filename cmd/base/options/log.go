@@ -30,6 +30,8 @@ type LogsOptions struct {
 	LogBufferSize      int
 	LogFileMaxAge      int
 	LogFileMaxBackups  int
+
+	stderrThreshold *pflag.Flag
 }
 
 func NewLogsOptions() *LogsOptions {
@@ -41,6 +43,7 @@ func NewLogsOptions() *LogsOptions {
 
 // AddFlags adds flags  to the specified FlagSet.
 func (o *LogsOptions) AddFlags(fs *pflag.FlagSet) {
+	o.stderrThreshold = fs.Lookup("stderrthreshold")
 	fs.StringVar(&o.CustomLogDir, "custom_log_dir", o.CustomLogDir, "directory to store logs for custom logger")
 	fs.Var(&o.LogPackageLevel, "logs-package-level", "the default package level for logging")
 	fs.Uint64Var(&o.LogFileMaxSizeInMB, "log-file-max-size", o.LogFileMaxSizeInMB, "Max size of klog file in MB.")
@@ -50,6 +53,13 @@ func (o *LogsOptions) AddFlags(fs *pflag.FlagSet) {
 }
 
 func (o *LogsOptions) ApplyTo(c *generic.LogConfiguration) error {
+	// Normalize only the omitted native default before any logger or component
+	// starts. Explicit stderr routing remains subject to the logger's validation.
+	if o.CustomLogDir != "" && o.LogBufferSize > 0 && o.stderrThreshold != nil && !o.stderrThreshold.Changed {
+		if err := o.stderrThreshold.Value.Set("FATAL"); err != nil {
+			return err
+		}
+	}
 	general.SetDefaultLoggingPackage(o.LogPackageLevel)
 	general.SetLogFileMaxSize(o.LogFileMaxSizeInMB)
 	c.CustomLogDir = o.CustomLogDir

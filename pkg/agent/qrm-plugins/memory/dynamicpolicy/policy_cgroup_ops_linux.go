@@ -19,7 +19,9 @@ limitations under the License.
 
 package dynamicpolicy
 
-import "github.com/opencontainers/runc/libcontainer/cgroups"
+import (
+	"github.com/opencontainers/runc/libcontainer/cgroups"
+)
 
 func setDefaultIsUnified(ops *cgroupOps) {
 	ops.isCgroup2UnifiedMode = cgroups.IsCgroup2UnifiedMode
