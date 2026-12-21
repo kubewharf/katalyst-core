@@ -95,7 +95,7 @@ func TestReclaimBoundaryOverlapPublicationAcknowledgesPhysicalSize(t *testing.T)
 			LastPublished: published[scope], HasPublished: true, HasDescriptor: true,
 		}},
 	}
-	decision := guard.decideCeiling(scope, true, observed, readable, 2, 2)
+	decision := guard.decideCeiling(scope, true, observed, readable, members, 2, 2)
 	require.True(t, decision.acked)
 	require.Equal(t, 10, *decision.ceiling)
 }
@@ -106,7 +106,7 @@ func TestReclaimBoundaryDiagnosticsDescribeCommittedCycle(t *testing.T) {
 	cra, cache, _ := domainFixture(t)
 	ci := makeContainerInfo("bound", "default", "bound", "main", apiconsts.PodAnnotationQoSLevelSharedCores, "",
 		map[string]string{apiconsts.PodAnnotationMemoryEnhancementNumaBinding: apiconsts.PodAnnotationMemoryEnhancementNumaBindingEnable},
-		types.TopologyAwareAssignment{1: machine.NewCPUSet()}, 2)
+		types.TopologyAwareAssignment{1: machine.MustParse("25,73")}, 2)
 	ci.RampUp = true
 	require.NoError(t, cache.SetContainerInfo("bound", "main", ci))
 	emitter := newRecordingMetricEmitter()
@@ -130,7 +130,7 @@ func TestReclaimBoundaryDisabledPartitionDrainsRetainedScope(t *testing.T) {
 	cra, cache, assembler := domainFixture(t)
 	ci := makeContainerInfo("bound", "default", "bound", "main", apiconsts.PodAnnotationQoSLevelSharedCores, "",
 		map[string]string{apiconsts.PodAnnotationMemoryEnhancementNumaBinding: apiconsts.PodAnnotationMemoryEnhancementNumaBindingEnable},
-		types.TopologyAwareAssignment{1: machine.NewCPUSet()}, 2)
+		types.TopologyAwareAssignment{1: machine.MustParse("25,73")}, 2)
 	ci.RampUp = true
 	require.NoError(t, cache.SetContainerInfo("bound", "main", ci))
 	_, err := cra.update()

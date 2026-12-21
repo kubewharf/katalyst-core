@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	info "github.com/google/cadvisor/info/v1"
 	"github.com/stretchr/testify/require"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -33,7 +34,11 @@ import (
 	"github.com/kubewharf/katalyst-core/pkg/agent/sysadvisor/plugin/qosaware/resource/cpu/region"
 	"github.com/kubewharf/katalyst-core/pkg/agent/sysadvisor/types"
 	pkgconsts "github.com/kubewharf/katalyst-core/pkg/consts"
+	"github.com/kubewharf/katalyst-core/pkg/metaserver"
+	"github.com/kubewharf/katalyst-core/pkg/metaserver/agent"
+	metaservercnr "github.com/kubewharf/katalyst-core/pkg/metaserver/agent/cnr"
 	"github.com/kubewharf/katalyst-core/pkg/metaserver/agent/metric"
+	"github.com/kubewharf/katalyst-core/pkg/metaserver/agent/pod"
 	"github.com/kubewharf/katalyst-core/pkg/metrics"
 	metricspool "github.com/kubewharf/katalyst-core/pkg/metrics/metrics-pool"
 	"github.com/kubewharf/katalyst-core/pkg/util/machine"
@@ -57,7 +62,7 @@ func TestSharedOverlapHeadroom(t *testing.T) {
 		{name: "binding_util", binding: true, util: true, overlap: true, wantNUMAMilli: map[int]int64{0: 6750, 1: 6750}},
 		{name: "binding_default", binding: true, overlap: true, wantNUMAMilli: map[int]int64{0: 3000, 1: 3000}},
 		{name: "global_util", util: true, overlap: true, wantNUMAMilli: map[int]int64{0: 7000, 1: 6000}},
-		{name: "global_default", overlap: true, wantNUMAMilli: map[int]int64{0: 2000, 1: 2000}},
+		{name: "global_default", overlap: true, wantNUMAMilli: map[int]int64{0: 3000, 1: 2000}},
 		{name: "binding_nonoverlap", binding: true, util: true, wantNUMAMilli: map[int]int64{0: 12000, 1: 12000}},
 		{name: "global_nonoverlap", util: true, wantNUMAMilli: map[int]int64{0: 12000, 1: 12000}},
 		{name: "hard_partition", binding: true, util: true, overlap: true, hard: true, wantNUMAMilli: map[int]int64{0: 6750, 1: 6750}},
@@ -171,4 +176,84 @@ func TestSharedOverlapHeadroom(t *testing.T) {
 			require.Equal(t, masks, pool.TopologyAwareAssignments)
 		})
 	}
+}
+
+func TestSharedOverlapHeadroomIntegerSupplyPreservesRemainder(t *testing.T) {
+	t.Parallel()
+	conf := generateTestConfiguration(t, t.TempDir(), t.TempDir())
+	d := conf.GetDynamicConfiguration()
+	d.EnableReclaim = true
+	d.AllowSharedCoresOverlapReclaimedCores = true
+	d.CPUUtilBasedConfiguration.Enable = false
+
+	mf := metric.NewFakeMetricsFetcher(metrics.DummyMetrics{})
+	cache, err := metacache.NewMetaCacheImp(conf, metricspool.DummyMetricsEmitterPool{}, mf)
+	require.NoError(t, err)
+
+	cpuTopology, err := machine.GenerateDummyCPUTopology(16, 1, 8)
+	require.NoError(t, err)
+
+	masks := types.TopologyAwareAssignment{}
+	nodes := make([]info.Node, 0, 8)
+	zones := make([]*nodeapi.TopologyZone, 0, 8)
+	for i := 0; i < 8; i++ {
+		masks[i] = cpuTopology.CPUDetails.CPUsInNUMANodes(i)
+		nodes = append(nodes, info.Node{Id: i})
+		zones = append(zones, &nodeapi.TopologyZone{
+			Type: nodeapi.TopologyTypeNuma,
+			Name: string(rune('0' + i)),
+			Resources: nodeapi.Resources{
+				Allocatable: &v1.ResourceList{consts.ReclaimedResourceMilliCPU: resource.MustParse("10000")},
+			},
+		})
+	}
+	require.NoError(t, cache.SetPoolInfo(commonstate.PoolNameReclaim, &types.PoolInfo{
+		PoolName:                 commonstate.PoolNameReclaim,
+		TopologyAwareAssignments: masks,
+	}))
+	cnr := &nodeapi.CustomNodeResource{}
+	cnr.Status.TopologyZone = []*nodeapi.TopologyZone{{Type: nodeapi.TopologyTypeSocket, Name: "0", Children: zones}}
+	ms := &metaserver.MetaServer{
+		MetaAgent: &agent.MetaAgent{
+			KatalystMachineInfo: &machine.KatalystMachineInfo{
+				MachineInfo: &info.MachineInfo{
+					NumCores: 16,
+					Topology: nodes,
+				},
+				CPUTopology: cpuTopology,
+			},
+			CNRFetcher:     &metaservercnr.CNRFetcherStub{CNR: cnr},
+			PodFetcher:     &pod.PodFetcherStub{},
+			MetricsFetcher: mf,
+		},
+	}
+	regions := map[string]region.QoSRegion{
+		"region": region.NewQoSRegionBase("region", "share", "", configapi.QoSRegionTypeShare, conf, nil, false, false, cache, ms, metrics.DummyMetrics{}),
+	}
+	ha := NewHeadroomAssemblerCommon(conf, nil, &regions, nil, nil, nil, cache, ms, metrics.DummyMetrics{}).(*HeadroomAssemblerCommon)
+	ha.SetReclaimCgroupPaths([]string{"/global"}, map[int][]string{})
+	ha.existingRelativeCgroupPaths = func(p ...string) []string { return p }
+	store := mf.(*metric.FakeMetricsFetcher)
+	now := time.Now()
+	// 16 CPUs at usage 0.5625 => supply 16 * (1 - 0.5625) = 7.0 across 8 NUMAs.
+	for i := 0; i < 16; i++ {
+		store.SetCPUMetric(i, pkgconsts.MetricCPUUsageRatio, utilmetric.MetricData{Value: 0.5625, Time: &now})
+	}
+	store.SetCgroupMetric("/global", pkgconsts.MetricCPUUsageCgroup, utilmetric.MetricData{Value: 0, Time: &now})
+	store.SetCgroupMetric("/global", pkgconsts.MetricCPUQuotaCgroup, utilmetric.MetricData{Value: -1, Time: &now})
+	store.SetCgroupMetric("/global", pkgconsts.MetricCPUPeriodCgroup, utilmetric.MetricData{Value: 100000, Time: &now})
+
+	total, numa, err := ha.GetHeadroom(d)
+	require.NoError(t, err)
+	require.Equal(t, int64(7), total.Value())
+	ones := 0
+	for i := 0; i < 8; i++ {
+		q := numa[i]
+		v := q.Value()
+		require.True(t, v == 0 || v == 1, "NUMA %d got %d", i, v)
+		if v == 1 {
+			ones++
+		}
+	}
+	require.Equal(t, 7, ones)
 }

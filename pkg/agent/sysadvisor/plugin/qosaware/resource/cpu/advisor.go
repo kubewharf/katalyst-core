@@ -251,8 +251,9 @@ func (cra *cpuResourceAdvisor) update() (*types.CPUAdvice, error) {
 
 	metadataSnapshot := cra.snapshotRegionAssignments()
 	updateSucceeded := false
+	tentativeWritesStarted := false
 	defer func() {
-		if updateSucceeded {
+		if updateSucceeded || !tentativeWritesStarted {
 			return
 		}
 		cra.advisorUpdated = false
@@ -269,13 +270,13 @@ func (cra *cpuResourceAdvisor) update() (*types.CPUAdvice, error) {
 		metadataSnapshot.rampUpDomains.Len() > 0
 	result, cycle, err := cra.updateWithIsolationGuardian(
 		dynamicConf, hardEnabled, metadataSnapshot.steadyExclusiveNUMAs,
-		metadataSnapshot.rampUpDomains, true)
+		metadataSnapshot.rampUpDomains, true, &tentativeWritesStarted)
 	if err != nil {
 		if err == errIsolationSafetyCheckFailed {
 			klog.Warningf("[qosaware-cpu] failed to updateWithIsolationGuardian(true): %q", err)
 			result, cycle, err = cra.updateWithIsolationGuardian(
 				dynamicConf, hardEnabled, metadataSnapshot.steadyExclusiveNUMAs,
-				metadataSnapshot.rampUpDomains, false)
+				metadataSnapshot.rampUpDomains, false, &tentativeWritesStarted)
 		}
 		if err != nil {
 			return nil, err
@@ -603,9 +604,13 @@ func (cra *cpuResourceAdvisor) rampUpReclaimDomainsForContainer(ci *types.Contai
 	}
 
 	placement := make([]int, 0, len(ci.TopologyAwareAssignments))
-	for numaID := range ci.TopologyAwareAssignments {
+	for numaID, cset := range ci.TopologyAwareAssignments {
+		if numaID < 0 || cset.IsEmpty() {
+			continue
+		}
 		placement = append(placement, numaID)
 	}
+	sort.Ints(placement)
 
 	if len(placement) == 0 {
 		// The ramp-up allocation has not been materialized yet; fall back to the
@@ -656,6 +661,21 @@ func (cra *cpuResourceAdvisor) rampUpReclaimDomainsForContainer(ci *types.Contai
 	if topologyNUMAs.Len() > 0 && !topologyNUMAs.Has(numaID) {
 		return nil, fmt.Errorf("out-of-range ramp-up domain: %s/%s placed on NUMA %d",
 			ci.PodUID, ci.ContainerName, numaID)
+	}
+	if hint := ci.Annotations[cpuconsts.CPUStateAnnotationKeyNUMAHint]; hint != "" {
+		hintNUMAs, err := commonstate.ParseNUMAHint(hint)
+		if err != nil || hintNUMAs.IsEmpty() {
+			return nil, fmt.Errorf("invalid ramp-up NUMA hint %q for %s/%s: %v",
+				hint, ci.PodUID, ci.ContainerName, err)
+		}
+		if topologyNUMAs.Len() > 0 && !hintNUMAs.IsSubsetOf(machine.NewCPUSet(topologyNUMAs.List()...)) {
+			return nil, fmt.Errorf("ramp-up NUMA hint %q for %s/%s is not in topology",
+				hint, ci.PodUID, ci.ContainerName)
+		}
+		if !hintNUMAs.Contains(numaID) {
+			return nil, fmt.Errorf("ramp-up placement NUMA %d disagrees with NUMA hint %q for %s/%s",
+				numaID, hint, ci.PodUID, ci.ContainerName)
+		}
 	}
 	return sets.NewInt(numaID), nil
 }
@@ -709,6 +729,7 @@ func (cra *cpuResourceAdvisor) updateWithIsolationGuardian(dynamicConf *dynamic.
 	steadyExclusiveNUMAs sets.Int,
 	rampUpDomains sets.Int,
 	tryIsolation bool,
+	tentativeWritesStarted *bool,
 ) (
 	*types.InternalCPUCalculationResult,
 	reclaimPublicationCycle,
@@ -736,6 +757,9 @@ func (cra *cpuResourceAdvisor) updateWithIsolationGuardian(dynamicConf *dynamic.
 		klog.Errorf("[qosaware-cpu] update NUMA available resource failed: %v", err)
 		return nil, reclaimPublicationCycle{}, fmt.Errorf("failed to update NUMA available resource: %w", err)
 	}
+	if tentativeWritesStarted != nil {
+		*tentativeWritesStarted = true
+	}
 	isolationExists := cra.setIsolatedContainers(tryIsolation)
 
 	// assign containers to regions
@@ -745,7 +769,13 @@ func (cra *cpuResourceAdvisor) updateWithIsolationGuardian(dynamicConf *dynamic.
 	}
 
 	cra.gcRegionMap()
-	cycle := reclaimPublicationCycle{members: cra.scopeNUMAMapping(dynamicConf.DisableDedicatedCoresOverlapReclaimedCores, rampUpDomains), live: map[cputypes.ReclaimConstraintScope]bool{}}
+	// Only claim unclaimed real ramp-up NUMAs as separate scopes when hard
+	// partition actually publishes them; otherwise keep them in global backing.
+	var scopedRampUpDomains sets.Int
+	if hardActive {
+		scopedRampUpDomains = rampUpDomains
+	}
+	cycle := reclaimPublicationCycle{members: cra.scopeNUMAMapping(dynamicConf.DisableDedicatedCoresOverlapReclaimedCores, scopedRampUpDomains), live: map[cputypes.ReclaimConstraintScope]bool{}}
 	cra.updateAdvisorEssentials(cycle.members)
 	if err := cra.updateRampUpReclaimCPUSetCap(dynamicConf, hardActive, steadyExclusiveNUMAs, rampUpDomains); err != nil {
 		return nil, reclaimPublicationCycle{}, err
@@ -755,7 +785,7 @@ func (cra *cpuResourceAdvisor) updateWithIsolationGuardian(dynamicConf *dynamic.
 			cycle.live = cra.activeReclaimScopes(cycle.members, rampUpDomains)
 		}
 		observed, readable := cra.observedReclaimByScope(cycle.members)
-		cycle.constraint, cycle.ceilings, cycle.active, cycle.accounting = cra.reclaimConstraintGuard.constraint(cycle.live, observed, readable, cra.conf.CPUAdvisorConfiguration.MaxRampUpStep, cra.cpusPerCore())
+		cycle.constraint, cycle.ceilings, cycle.active, cycle.accounting = cra.reclaimConstraintGuard.constraint(cycle.live, observed, readable, cycle.members, cra.conf.CPUAdvisorConfiguration.MaxRampUpStep, cra.cpusPerCore())
 	} else {
 		cycle.constraint = cputypes.ReclaimConstraintNone
 	}
@@ -1281,7 +1311,9 @@ func (cra *cpuResourceAdvisor) emitReclaimScopeDiagnostics() {
 		// ack_stalled counter so canary can tell whether the ACK loop is stuck.
 		_ = cra.emitter.StoreInt64(metricReclaimScopeUnackedCycles, d.UnackedCycles, metrics.MetricTypeNameRaw, tags...)
 		_ = cra.emitter.StoreInt64(metricReclaimScopeAcked, d.Acked, metrics.MetricTypeNameRaw, tags...)
-		_ = cra.emitter.StoreInt64(metricReclaimScopeAckStalled, d.StallCycles, metrics.MetricTypeNameCount, tags...)
+		if d.StallDelta > 0 {
+			_ = cra.emitter.StoreInt64(metricReclaimScopeAckStalled, d.StallDelta, metrics.MetricTypeNameCount, tags...)
+		}
 		// The active phase is reported purely as a tag on a presence gauge
 		// (value always 1): encoding the same information both as a numeric
 		// code and as a tag would duplicate it and drift on renames.

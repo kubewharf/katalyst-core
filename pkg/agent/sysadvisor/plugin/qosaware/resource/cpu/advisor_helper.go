@@ -280,7 +280,6 @@ func (cra *cpuResourceAdvisor) updateRampUpReclaimCPUSetCap(
 		// NUMA keeps its steady reserve and must not inherit a foreign target.
 		for numaID := range resolved {
 			if activeRealNUMAs.Has(numaID) {
-				targets[numaID] = resolved[numaID]
 				scope := cputypes.NewNonExclusiveReclaimConstraintScope(numaID)
 				cap := 0
 				if cra.metaServer != nil && cra.metaServer.CPUDetails != nil {
@@ -288,6 +287,7 @@ func (cra *cpuResourceAdvisor) updateRampUpReclaimCPUSetCap(
 				}
 				steadyCap, _ := machine.CalculateAggregateRampUpTarget(cap, maxRatio, cpusPerCore)
 				snDesired := clampDescriptorDesired(resolved[numaID], steadyCap, cra.reservedForReclaim[numaID])
+				targets[numaID] = snDesired
 				domainTargets[scope] = types.ReclaimConstraintTarget{
 					Desired:     snDesired,
 					Floor:       cra.reservedForReclaim[numaID],

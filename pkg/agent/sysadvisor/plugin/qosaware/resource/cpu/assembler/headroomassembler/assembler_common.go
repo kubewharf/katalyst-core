@@ -203,18 +203,9 @@ func (ha *HeadroomAssemblerCommon) getHeadroomDefault(dynamicConfig *dynamic.Con
 
 		headroom := *resource.NewQuantity(int64(math.Ceil(reclaimMetrics.ReclaimedCoresSupply)), resource.DecimalSI)
 		requestedHeadroom += wholeCPUValue(headroom)
-		var allocations map[int]resource.Quantity
-		if dynamicConfig.AllowSharedCoresOverlapReclaimedCores {
-			// Divide supply evenly across NUMAs before truncating each component.
-			allocations = make(map[int]resource.Quantity, len(nonBindingNUMAs))
-			for _, numaID := range nonBindingNUMAs {
-				allocations[numaID] = *resource.NewQuantity(int64(reclaimMetrics.ReclaimedCoresSupply/float64(len(nonBindingNUMAs))), resource.DecimalSI)
-			}
-		} else {
-			allocations, err = ha.apportionNonBindingHeadroom(headroom, nonBindingNUMAs, reclaimPoolInfo)
-			if err != nil {
-				return resource.Quantity{}, nil, fmt.Errorf("apportion non-binding headroom failed: %v", err)
-			}
+		allocations, err := ha.apportionNonBindingHeadroom(headroom, nonBindingNUMAs, reclaimPoolInfo)
+		if err != nil {
+			return resource.Quantity{}, nil, fmt.Errorf("apportion non-binding headroom failed: %v", err)
 		}
 		for numaID, allocation := range allocations {
 			numaHeadroom[numaID] = allocation

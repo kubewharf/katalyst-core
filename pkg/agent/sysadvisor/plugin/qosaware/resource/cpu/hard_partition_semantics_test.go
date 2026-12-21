@@ -430,4 +430,60 @@ func TestRampUpReclaimDomainsForContainer(t *testing.T) {
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "out-of-range")
 	})
+
+	t.Run("empty cpuset placement keys are ignored", func(t *testing.T) {
+		t.Parallel()
+		annotations := map[string]string{
+			apiconsts.PodAnnotationMemoryEnhancementNumaBinding: apiconsts.PodAnnotationMemoryEnhancementNumaBindingEnable,
+			cpuconsts.CPUStateAnnotationKeyNUMAHint:             "1",
+		}
+		ci := &types.ContainerInfo{
+			PodUID:        "p8",
+			ContainerName: "c8",
+			QoSLevel:      apiconsts.PodAnnotationQoSLevelDedicatedCores,
+			Annotations:   annotations,
+			TopologyAwareAssignments: types.TopologyAwareAssignment{
+				0: machine.NewCPUSet(),
+			},
+		}
+		domains, err := cra.rampUpReclaimDomainsForContainer(ci)
+		require.NoError(t, err)
+		require.Equal(t, sets.NewInt(1), domains)
+	})
+
+	t.Run("single placement rejects disagreeing explicit hint", func(t *testing.T) {
+		t.Parallel()
+		annotations := map[string]string{
+			apiconsts.PodAnnotationMemoryEnhancementNumaBinding: apiconsts.PodAnnotationMemoryEnhancementNumaBindingEnable,
+			cpuconsts.CPUStateAnnotationKeyNUMAHint:             "1",
+		}
+		ci := &types.ContainerInfo{
+			PodUID:        "p9",
+			ContainerName: "c9",
+			QoSLevel:      apiconsts.PodAnnotationQoSLevelDedicatedCores,
+			Annotations:   annotations,
+			TopologyAwareAssignments: types.TopologyAwareAssignment{
+				0: machine.NewCPUSet(0),
+			},
+		}
+		_, err := cra.rampUpReclaimDomainsForContainer(ci)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "disagrees")
+	})
+
+	t.Run("single placement without hint is accepted", func(t *testing.T) {
+		t.Parallel()
+		ci := &types.ContainerInfo{
+			PodUID:        "p10",
+			ContainerName: "c10",
+			QoSLevel:      apiconsts.PodAnnotationQoSLevelDedicatedCores,
+			Annotations:   bindingEnable,
+			TopologyAwareAssignments: types.TopologyAwareAssignment{
+				0: machine.NewCPUSet(0),
+			},
+		}
+		domains, err := cra.rampUpReclaimDomainsForContainer(ci)
+		require.NoError(t, err)
+		require.Equal(t, sets.NewInt(0), domains)
+	})
 }

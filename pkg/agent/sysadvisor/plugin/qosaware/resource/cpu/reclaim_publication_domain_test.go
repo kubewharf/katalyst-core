@@ -47,7 +47,8 @@ func TestPublicationDomainContract(t *testing.T) {
 	require.NoError(t, cache.SetPoolInfo(commonstate.PoolNameReserve, &types.PoolInfo{PoolName: commonstate.PoolNameReserve, TopologyAwareAssignments: types.TopologyAwareAssignment{}}))
 	for n := 0; n < 2; n++ {
 		uid := string(rune('a' + n))
-		c := makeContainerInfo(uid, "default", uid, "main", consts.PodAnnotationQoSLevelSharedCores, "", map[string]string{consts.PodAnnotationMemoryEnhancementNumaBinding: consts.PodAnnotationMemoryEnhancementNumaBindingEnable}, map[int]machine.CPUSet{n: machine.NewCPUSet()}, 1)
+		cpuID := cra.metaServer.CPUDetails.CPUsInNUMANodes(n).ToSliceInt()[0]
+		c := makeContainerInfo(uid, "default", uid, "main", consts.PodAnnotationQoSLevelSharedCores, "", map[string]string{consts.PodAnnotationMemoryEnhancementNumaBinding: consts.PodAnnotationMemoryEnhancementNumaBindingEnable}, map[int]machine.CPUSet{n: machine.NewCPUSet(cpuID)}, 1)
 		c.RampUp = true
 		require.NoError(t, cache.SetContainerInfo(uid, "main", c))
 	}

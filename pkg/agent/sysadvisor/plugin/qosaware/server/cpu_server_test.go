@@ -1550,6 +1550,10 @@ func Test_cpuServer_assembleCgroupConfig_multiReclaim(t *testing.T) {
 	// serverGlobalRegistryMu and clean up on exit so we don't leak state.
 	serverGlobalRegistryMu.Lock()
 	defer serverGlobalRegistryMu.Unlock()
+	defer func() {
+		reclaim.UnregisterConsumer("test-multi-a")
+		reclaim.UnregisterConsumer("test-multi-b")
+	}()
 
 	cs := newTestCPUServer(t, &mockCPUResourceAdvisor{}, nil)
 	cpuTopology, err := machine.GenerateDummyCPUTopology(16, 2, 4)
@@ -1569,10 +1573,6 @@ func Test_cpuServer_assembleCgroupConfig_multiReclaim(t *testing.T) {
 	}
 	reg("test-multi-a", "/kubepods/besteffort")
 	reg("test-multi-b", "/kubesandbox")
-	t.Cleanup(func() {
-		reclaim.UnregisterConsumer("test-multi-a")
-		reclaim.UnregisterConsumer("test-multi-b")
-	})
 
 	provision := &types.InternalCPUCalculationResult{
 		PoolEntries: map[string]map[int]types.CPUResource{

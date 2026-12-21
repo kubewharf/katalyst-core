@@ -138,7 +138,9 @@ func (pa *ProvisionAssemblerCommon) applyDomainScopedLiveReclaimFloor(
 		return reclaimedCoresSize
 	}
 	numaCap := 0
-	if pa.metaServer != nil && pa.metaServer.CPUDetails != nil {
+	if allocatable, hasAllocatable := ctx.NUMAAvailable[numaID]; hasAllocatable {
+		numaCap = allocatable
+	} else if pa.metaServer != nil && pa.metaServer.CPUDetails != nil {
 		numaCap = pa.metaServer.CPUDetails.CPUsInNUMANodes(numaID).Size()
 	}
 	totalAllocated := general.SumUpMapValues(shareAndIsolateDedicatedPoolSizes)

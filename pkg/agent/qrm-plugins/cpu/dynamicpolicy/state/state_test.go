@@ -3325,9 +3325,13 @@ func TestStateWriteGateRejectsMutationAndRevisionAdvances(t *testing.T) {
 	// Mutation is rejected before changing memory.
 	require.ErrorIs(t, s.SetMachineState(NUMANodeMap{0: {DefaultCPUSet: machine.NewCPUSet(0)}}), rejectErr)
 	require.ErrorIs(t, s.Delete("u1", "c1"), rejectErr)
-	// Rejected write did not change state.
+	require.ErrorIs(t, s.SetNUMAHeadroom(map[int]float64{0: 3}), rejectErr)
+	require.ErrorIs(t, s.CommitAdvisorStateIfRevision(1, PodEntries{}, NUMANodeMap{}, true, true, false), rejectErr)
+	// Rejected write did not change state or revision.
 	assert.Len(t, s.podEntries["u1"], 1)
 	assert.Equal(t, GetDefaultMachineState(cpuTopology), s.machineState)
+	assert.Empty(t, s.numaHeadroom)
+	assert.Equal(t, uint64(1), s.revision)
 
 	// Gate off; an ordinary mutation now advances revision past the snapshot.
 	s.SetWritePermit(nil)

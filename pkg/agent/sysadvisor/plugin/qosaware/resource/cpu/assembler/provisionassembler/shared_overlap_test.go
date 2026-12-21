@@ -30,7 +30,6 @@ import (
 	"github.com/kubewharf/katalyst-core/pkg/agent/sysadvisor/types"
 	"github.com/kubewharf/katalyst-core/pkg/agent/utilcomponent/featuregatenegotiation/finders"
 	"github.com/kubewharf/katalyst-core/pkg/agent/utilcomponent/featuregatenegotiation/finders/feature_cpu"
-	"github.com/kubewharf/katalyst-core/pkg/metrics"
 	"github.com/kubewharf/katalyst-core/pkg/util/machine"
 )
 
@@ -84,7 +83,8 @@ func TestSharedOverlapProvision(t *testing.T) {
 				nonBinding = machine.NewCPUSet(0)
 			}
 			ms := newTestMetaServer(map[int]int{0: 24}, 2)
-			a := NewProvisionAssemblerCommon(conf, nil, reader, ms, metrics.DummyMetrics{})
+			emitter := newRecordingInt64Emitter()
+			a := NewProvisionAssemblerCommon(conf, nil, reader, ms, emitter)
 			result, err := a.AssembleProvision(ProvisionContext{ReclaimConstraint: constraint, DynamicConfiguration: d, Snapshot: Snapshot{RegionMap: regions, AllowSharedCoresOverlapReclaimedCores: true, NUMAAvailable: map[int]int{0: 24}, ReservedForReclaim: map[int]int{0: 4}, NonBindingNumas: nonBinding}})
 			require.NoError(t, err)
 			reclaim := result.PoolEntries[commonstate.PoolNameReclaim][tc.scope]
@@ -92,6 +92,10 @@ func TestSharedOverlapProvision(t *testing.T) {
 			require.Equal(t, tc.wantSize, reclaim.Size+overlap)
 			require.Equal(t, tc.wantQuota, reclaim.Quota)
 			require.Equal(t, 24, result.PoolEntries[commonstate.PoolNameShare][tc.scope].Size)
+			if tc.scope == 0 && tc.quota && tc.wantSize == 24 && tc.wantQuota == 8 {
+				_, violated := emitter.values[metricReclaimInvariantViolationTotal]
+				require.False(t, violated, "quota=8 with 24 overlap CPUs must not emit quota_gt_size")
+			}
 		})
 	}
 }

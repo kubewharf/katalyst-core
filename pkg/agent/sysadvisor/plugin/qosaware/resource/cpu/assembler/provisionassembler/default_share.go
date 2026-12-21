@@ -37,11 +37,14 @@ type defaultShareNUMABudget struct {
 	// UnpinnedAllocatableSize is numaAvailable[numaID] - pinnedCPUSizeInNUMA;
 	// numaAvailable already excludes reserve and forbidden/system pools.
 	UnpinnedAllocatableSize int
-	// FinalUnpinnedReclaimSize is the post-clamp reclaim quantity that lives in
-	// the unpinned eligibility domain of this NUMA. It is diagnostics-only for
-	// the published upper bound because QRM's reclaim CPUSet snapshot may lag or
-	// lead this quantity view.
+	// FinalUnpinnedReclaimSize is the post-clamp reclaim quantity attributed to
+	// this bucket. It is diagnostics-only for the published upper bound because
+	// QRM's reclaim CPUSet snapshot may lag or lead this quantity view.
 	FinalUnpinnedReclaimSize int
+	// ReclaimablePinnedSize is the unused CPU capacity from reclaimable pinned
+	// resource packages in this bucket that may back reclaim without being
+	// charged against UnpinnedAllocatableSize.
+	ReclaimablePinnedSize int
 	// Exclusive marks a NUMA that is owned by a NUMA-exclusive region; such a
 	// NUMA contributes zero default share capacity and its nested
 	// reclaim/pinned/dedicated quantities are not deducted again.
@@ -74,9 +77,9 @@ func calculateDefaultShareTargetSize(budgetByNUMA map[int]defaultShareNUMABudget
 		if budget.Exclusive {
 			continue
 		}
-		if budget.FinalUnpinnedReclaimSize > budget.UnpinnedAllocatableSize {
-			return 0, fmt.Errorf("default share reclaim exceeds unpinned allocatable in numa %d: unpinned=%d reclaim=%d",
-				numaID, budget.UnpinnedAllocatableSize, budget.FinalUnpinnedReclaimSize)
+		if budget.FinalUnpinnedReclaimSize > budget.UnpinnedAllocatableSize+budget.ReclaimablePinnedSize {
+			return 0, fmt.Errorf("default share reclaim exceeds unpinned allocatable in numa %d: unpinned=%d reclaimablePinned=%d reclaim=%d",
+				numaID, budget.UnpinnedAllocatableSize, budget.ReclaimablePinnedSize, budget.FinalUnpinnedReclaimSize)
 		}
 		target += budget.UnpinnedAllocatableSize
 	}
@@ -215,6 +218,14 @@ func (pa *ProvisionAssemblerCommon) buildDefaultShareBudget(
 	numaAvailable := ctx.NUMAAvailable
 	nonBinding := ctx.NonBindingNumas
 	cfg := pa.metaReader.GetResourcePackageConfig()
+	disableReclaimSelectorStr := ""
+	if ctx.DynamicConfiguration != nil {
+		disableReclaimSelectorStr = ctx.DynamicConfiguration.DisableReclaimPinnedCPUSetResourcePackageSelector
+	}
+	disableReclaimSelector, err := general.ParseSelector(disableReclaimSelectorStr)
+	if err != nil {
+		return nil, summary, err
+	}
 
 	// dedicated pool entries are keyed by pod uid; collect the dedicated topology
 	// (exclusive NUMAs and the per-pod owner pool name) up front so the
@@ -236,16 +247,27 @@ func (pa *ProvisionAssemblerCommon) buildDefaultShareBudget(
 	// seed per-NUMA allocatable budgets.
 	budgetByNUMA := make(map[int]defaultShareNUMABudget)
 	pinnedCPUSizeByPackageByBucket := make(map[int]map[string]int)
+	reclaimablePinnedByPackageByBucket := make(map[int]map[string]int)
 	combined := defaultShareNUMABudget{}
 	hasCombined := false
 	for numaID := range numaAvailable {
 		pinnedCPUSizeByPackage := pa.getPinnedCPUSizeByPackage(machine.NewCPUSet(numaID), cfg)
+		nonReclaimablePackages := sets.NewString()
+		if pkgMap, ok := cfg[numaID]; ok {
+			nonReclaimablePackages = resourcepackage.GetMatchedPackages(pkgMap, disableReclaimSelector)
+		}
 		bucket := effectiveBucket(numaID)
 		if pinnedCPUSizeByPackageByBucket[bucket] == nil {
 			pinnedCPUSizeByPackageByBucket[bucket] = make(map[string]int)
 		}
+		if reclaimablePinnedByPackageByBucket[bucket] == nil {
+			reclaimablePinnedByPackageByBucket[bucket] = make(map[string]int)
+		}
 		for pkgName, size := range pinnedCPUSizeByPackage {
 			pinnedCPUSizeByPackageByBucket[bucket][pkgName] += size
+			if !nonReclaimablePackages.Has(pkgName) {
+				reclaimablePinnedByPackageByBucket[bucket][pkgName] += size
+			}
 		}
 		pinned := general.SumUpMapValues(pinnedCPUSizeByPackage)
 		alloc := numaAvailable[numaID] - pinned
@@ -319,6 +341,9 @@ func (pa *ProvisionAssemblerCommon) buildDefaultShareBudget(
 			fixedSize := res.Size
 			if pkgName != "" {
 				pinnedSizeInBucket := pinnedCPUSizeByPackageByBucket[bucket][pkgName]
+				if rem, ok := reclaimablePinnedByPackageByBucket[bucket][pkgName]; ok {
+					reclaimablePinnedByPackageByBucket[bucket][pkgName] = general.Max(rem-res.Size, 0)
+				}
 				if isDedicated {
 					fixedSize = general.Max(res.Size-pinnedSizeInBucket, 0)
 					if fixedSize == 0 {
@@ -368,6 +393,7 @@ func (pa *ProvisionAssemblerCommon) buildDefaultShareBudget(
 	// producing an incorrect default share target.
 	if hasCombined {
 		combined.FinalUnpinnedReclaimSize = reclaimByBucket[commonstate.FakedNUMAID]
+		combined.ReclaimablePinnedSize = general.SumUpMapValues(reclaimablePinnedByPackageByBucket[commonstate.FakedNUMAID])
 		budgetByNUMA[commonstate.FakedNUMAID] = combined
 	}
 	// fill reclaim into the binding real-NUMA budgets. Fixed pool quantities
@@ -377,6 +403,7 @@ func (pa *ProvisionAssemblerCommon) buildDefaultShareBudget(
 			continue
 		}
 		budget.FinalUnpinnedReclaimSize = reclaimByBucket[numaID]
+		budget.ReclaimablePinnedSize = general.SumUpMapValues(reclaimablePinnedByPackageByBucket[numaID])
 		budgetByNUMA[numaID] = budget
 	}
 

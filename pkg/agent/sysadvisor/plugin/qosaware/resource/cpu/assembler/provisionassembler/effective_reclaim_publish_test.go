@@ -663,3 +663,76 @@ func TestEmptyRegionHardCapClampsToCeilingAndRecordsTarget(t *testing.T) {
 	require.Equal(t, 3, *rec.Ceiling, "ceiling is the rate-limited bound decided this cycle")
 	require.Equal(t, []int{0}, rec.MemberNUMAs, "member NUMAs is the scope's backing NUMA set")
 }
+
+func TestEmptyRegionHardCapHonorsSteadyCapOnFirstActivation(t *testing.T) {
+	t.Parallel()
+
+	conf, err := options.NewOptions().Config()
+	require.NoError(t, err)
+	conf.GetDynamicConfiguration().EnableReclaim = true
+	conf.GetDynamicConfiguration().EnableRampUpReclaimHardPartition = true
+	conf.GetDynamicConfiguration().ReclaimedCPUMaxRatio = 0.25
+
+	regionMap := map[string]region.QoSRegion{}
+	numaAvailable := map[int]int{0: 48}
+	metaReader := metacache.NewDummyMetaCacheImp()
+	require.NoError(t, metaReader.SetResourcePackageConfig(types.ResourcePackageConfig{}))
+	metaServer := nonExclusiveTestMetaServer(numaAvailable, 2)
+	pa := NewProvisionAssemblerCommon(conf, nil, metaReader, metaServer, metrics.DummyMetrics{}).(*ProvisionAssemblerCommon)
+
+	scope := NewNonExclusiveReclaimConstraintScope(0)
+	fx := &provisionTestFixture{
+		ProvisionAssemblerCommon: pa,
+		conf:                     conf,
+		dynamicConf:              conf.GetDynamicConfiguration(),
+		regionMap:                regionMap,
+		reservedForReclaim:       map[int]int{0: 2},
+		rampUpReclaimCPUSetCap:   map[int]int{0: 24},
+		numaAvailable:            numaAvailable,
+		nonBindingNumas:          machine.NewCPUSet(),
+		disableDedicated:         true,
+		RampUpDomains:            []int{0},
+		ReclaimConstraint:        cputypes.ReclaimConstraintReservedFloor,
+		ReclaimActiveScopes:      map[ReclaimConstraintScope]bool{scope: true},
+		ReclaimCeilings:          map[ReclaimConstraintScope]*int{},
+		ReclaimDomainTargets: map[ReclaimConstraintScope]types.ReclaimConstraintTarget{
+			scope: {Desired: 12, Floor: 2, SteadyCap: 12, MemberNUMAs: []int{0}},
+		},
+	}
+
+	result := &types.InternalCPUCalculationResult{
+		PoolEntries:                 map[string]map[int]types.CPUResource{},
+		PoolOverlapInfo:             map[string]map[int]map[string]int{},
+		PoolOverlapPodContainerInfo: map[string]map[int]map[string]map[string]int{},
+	}
+	require.NoError(t, pa.assembleWithoutNUMAExclusivePool(fx.ctx(), NewRegionMapHelper(regionMap), 0, result))
+	require.Equal(t, 12, result.PoolEntries[commonstate.PoolNameReclaim][0].Size)
+	require.Equal(t, 12, result.ReclaimConstraintTargets[string(scope)].SteadyCap)
+}
+
+func TestLiveReclaimFloorUsesAllocatableCapacity(t *testing.T) {
+	t.Parallel()
+
+	conf, err := options.NewOptions().Config()
+	require.NoError(t, err)
+	metaReader := metacache.NewDummyMetaCacheImp()
+	metaServer := nonExclusiveTestMetaServer(map[int]int{0: 24}, 2)
+	pa := NewProvisionAssemblerCommon(conf, nil, metaReader, metaServer, metrics.DummyMetrics{}).(*ProvisionAssemblerCommon)
+
+	ctx := ProvisionContext{
+		DynamicConfiguration: conf.GetDynamicConfiguration(),
+		LiveReclaimByNUMA:    map[int]int{0: 8},
+		Snapshot: Snapshot{
+			NUMAAvailable: map[int]int{0: 20},
+			RampUpDomains: []int{0},
+		},
+	}
+
+	// Share target 12 + live reclaim 8 == allocatable 20 -> preserved.
+	got := pa.applyDomainScopedLiveReclaimFloor(ctx, 0, 4, map[string]int{"share": 12})
+	require.Equal(t, 8, got)
+
+	// Share target 16 + live reclaim 8 == 24 > allocatable 20 (even though raw topo is 24) -> skipped.
+	got = pa.applyDomainScopedLiveReclaimFloor(ctx, 0, 4, map[string]int{"share": 16})
+	require.Equal(t, 4, got)
+}

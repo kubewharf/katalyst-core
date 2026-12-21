@@ -179,6 +179,9 @@ func (s *cpuPluginState) SetNUMAHeadroom(numaHeadroom map[int]float64) error {
 	s.Lock()
 	defer s.Unlock()
 
+	if err := s.permitWrite("SetNUMAHeadroom", nil); err != nil {
+		return err
+	}
 	s.numaHeadroom = general.DeepCopyIntToFloat64Map(numaHeadroom)
 	klog.InfoS("[cpu_plugin] Updated cpu plugin numa headroom", "numaHeadroom", numaHeadroom)
 	return nil
@@ -314,6 +317,13 @@ func (s *cpuPluginState) CommitAdvisorStateIfRevision(
 	}
 	if s.revision == math.MaxUint64 {
 		return fmt.Errorf("%w: current=%d", ErrStateRevisionOverflow, s.revision)
+	}
+	var permit *WritePermit
+	if len(permits) > 0 {
+		permit = permits[0]
+	}
+	if err := s.permitWrite("CommitAdvisorStateIfRevision", permit); err != nil {
+		return err
 	}
 
 	s.podEntries = podEntries.Clone()

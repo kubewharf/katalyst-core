@@ -2410,7 +2410,13 @@ func TestCPUAdvisorRampUpDomainsCrossDomain8NUMAs(t *testing.T) {
 		t.Parallel()
 		cra, _ := newFixture(t, map[int]int{})
 
-		assemble(t, cra)
+		result := assemble(t, cra)
+		reclaim := result.PoolEntries[commonstate.PoolNameReclaim]
+		require.Contains(t, reclaim, commonstate.FakedNUMAID, "no-ramp-up must publish global reclaim entry")
+		require.Greater(t, reclaim[commonstate.FakedNUMAID].Size, 0)
+		for numa := range reclaim {
+			require.Equal(t, commonstate.FakedNUMAID, numa, "no-ramp-up must not emit unexpected real-NUMA reclaim entry")
+		}
 	})
 }
 
@@ -2524,4 +2530,66 @@ func TestUpdateRampUpReclaimCPUSetCapGlobalAndPartitionCoexist(t *testing.T) {
 		globalTotal += size
 	}
 	require.Equal(t, 24, globalTotal, "non-binding NUMAs still sum to the global aggregate target")
+}
+
+func TestAdvisorUpdatePreflightFailurePreservesCommittedState(t *testing.T) {
+	t.Parallel()
+
+	conf := generateTestConfiguration(t, t.TempDir(), t.TempDir())
+	mf := metric.NewFakeMetricsFetcher(metrics.DummyMetrics{}).(*metric.FakeMetricsFetcher)
+	advisor, metaCache := newTestCPUResourceAdvisor(t, nil, conf, mf, nil)
+
+	// Do NOT populate reserve pool so update() fails during preflight before
+	// modifying region assignments.
+	require.NoError(t, metaCache.SetPoolInfo(commonstate.PoolNameShare, &types.PoolInfo{
+		PoolName:    commonstate.PoolNameShare,
+		RegionNames: sets.NewString("committed-share-region"),
+	}))
+	committedConf := conf.GetDynamicConfiguration()
+	advisor.lastCommittedConf = committedConf
+	advisor.advisorUpdated = true
+	advisor.regionMap = map[string]region.QoSRegion{"existing": nil}
+
+	_, err := advisor.update()
+	require.Error(t, err)
+	require.True(t, advisor.advisorUpdated, "preflight failure must preserve advisorUpdated")
+	require.Contains(t, advisor.regionMap, "existing", "preflight failure must preserve committed regionMap")
+	require.Same(t, committedConf, advisor.lastCommittedConf)
+}
+
+func TestAdvisorOwnerlessRampUpStaysInGlobalBackingWhenHardOff(t *testing.T) {
+	t.Parallel()
+
+	conf := generateTestConfiguration(t, t.TempDir(), t.TempDir())
+	dynConf := conf.GetDynamicConfiguration()
+	dynConf.EnableReclaim = true
+	dynConf.EnableRampUpReclaimHardPartition = false
+	mf := metric.NewFakeMetricsFetcher(metrics.DummyMetrics{}).(*metric.FakeMetricsFetcher)
+	advisor, metaCache := newTestCPUResourceAdvisor(t, nil, conf, mf, nil)
+	advisor.metaServer = new8NUMAMetaServer()
+
+	require.NoError(t, metaCache.SetPoolInfo(commonstate.PoolNameReserve, &types.PoolInfo{
+		PoolName: commonstate.PoolNameReserve,
+		TopologyAwareAssignments: map[int]machine.CPUSet{
+			0: machine.NewCPUSet(0),
+			1: machine.NewCPUSet(8),
+		},
+	}))
+	require.NoError(t, metaCache.SetContainerInfo("rampup-snb", "main", &types.ContainerInfo{
+		PodUID:        "rampup-snb",
+		ContainerName: "main",
+		QoSLevel:      consts.PodAnnotationQoSLevelSharedCores,
+		RampUp:        true,
+		Annotations: map[string]string{
+			consts.PodAnnotationMemoryEnhancementNumaBinding: consts.PodAnnotationMemoryEnhancementNumaBindingEnable,
+		},
+		TopologyAwareAssignments: types.TopologyAwareAssignment{
+			1: machine.NewCPUSet(9),
+		},
+	}))
+
+	_, err := advisor.update()
+	require.NoError(t, err)
+	require.True(t, advisor.nonBindingNumas.Contains(1),
+		"NUMA 1 must stay in global backing when hard partition is disabled")
 }

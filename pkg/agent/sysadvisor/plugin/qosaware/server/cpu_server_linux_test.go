@@ -54,10 +54,11 @@ func TestCPUServerUpdate(t *testing.T) {
 	defaultCgroupConfig := string(tmp)
 
 	type testCase struct {
-		name      string
-		provision types.InternalCPUCalculationResult
-		infos     []*ContainerInfo
-		wantRes   *cpuadvisor.ListAndWatchResponse
+		name               string
+		provision          types.InternalCPUCalculationResult
+		allowSharedOverlap bool
+		infos              []*ContainerInfo
+		wantRes            *cpuadvisor.ListAndWatchResponse
 	}
 
 	tests := []testCase{
@@ -1074,7 +1075,8 @@ func TestCPUServerUpdate(t *testing.T) {
 			},
 		},
 		{
-			name: "reclaim pool overlap shared pool[1]",
+			name:               "reclaim pool overlap shared pool[1]",
+			allowSharedOverlap: true,
 			provision: types.InternalCPUCalculationResult{
 				TimeStamp: time.Now(),
 				PoolEntries: map[string]map[int]types.CPUResource{
@@ -1093,6 +1095,7 @@ func TestCPUServerUpdate(t *testing.T) {
 				},
 			},
 			wantRes: &cpuadvisor.ListAndWatchResponse{
+				AllowSharedCoresOverlapReclaimedCores: true,
 				ExtraEntries: []*advisorsvc.CalculationInfo{
 					{
 						CalculationResult: &advisorsvc.CalculationResult{
@@ -1218,7 +1221,8 @@ func TestCPUServerUpdate(t *testing.T) {
 			},
 		},
 		{
-			name: "reclaim pool overlap shared pool[2]",
+			name:               "reclaim pool overlap shared pool[2]",
+			allowSharedOverlap: true,
 			provision: types.InternalCPUCalculationResult{
 				TimeStamp: time.Now(),
 				PoolEntries: map[string]map[int]types.CPUResource{
@@ -1237,6 +1241,7 @@ func TestCPUServerUpdate(t *testing.T) {
 				},
 			},
 			wantRes: &cpuadvisor.ListAndWatchResponse{
+				AllowSharedCoresOverlapReclaimedCores: true,
 				ExtraEntries: []*advisorsvc.CalculationInfo{
 					{
 						CalculationResult: &advisorsvc.CalculationResult{
@@ -1371,7 +1376,8 @@ func TestCPUServerUpdate(t *testing.T) {
 			},
 		},
 		{
-			name: "reclaim pool with isolated pool",
+			name:               "reclaim pool with isolated pool",
+			allowSharedOverlap: true,
 			provision: types.InternalCPUCalculationResult{
 				TimeStamp: time.Now(),
 				PoolEntries: map[string]map[int]types.CPUResource{
@@ -1380,6 +1386,7 @@ func TestCPUServerUpdate(t *testing.T) {
 				},
 			},
 			wantRes: &cpuadvisor.ListAndWatchResponse{
+				AllowSharedCoresOverlapReclaimedCores: true,
 				ExtraEntries: []*advisorsvc.CalculationInfo{
 					{
 						CalculationResult: &advisorsvc.CalculationResult{
@@ -1608,8 +1615,9 @@ func TestCPUServerUpdate(t *testing.T) {
 				defer reclaim.UnregisterConsumer(reclaim.GenericConsumerName)
 
 				advisor := &mockCPUResourceAdvisor{
-					provision: &tt.provision,
-					err:       nil,
+					provision:          &tt.provision,
+					allowSharedOverlap: tt.allowSharedOverlap,
+					err:                nil,
 				}
 				var pods []*v1.Pod
 				for _, info := range tt.infos {

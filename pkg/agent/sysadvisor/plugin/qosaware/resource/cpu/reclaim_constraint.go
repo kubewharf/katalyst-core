@@ -73,6 +73,8 @@ limitations under the License.
 package cpu
 
 import (
+	"sort"
+
 	"github.com/kubewharf/katalyst-core/pkg/agent/sysadvisor/plugin/qosaware/resource/cpu/cputypes"
 	"github.com/kubewharf/katalyst-core/pkg/agent/sysadvisor/types"
 	"github.com/kubewharf/katalyst-core/pkg/util/general"
@@ -159,6 +161,10 @@ type reclaimConstraintScopeState struct {
 	// acknowledged the published value). Surfaced as a counter so canary can answer
 	// "is the ACK stuck, and for how many cycles".
 	StallCycles int64
+	// LastStallDelta is the stall increment from the most recent committed cycle
+	// (0 or 1), emitted to the ACK-stalled counter so cumulative values are not
+	// double-counted.
+	LastStallDelta int64
 	// MemberNUMAs is the sorted member NUMA set the scope aggregates over.
 	MemberNUMAs []int
 }
@@ -205,6 +211,7 @@ func (g *reclaimConstraintGuard) constraint(
 	activeScopes map[cputypes.ReclaimConstraintScope]bool,
 	observedByScope map[cputypes.ReclaimConstraintScope]int,
 	observedOKByScope map[cputypes.ReclaimConstraintScope]bool,
+	scopeNumas map[cputypes.ReclaimConstraintScope][]int,
 	maxRampUpStep int,
 	cpusPerCore int,
 ) (
@@ -237,7 +244,7 @@ func (g *reclaimConstraintGuard) constraint(
 	ceilings := make(map[cputypes.ReclaimConstraintScope]*int, len(constrained))
 	accounting := make(map[cputypes.ReclaimConstraintScope]decidedScope, len(constrained))
 	for scope := range constrained {
-		decided := g.decideCeiling(scope, activeScopes[scope], observedByScope, observedOKByScope, step, cpusPerCore)
+		decided := g.decideCeiling(scope, activeScopes[scope], observedByScope, observedOKByScope, scopeNumas, step, cpusPerCore)
 		ceilings[scope] = decided.ceiling
 		accounting[scope] = decided
 	}
@@ -283,6 +290,7 @@ func (g *reclaimConstraintGuard) decideCeiling(
 	isActive bool,
 	observedByScope map[cputypes.ReclaimConstraintScope]int,
 	observedOKByScope map[cputypes.ReclaimConstraintScope]bool,
+	scopeNumas map[cputypes.ReclaimConstraintScope][]int,
 	step int,
 	cpusPerCore int,
 ) decidedScope {
@@ -344,12 +352,20 @@ func (g *reclaimConstraintGuard) decideCeiling(
 		return decidedScope{}
 	}
 
+	// Re-establish the ACK baseline when scope membership changes: a scalar
+	// observed over a different set of NUMAs must not acknowledge a prior
+	// publication for the old membership.
+	currentMembers, hasMembers := scopeNumas[scope]
+	membershipChanged := hasState && hasMembers && len(state.MemberNUMAs) > 0 && !sameNUMASet(state.MemberNUMAs, currentMembers)
+
 	// ACK: exact equality is primary; within cpusPerCore for a few consecutive
 	// cycles is a tolerated (quasi) ACK; a larger deviation resets the grace
 	// counter. Computed against the retained state; applied in commit().
 	acked := false
 	unacked := state.UnackedCycles
-	if hasState && state.HasPublished && observedOK {
+	if membershipChanged {
+		unacked = 0
+	} else if hasState && state.HasPublished && observedOK {
 		diff := observed - state.LastPublished
 		if diff < 0 {
 			diff = -diff
@@ -385,7 +401,7 @@ func (g *reclaimConstraintGuard) decideCeiling(
 				ceiling = desired
 			}
 		}
-	} else if isActive && desired != ceiling {
+	} else if !membershipChanged && isActive && desired != ceiling {
 		// The ceiling is frozen because QRM has not acknowledged the published
 		// value yet. Count the stall so operators can see the ACK is stuck.
 		stallDelta = 1
@@ -458,11 +474,14 @@ func (g *reclaimConstraintGuard) commit(
 		if target, ok := g.targets[scope]; ok {
 			state.Floor = target.Floor
 			state.SteadyCap = target.SteadyCap
-			state.MemberNUMAs = target.MemberNUMAs
+			state.MemberNUMAs = sortedCopyInts(target.MemberNUMAs)
 			state.Desired = target.Desired
 			// A descriptor arrived this cycle: the scope is no longer in the
 			// "never had a descriptor" fail-closed state.
 			state.HasDescriptor = true
+		}
+		if members, ok := scopeNumas[scope]; ok && len(members) > 0 {
+			state.MemberNUMAs = sortedCopyInts(members)
 		}
 		// A scope that has left the active set drains its desired back to steadyCap.
 		if !activeScopes[scope] && state.SteadyCap > 0 {
@@ -473,6 +492,9 @@ func (g *reclaimConstraintGuard) commit(
 		if acct, ok := accounting[scope]; ok {
 			state.UnackedCycles = acct.unackedCycles
 			state.StallCycles += acct.stallDelta
+			state.LastStallDelta = acct.stallDelta
+		} else {
+			state.LastStallDelta = 0
 		}
 
 		if pub, ok := publishedByScope[scope]; ok {
@@ -557,8 +579,10 @@ type reclaimScopeDiagnostics struct {
 	// Acked is 1 when the scope is in the acked phase (it published and really
 	// ACKed the value last cycle); a hold-phase scope reports 0.
 	Acked int64
-	// StallCycles is the cumulative count of ACK-stalled cycles (counter).
+	// StallCycles is the cumulative count of ACK-stalled cycles.
 	StallCycles int64
+	// StallDelta is the stall increment from the most recent committed cycle.
+	StallDelta int64
 }
 
 func phaseName(p reclaimScopePhase) string {
@@ -589,6 +613,7 @@ func (g *reclaimConstraintGuard) snapshot() []reclaimScopeDiagnostics {
 			LastPublished: int64(state.LastPublished),
 			UnackedCycles: int64(state.UnackedCycles),
 			StallCycles:   state.StallCycles,
+			StallDelta:    state.LastStallDelta,
 		}
 		if state.Phase == reclaimPhaseAcked {
 			d.Acked = 1
@@ -602,4 +627,37 @@ func (g *reclaimConstraintGuard) snapshot() []reclaimScopeDiagnostics {
 		out = append(out, d)
 	}
 	return out
+}
+
+func sortedCopyInts(in []int) []int {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]int, len(in))
+	copy(out, in)
+	sort.Ints(out)
+	return out
+}
+
+func sameNUMASet(a, b []int) bool {
+	if len(a) == 0 && len(b) == 0 {
+		return true
+	}
+	sa := make(map[int]struct{}, len(a))
+	for _, id := range a {
+		sa[id] = struct{}{}
+	}
+	sb := make(map[int]struct{}, len(b))
+	for _, id := range b {
+		sb[id] = struct{}{}
+	}
+	if len(sa) != len(sb) {
+		return false
+	}
+	for id := range sa {
+		if _, ok := sb[id]; !ok {
+			return false
+		}
+	}
+	return true
 }

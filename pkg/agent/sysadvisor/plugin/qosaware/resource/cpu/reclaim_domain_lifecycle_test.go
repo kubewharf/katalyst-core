@@ -103,7 +103,7 @@ func TestPublicationDomainLifecycle(t *testing.T) {
 	t.Parallel()
 
 	cra, cache, a := domainFixture(t)
-	ci := makeContainerInfo("bound", "default", "bound", "main", consts.PodAnnotationQoSLevelSharedCores, "", map[string]string{consts.PodAnnotationMemoryEnhancementNumaBinding: consts.PodAnnotationMemoryEnhancementNumaBindingEnable}, types.TopologyAwareAssignment{1: machine.NewCPUSet()}, 2)
+	ci := makeContainerInfo("bound", "default", "bound", "main", consts.PodAnnotationQoSLevelSharedCores, "", map[string]string{consts.PodAnnotationMemoryEnhancementNumaBinding: consts.PodAnnotationMemoryEnhancementNumaBindingEnable}, types.TopologyAwareAssignment{1: machine.MustParse("25,73")}, 2)
 	ci.RampUp = true
 	global := makeContainerInfo("global", "default", "global", "main", consts.PodAnnotationQoSLevelSharedCores, "", nil, types.TopologyAwareAssignment{}, 1)
 	global.RampUp = true
@@ -125,7 +125,7 @@ func TestPublicationDomainLifecycle(t *testing.T) {
 			ci.RampUp = true
 			ci.OwnerPoolName = ""
 			ci.OriginOwnerPoolName = ""
-			ci.TopologyAwareAssignments = types.TopologyAwareAssignment{1: machine.NewCPUSet()}
+			ci.TopologyAwareAssignments = types.TopologyAwareAssignment{1: machine.MustParse("25,73")}
 			require.NoError(t, cache.SetContainerInfo("bound", "main", ci))
 		}
 		advice, err := cra.update()

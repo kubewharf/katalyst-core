@@ -59,17 +59,24 @@ func runCycle(
 	observedOKByScope map[provisionassembler.ReclaimConstraintScope]bool,
 	step, cpusPerCore int,
 ) (cputypes.ReclaimConstraint, map[provisionassembler.ReclaimConstraintScope]*int) {
-	constraint, ceilings, _, accounting := g.constraint(active, observedByScope, observedOKByScope, step, cpusPerCore)
+	scopeNumas := map[provisionassembler.ReclaimConstraintScope][]int{}
+	for scope := range active {
+		scopeNumas[scope] = []int{0}
+	}
+	for scope := range g.scopeState {
+		if _, ok := active[scope]; !ok {
+			scopeNumas[scope] = []int{0}
+		}
+	}
+	constraint, ceilings, _, accounting := g.constraint(active, observedByScope, observedOKByScope, scopeNumas, step, cpusPerCore)
 
 	publishedBy := map[provisionassembler.ReclaimConstraintScope]int{}
-	scopeNumas := map[provisionassembler.ReclaimConstraintScope][]int{}
 	publish := func(scope provisionassembler.ReclaimConstraintScope) {
 		if v, ok := ceilingVal(ceilings, scope); ok {
 			publishedBy[scope] = v
 		} else if t, ok := g.targets[scope]; ok {
 			publishedBy[scope] = t.SteadyCap
 		}
-		scopeNumas[scope] = []int{0}
 	}
 	for scope := range active {
 		publish(scope)
@@ -96,7 +103,7 @@ func runCycleAborted(
 	observedOKByScope map[provisionassembler.ReclaimConstraintScope]bool,
 	step, cpusPerCore int,
 ) (cputypes.ReclaimConstraint, map[provisionassembler.ReclaimConstraintScope]*int) {
-	c, ceilings, _, _ := g.constraint(active, observedByScope, observedOKByScope, step, cpusPerCore)
+	c, ceilings, _, _ := g.constraint(active, observedByScope, observedOKByScope, nil, step, cpusPerCore)
 	return c, ceilings
 }
 
@@ -155,7 +162,7 @@ func TestFirstActivationSeedsFromObservedNotZero(t *testing.T) {
 
 	c, ceilings, _, _ := g.constraint(active,
 		map[provisionassembler.ReclaimConstraintScope]int{testGlobalScope: 36},
-		map[provisionassembler.ReclaimConstraintScope]bool{testGlobalScope: true}, 6, 2)
+		map[provisionassembler.ReclaimConstraintScope]bool{testGlobalScope: true}, nil, 6, 2)
 	require.Equal(t, cputypes.ReclaimConstraintReservedFloor, c)
 	v, ok := ceilingVal(ceilings, testGlobalScope)
 	require.True(t, ok)
@@ -170,7 +177,7 @@ func TestFirstActivationNoObservationIsUnconstrained(t *testing.T) {
 
 	c, ceilings, _, _ := g.constraint(active,
 		map[provisionassembler.ReclaimConstraintScope]int{testGlobalScope: 0},
-		map[provisionassembler.ReclaimConstraintScope]bool{testGlobalScope: false}, 6, 2)
+		map[provisionassembler.ReclaimConstraintScope]bool{testGlobalScope: false}, nil, 6, 2)
 	require.Equal(t, cputypes.ReclaimConstraintReservedFloor, c)
 	_, ok := ceilingVal(ceilings, testGlobalScope)
 	require.False(t, ok, "no observation => nil/unconstrained ceiling")
@@ -204,7 +211,7 @@ func TestACKHoldFreezesCeiling(t *testing.T) {
 
 	c, ceilings, _, _ := g.constraint(active,
 		map[provisionassembler.ReclaimConstraintScope]int{testGlobalScope: 35},
-		map[provisionassembler.ReclaimConstraintScope]bool{testGlobalScope: true}, 6, 2)
+		map[provisionassembler.ReclaimConstraintScope]bool{testGlobalScope: true}, nil, 6, 2)
 	require.Equal(t, cputypes.ReclaimConstraintReservedFloor, c)
 	v, _ := ceilingVal(ceilings, testGlobalScope)
 	require.Equal(t, 36, v, "un-acked cycle freezes ceiling at 36")
@@ -438,7 +445,7 @@ func TestStaleObservationIsNotACK(t *testing.T) {
 	// Observe 24 -- an old/future value, not equal to LastPublished=30 and outside
 	// the cpusPerCore=2 tolerance. It must NOT ACK; the ceiling freezes at 30.
 	c, ceilings, _, _ := g.constraint(active,
-		map[provisionassembler.ReclaimConstraintScope]int{testGlobalScope: 24}, obsOK, 6, 2)
+		map[provisionassembler.ReclaimConstraintScope]int{testGlobalScope: 24}, obsOK, nil, 6, 2)
 	require.Equal(t, cputypes.ReclaimConstraintReservedFloor, c)
 	v, _ := ceilingVal(ceilings, testGlobalScope)
 	require.Equal(t, 30, v, "stale observation outside tolerance must not advance the ceiling")
@@ -460,7 +467,7 @@ func TestMissingPoolIsNotACK(t *testing.T) {
 	// (un-acknowledged), not advance and not ratchet.
 	c, ceilings, _, _ := g.constraint(active,
 		map[provisionassembler.ReclaimConstraintScope]int{testGlobalScope: 0},
-		map[provisionassembler.ReclaimConstraintScope]bool{testGlobalScope: false}, 6, 2)
+		map[provisionassembler.ReclaimConstraintScope]bool{testGlobalScope: false}, nil, 6, 2)
 	require.Equal(t, cputypes.ReclaimConstraintReservedFloor, c)
 	v, _ := ceilingVal(ceilings, testGlobalScope)
 	require.Equal(t, 36, v, "missing pool observation freezes the ceiling; no ACK")
@@ -484,7 +491,7 @@ func TestNonPositiveStepFailsClosed(t *testing.T) {
 	// Now the rate drops to 0. Expect ReservedFloor semantics but a nil ceiling,
 	// and the retained ceiling NOT overwritten.
 	c, ceilings, constrained, _ := g.constraint(active,
-		map[provisionassembler.ReclaimConstraintScope]int{testGlobalScope: 36}, obsOK, 0, 2)
+		map[provisionassembler.ReclaimConstraintScope]int{testGlobalScope: 36}, obsOK, nil, 0, 2)
 	require.Equal(t, cputypes.ReclaimConstraintReservedFloor, c)
 	require.True(t, constrained[testGlobalScope])
 	require.Nil(t, ceilings[testGlobalScope], "non-positive step => nil/unconstrained ceiling")
@@ -556,7 +563,7 @@ func TestDrainingScopeAbsentFromPublishedSetIsRetained(t *testing.T) {
 	drainOneCycle := func(t *testing.T, observed int) int {
 		_, ceilings, _, accounting := g.constraint(noActive,
 			map[provisionassembler.ReclaimConstraintScope]int{testGlobalScope: observed},
-			map[provisionassembler.ReclaimConstraintScope]bool{testGlobalScope: true}, 2, 1)
+			map[provisionassembler.ReclaimConstraintScope]bool{testGlobalScope: true}, absentScopeNumas, 2, 1)
 		pub, ok := ceilingVal(ceilings, testGlobalScope)
 		require.True(t, ok, "draining scope still publishes a ceiling")
 		g.commit(noActive, ceilings, accounting, nil,
@@ -627,4 +634,71 @@ func TestNilCeilingCycleReseedsFromPublishedSize(t *testing.T) {
 	require.True(t, ok)
 	require.GreaterOrEqual(t, v, 30,
 		"recovery must not drop the pool more than one step from its published unconstrained size 36")
+}
+
+func TestACKStallDeltaEmitsIncrement(t *testing.T) {
+	t.Parallel()
+	g := &reclaimConstraintGuard{scopeState: map[provisionassembler.ReclaimConstraintScope]reclaimConstraintScopeState{}}
+	constrainTestTarget(g, testGlobalScope, 24, 10, 36)
+	active := map[provisionassembler.ReclaimConstraintScope]bool{testGlobalScope: true}
+	obsOK := map[provisionassembler.ReclaimConstraintScope]bool{testGlobalScope: true}
+
+	// Cycle 1: seed at 36 with desired=24 (unacked on first activation => stallDelta=1).
+	runCycle(g, active, map[provisionassembler.ReclaimConstraintScope]int{testGlobalScope: 36}, obsOK, 6, 2)
+	snaps := g.snapshot()
+	require.Len(t, snaps, 1)
+	require.Equal(t, int64(1), snaps[0].StallCycles)
+	require.Equal(t, int64(1), snaps[0].StallDelta)
+
+	// Cycle 2: stale observation 20 causes another stall.
+	runCycle(g, active, map[provisionassembler.ReclaimConstraintScope]int{testGlobalScope: 20}, obsOK, 6, 2)
+	snaps = g.snapshot()
+	require.Len(t, snaps, 1)
+	require.Equal(t, int64(2), snaps[0].StallCycles)
+	require.Equal(t, int64(1), snaps[0].StallDelta)
+
+	// Cycle 3: exact ACK clears delta while keeping cumulative StallCycles at 2.
+	runCycle(g, active, map[provisionassembler.ReclaimConstraintScope]int{testGlobalScope: 36}, obsOK, 6, 2)
+	snaps = g.snapshot()
+	require.Len(t, snaps, 1)
+	require.Equal(t, int64(2), snaps[0].StallCycles)
+	require.Equal(t, int64(0), snaps[0].StallDelta)
+}
+
+func TestMembershipChangeInvalidatesACKBaselineUntilRepublished(t *testing.T) {
+	t.Parallel()
+	g := &reclaimConstraintGuard{
+		scopeState: map[provisionassembler.ReclaimConstraintScope]reclaimConstraintScopeState{},
+		targets: map[provisionassembler.ReclaimConstraintScope]types.ReclaimConstraintTarget{
+			testGlobalScope: {Desired: 4, Floor: 2, SteadyCap: 12, MemberNUMAs: []int{0, 1}},
+		},
+	}
+	active := map[provisionassembler.ReclaimConstraintScope]bool{testGlobalScope: true}
+	obsOK := map[provisionassembler.ReclaimConstraintScope]bool{testGlobalScope: true}
+	members01 := map[provisionassembler.ReclaimConstraintScope][]int{testGlobalScope: {0, 1}}
+	members02 := map[provisionassembler.ReclaimConstraintScope][]int{testGlobalScope: {0, 2}}
+
+	// Cycle 1: seed global scope [0, 1] at observed 8.
+	_, ceilings, _, accounting := g.constraint(active, map[provisionassembler.ReclaimConstraintScope]int{testGlobalScope: 8}, obsOK, members01, 2, 2)
+	v, ok := ceilingVal(ceilings, testGlobalScope)
+	require.True(t, ok)
+	require.Equal(t, 8, v)
+	g.commit(active, ceilings, accounting, nil, map[provisionassembler.ReclaimConstraintScope]int{testGlobalScope: v}, members01)
+
+	// Cycle 2: membership shifts to [0, 2], whose observation also sums to 8.
+	// Must NOT ACK/advance using the old scalar from [0, 1].
+	_, ceilings, _, accounting = g.constraint(active, map[provisionassembler.ReclaimConstraintScope]int{testGlobalScope: 8}, obsOK, members02, 2, 2)
+	v, ok = ceilingVal(ceilings, testGlobalScope)
+	require.True(t, ok)
+	require.Equal(t, 8, v, "equal scalar from different membership must hold ceiling")
+	require.False(t, accounting[testGlobalScope].acked)
+	require.Zero(t, accounting[testGlobalScope].stallDelta)
+	g.commit(active, ceilings, accounting, nil, map[provisionassembler.ReclaimConstraintScope]int{testGlobalScope: v}, members02)
+
+	// Cycle 3: observation matches publication for [0, 2]; now ACK advances one step.
+	_, ceilings, _, accounting = g.constraint(active, map[provisionassembler.ReclaimConstraintScope]int{testGlobalScope: 8}, obsOK, members02, 2, 2)
+	v, ok = ceilingVal(ceilings, testGlobalScope)
+	require.True(t, ok)
+	require.Equal(t, 6, v)
+	require.True(t, accounting[testGlobalScope].acked)
 }

@@ -4479,3 +4479,92 @@ func TestRoundDownGlobalReclaimToSingleShare_T226FieldInput(t *testing.T) {
 }
 
 func ptrToInt(v int) *int { return &v }
+
+func TestDefaultShareBudgetAllowsReclaimablePinnedCapacity(t *testing.T) {
+	t.Parallel()
+
+	budget := map[int]defaultShareNUMABudget{
+		commonstate.FakedNUMAID: {
+			UnpinnedAllocatableSize:  16,
+			ReclaimablePinnedSize:    8,
+			FinalUnpinnedReclaimSize: 24,
+		},
+	}
+	target, err := calculateDefaultShareTargetSize(budget)
+	require.NoError(t, err)
+	require.Equal(t, 16, target, "default-share upper bound must remain unpinned allocatable")
+
+	budget[commonstate.FakedNUMAID] = defaultShareNUMABudget{
+		UnpinnedAllocatableSize:  16,
+		ReclaimablePinnedSize:    8,
+		FinalUnpinnedReclaimSize: 25,
+	}
+	_, err = calculateDefaultShareTargetSize(budget)
+	require.Error(t, err, "reclaim exceeding unpinned + reclaimable pinned capacity must fail")
+}
+
+func TestDedicatedPoolCeilingBoundedByDomainUnusedCapacity(t *testing.T) {
+	t.Parallel()
+
+	conf := generateTestConf(t, true, "")
+	d := conf.GetDynamicConfiguration()
+	d.EnableReclaim = true
+	d.AllowSharedCoresOverlapReclaimedCores = false
+	d.DisableDedicatedCoresOverlapReclaimedCores = true
+	d.ReclaimedCPUMaxRatio = 0
+	d.EnableRampUpReclaimHardPartition = false
+
+	metaReader := metacache.NewDummyMetaCacheImp()
+	pinnedSet := machine.MustParse("0-7")
+	require.NoError(t, metaReader.SetResourcePackageConfig(types.ResourcePackageConfig{
+		0: {
+			"pkg-a": &types.ResourcePackageState{
+				PinnedCPUSet: pinnedSet,
+			},
+		},
+	}))
+
+	sharePinned := NewFakeRegion("share-pinned", configapi.QoSRegionTypeShare, "pkg-a/share")
+	sharePinned.bindingNumas = machine.NewCPUSet(0)
+	sharePinned.isNumaBinding = true
+	sharePinned.controlKnob = types.ControlKnob{configapi.ControlKnobNonReclaimedCPURequirement: {Value: 4}}
+	sharePinned.podsRequest = 4
+
+	dedPinned := NewFakeRegion("ded-pinned", configapi.QoSRegionTypeDedicated, "pkg-a/ded")
+	dedPinned.bindingNumas = machine.NewCPUSet(0)
+	dedPinned.isNumaBinding = true
+	dedPinned.podSets = types.PodSet{"pod-ded": sets.NewString("main")}
+	dedPinned.controlKnob = types.ControlKnob{configapi.ControlKnobNonReclaimedCPURequirement: {Value: 4}}
+	dedPinned.podsRequest = 4
+
+	shareUnpinned := NewFakeRegion("share-unpinned", configapi.QoSRegionTypeShare, "share-0")
+	shareUnpinned.bindingNumas = machine.NewCPUSet(0)
+	shareUnpinned.isNumaBinding = true
+	shareUnpinned.controlKnob = types.ControlKnob{configapi.ControlKnobNonReclaimedCPURequirement: {Value: 3}}
+	shareUnpinned.podsRequest = 3
+
+	regions := map[string]region.QoSRegion{
+		"share-pinned":   sharePinned,
+		"ded-pinned":     dedPinned,
+		"share-unpinned": shareUnpinned,
+	}
+	ms := newTestMetaServer(map[int]int{0: 16}, 2)
+	pa := NewProvisionAssemblerCommon(conf, nil, metaReader, ms, metrics.DummyMetrics{})
+
+	// With pinned package full (4+4=8), normalizing odd reclaim=5 down to floor=4
+	// must NOT expand dedicated beyond 4 (which would request 9 from an 8-CPU pkg).
+	result, err := pa.AssembleProvision(ProvisionContext{
+		DynamicConfiguration: d,
+		Snapshot: Snapshot{
+			RegionMap:          regions,
+			NUMAAvailable:      map[int]int{0: 16},
+			ReservedForReclaim: map[int]int{0: 4},
+			NonBindingNumas:    machine.NewCPUSet(),
+			DisableDedicatedCoresOverlapReclaimedCores: true,
+		},
+	})
+	require.NoError(t, err)
+	require.Equal(t, 4, result.PoolEntries["pod-ded"][0].Size,
+		"dedicated pool must not exceed its pinned package's unused capacity")
+	require.Equal(t, 4, result.PoolEntries["pkg-a/share"][0].Size)
+}

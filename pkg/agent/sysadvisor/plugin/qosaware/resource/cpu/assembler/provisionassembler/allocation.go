@@ -108,9 +108,23 @@ func (pa *ProvisionAssemblerCommon) assembleWithoutNUMAExclusivePool(
 			reservedForReclaim := pa.effectiveReservedForReclaim(ctx, numaSet)
 			rawSize := getNUMAsResource(ctx.RampUpReclaimCPUSetCap, numaSet)
 			domainTarget := ctx.ReclaimDomainTargets[constraintScope]
+			steadyCap := domainTarget.SteadyCap
+			if steadyCap <= 0 {
+				steadyCap = rawSize
+			}
+			// Apply the steady max cap to the value used for publication on first
+			// activation (when the guard has no descriptor/ceiling yet), while
+			// preserving the reserve floor.
+			effectiveRawSize := rawSize
+			if domainTarget.SteadyCap > 0 && effectiveRawSize > domainTarget.SteadyCap {
+				effectiveRawSize = domainTarget.SteadyCap
+			}
+			if effectiveRawSize < reservedForReclaim {
+				effectiveRawSize = reservedForReclaim
+			}
 			desiredReclaimed := domainTarget.Desired
 			if desiredReclaimed == 0 {
-				desiredReclaimed = rawSize
+				desiredReclaimed = effectiveRawSize
 			}
 			memberNUMAs := numaSet.ToSliceInt()
 			if domainTarget.MemberNUMAs != nil {
@@ -118,7 +132,7 @@ func (pa *ProvisionAssemblerCommon) assembleWithoutNUMAExclusivePool(
 			}
 			size, _, constraintExcess := ApplyReclaimConstraint(
 				constraintScope,
-				rawSize,
+				effectiveRawSize,
 				-1,
 				reservedForReclaim,
 				ctx.ReclaimConstraint,
@@ -129,14 +143,14 @@ func (pa *ProvisionAssemblerCommon) assembleWithoutNUMAExclusivePool(
 				constraintScope, types.ReclaimConstraintTarget{
 					Desired:     desiredReclaimed,
 					Floor:       reservedForReclaim,
-					SteadyCap:   rawSize,
+					SteadyCap:   steadyCap,
 					Ceiling:     ctx.ReclaimCeilings[constraintScope],
 					MemberNUMAs: memberNUMAs,
 				}, constraintExcess)
 			result.SetPoolEntry(commonstate.PoolNameReclaim, numaID, size, -1)
-			result.DefaultShareBackfill.RawReclaimSize += rawSize
+			result.DefaultShareBackfill.RawReclaimSize += effectiveRawSize
 			result.DefaultShareBackfill.FinalReclaimSize += size
-			result.DefaultShareBackfill.ReleasedReclaimSize += general.Max(0, rawSize-size)
+			result.DefaultShareBackfill.ReleasedReclaimSize += general.Max(0, effectiveRawSize-size)
 			if pa.emitter != nil {
 				_ = pa.emitter.StoreInt64(metricReclaimPublishDelta, 0, metrics.MetricTypeNameRaw,
 					metrics.MetricTag{Key: "numa_id", Val: fmt.Sprintf("%d", numaID)})
@@ -334,7 +348,7 @@ func (pa *ProvisionAssemblerCommon) assembleWithoutNUMAExclusivePool(
 			shareAndIsolateDedicatedPoolSizes[poolName] = size
 		}
 		for poolName := range allInfo.dedicatedRegionInfos.requests {
-			dedicatedPoolCeilings[poolName] = pinnedPoolAvailable
+			dedicatedPoolCeilings[poolName] = poolSizes[poolName] + general.Max(unusedForPkg, 0)
 		}
 
 		shareInfo.merge(allInfo.shareRegionInfo)
@@ -362,8 +376,9 @@ func (pa *ProvisionAssemblerCommon) assembleWithoutNUMAExclusivePool(
 	for poolName, size := range unpinnedPoolSizes {
 		shareAndIsolateDedicatedPoolSizes[poolName] = size
 	}
+	unusedUnpinned := unpinnedShareAndIsolatedDedicatedPoolAvailable - general.SumUpMapValues(unpinnedPoolSizes)
 	for poolName := range unpinnedDedicatedInfo.requests {
-		dedicatedPoolCeilings[poolName] = unpinnedShareAndIsolatedDedicatedPoolAvailable
+		dedicatedPoolCeilings[poolName] = unpinnedPoolSizes[poolName] + general.Max(unusedUnpinned, 0)
 	}
 
 	shareInfo.merge(unpinnedShareRegionInfo)
@@ -671,9 +686,9 @@ func (pa *ProvisionAssemblerCommon) assembleWithoutNUMAExclusivePool(
 			// overlap metadata, so the controlled whole-core rounding does not trip the
 			// conservation probe.
 			publishedEffectiveTarget = nonOverlapReclaimedCoresSize + overlapReclaimedCoresSize
-			// quota must not exceed the published non-overlap reclaim size.
-			if reclaimedCoresQuota > float64(nonOverlapReclaimedCoresSize) {
-				reclaimedCoresQuota = float64(nonOverlapReclaimedCoresSize)
+			// quota must not exceed the published reclaim size including overlap counted once.
+			if totalReclaimSize := nonOverlapReclaimedCoresSize + overlapReclaimedCoresSize; reclaimedCoresQuota > float64(totalReclaimSize) {
+				reclaimedCoresQuota = float64(totalReclaimSize)
 			}
 			if nonOverlapReclaimedCoresSize < overlapReclaimedCoresSize {
 				general.InfoS("non-exclusive reclaim normalization left overlap larger than non-overlap reclaim",
@@ -720,7 +735,7 @@ func (pa *ProvisionAssemblerCommon) assembleWithoutNUMAExclusivePool(
 	// one-line, zero-cost observability hook for a silent-contract-broken risk.
 	case overlapReclaimedCoresSize > reclaimedCoresSize:
 		invariantStatus = "overlap_double_count"
-	case reclaimedCoresQuota >= 0 && reclaimedCoresQuota > float64(nonOverlapReclaimedCoresSize):
+	case reclaimedCoresQuota >= 0 && reclaimedCoresQuota > float64(nonOverlapReclaimedCoresSize+overlapReclaimedCoresSize):
 		invariantStatus = "quota_gt_size"
 	}
 	if pa.emitter != nil {
