@@ -64,17 +64,17 @@ func TestSPDController_DefaultBaselinePercent(t *testing.T) {
 	t.Parallel()
 	const selectorKey = "dedicated_cores:numa_binding_non_exclusive"
 	tests := []struct {
-		name             string
-		qosLevel         string
-		memory           string
-		baseline         map[string]int64
-		missingTemplate  bool
-		conflictingQoS   bool
-		legacyQoS        bool
-		legacyMemory     bool
-		mapLegacyMemory  bool
-		defaultExclusive bool
-		want             int32
+		name                string
+		qosLevel            string
+		memory              string
+		baseline            map[string]int64
+		missingTemplate     bool
+		conflictingQoS      bool
+		legacyQoS           bool
+		legacyMemory        bool
+		mapLegacyMemory     bool
+		defaultNonExclusive bool
+		want                int32
 	}{
 		{
 			name: "non-exclusive override", qosLevel: "dedicated_cores", memory: `{"numa_binding":"true","numa_exclusive":"false"}`,
@@ -115,7 +115,7 @@ func TestSPDController_DefaultBaselinePercent(t *testing.T) {
 		},
 		{
 			name: "exclusive missing inherits qos", qosLevel: "dedicated_cores", memory: `{"numa_binding":"true"}`,
-			baseline: map[string]int64{"dedicated_cores": 20, selectorKey: 100}, defaultExclusive: true, want: 20,
+			baseline: map[string]int64{"dedicated_cores": 20, selectorKey: 100}, defaultNonExclusive: true, want: 20,
 		},
 		{
 			name: "exclusive invalid inherits qos", qosLevel: "dedicated_cores", memory: `{"numa_binding":"true","numa_exclusive":"invalid"}`,
@@ -184,8 +184,8 @@ func TestSPDController_DefaultBaselinePercent(t *testing.T) {
 			if tt.mapLegacyMemory {
 				qosConfig.SetExpandQoSEnhancementKey(map[string]string{apiconsts.PodAnnotationMemoryEnhancementKey: "legacy/memory_enhancement"})
 			}
-			if tt.defaultExclusive {
-				qosConfig.SetEnhancementDefaultValues(map[string]string{apiconsts.PodAnnotationMemoryEnhancementNumaExclusive: "true"})
+			if tt.defaultNonExclusive {
+				qosConfig.SetEnhancementDefaultValues(map[string]string{apiconsts.PodAnnotationMemoryEnhancementNumaExclusive: "false"})
 			}
 			workload := &unstructured.Unstructured{Object: map[string]interface{}{
 				"spec": map[string]interface{}{"template": map[string]interface{}{
