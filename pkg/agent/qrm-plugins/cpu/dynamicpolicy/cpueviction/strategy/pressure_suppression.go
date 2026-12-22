@@ -26,7 +26,6 @@ import (
 
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
-	"k8s.io/apimachinery/pkg/util/wait"
 
 	"github.com/kubewharf/katalyst-api/pkg/protocol/evictionplugin/v1alpha1"
 	pluginapi "github.com/kubewharf/katalyst-api/pkg/protocol/evictionplugin/v1alpha1"
@@ -123,21 +122,46 @@ func NewCPUPressureSuppressionEviction(emitter metrics.MetricEmitter, metaServer
 	}, nil
 }
 
+// getSyncPeriod returns the configured sync period, falling back to the
+// positive default when the config is unset or non-positive.
+func (p *CPUPressureSuppression) getSyncPeriod() time.Duration {
+	p.RLock()
+	var syncPeriod int64
+	if p.suppressionUsageCPUPressureEvictionConfig != nil {
+		syncPeriod = p.suppressionUsageCPUPressureEvictionConfig.SyncPeriod
+	}
+	p.RUnlock()
+
+	period := time.Duration(syncPeriod) * time.Second
+	if period <= 0 {
+		general.Warningf("%s: invalid sync period %d seconds, fall back to %d seconds",
+			EvictionNameSuppression, syncPeriod, defaultSuppressionUsageSyncPeriodSeconds)
+		return time.Duration(defaultSuppressionUsageSyncPeriodSeconds) * time.Second
+	}
+	return period
+}
+
 // Start starts the periodic sync loop of the plugin. A non-positive sync period
 // only means the dynamic config is unavailable or unset; it falls back to a
 // positive default instead of failing Start, because a returned error would make
 // the wrapper leave the plugin unstarted, taking down the legacy GetEvictPods path
-// as well.
+// as well. The timer resets using the latest SyncPeriod after each sync so
+// dynamic config updates take effect on the running loop.
 func (p *CPUPressureSuppression) Start(ctx context.Context) error {
 	general.Infof("%s start", EvictionNameSuppression)
-	period := time.Duration(p.suppressionUsageCPUPressureEvictionConfig.SyncPeriod) * time.Second
-	if period <= 0 {
-		general.Warningf("%s: invalid sync period %d seconds, fall back to %d seconds",
-			EvictionNameSuppression, p.suppressionUsageCPUPressureEvictionConfig.SyncPeriod,
-			defaultSuppressionUsageSyncPeriodSeconds)
-		period = time.Duration(defaultSuppressionUsageSyncPeriodSeconds) * time.Second
-	}
-	go wait.UntilWithContext(ctx, p.sync, period)
+	go func() {
+		timer := time.NewTimer(0)
+		defer timer.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-timer.C:
+				p.sync(ctx)
+				timer.Reset(p.getSyncPeriod())
+			}
+		}
+	}()
 	return nil
 }
 
@@ -201,7 +225,7 @@ func (p *CPUPressureSuppression) ThresholdMet(_ context.Context, _ *pluginapi.Ge
 // from the first group that yields eligible candidates; groups that have fallen
 // back below their tier suppression-rate threshold, or that filter out to no
 // eligible pod, are skipped and the walk continues.
-func (p *CPUPressureSuppression) GetTopEvictionPods(_ context.Context, request *pluginapi.GetTopEvictionPodsRequest) (*pluginapi.GetTopEvictionPodsResponse, error) {
+func (p *CPUPressureSuppression) GetTopEvictionPods(ctx context.Context, request *pluginapi.GetTopEvictionPodsRequest) (*pluginapi.GetTopEvictionPodsResponse, error) {
 	if request == nil {
 		return nil, fmt.Errorf("GetTopEvictionPods got nil request")
 	}
@@ -237,14 +261,31 @@ func (p *CPUPressureSuppression) GetTopEvictionPods(_ context.Context, request *
 		return nil, err
 	}
 
+	allActivePods, err := p.metaServer.GetPodList(ctx, native.PodIsActive)
+	if err != nil {
+		general.Errorf("get active pod list failed: %s", err)
+		return nil, err
+	}
+	allActiveReclaimPods := native.FilterPods(allActivePods, p.conf.CheckReclaimedQoSForPod)
+
 	evictionConfiguration := p.conf.GetDynamicConfiguration().CPUPressureEvictionConfiguration
+	requireHard := p.suppressionOverStats[0].IsHardOver
 
 	// over stats are sorted hard-over first, then rate descending; return from
-	// the first group that yields eligible candidates.
+	// the first group compatible with the tier reported by ThresholdMet. Never
+	// fall back to a soft-only group when ThresholdMet reported HARD_MET.
+	var lastErr error
 	for _, stat := range p.suppressionOverStats {
-		candidatePods, podCPUUsage, err := p.collectSuppressionGroupCandidates(stat, poolCPUSet, allocation, request.ActivePods, evictionConfiguration)
+		if requireHard && !stat.IsHardOver {
+			break
+		}
+
+		candidatePods, podCPUUsage, err := p.collectSuppressionGroupCandidates(stat, poolCPUSet, allocation,
+			allActiveReclaimPods, request.ActivePods, evictionConfiguration)
 		if err != nil {
-			return nil, err
+			general.Errorf("[%s] group %d collect candidates failed: %v", EvictionNameSuppression, stat.GroupID, err)
+			lastErr = err
+			continue
 		}
 		if len(candidatePods) == 0 {
 			continue
@@ -279,6 +320,9 @@ func (p *CPUPressureSuppression) GetTopEvictionPods(_ context.Context, request *
 		}, nil
 	}
 
+	if lastErr != nil {
+		return nil, lastErr
+	}
 	return &pluginapi.GetTopEvictionPodsResponse{}, nil
 }
 
@@ -291,7 +335,7 @@ func (p *CPUPressureSuppression) GetTopEvictionPods(_ context.Context, request *
 // below its tier threshold or has no eligible pod.
 func (p *CPUPressureSuppression) collectSuppressionGroupCandidates(
 	stat SuppressionOverStat, poolCPUSet machine.CPUSet, allocation state.AllocationStateSnapshot,
-	activePods []*v1.Pod, evictionConfiguration *eviction.CPUPressureEvictionConfiguration,
+	allActiveReclaimPods []*v1.Pod, activePods []*v1.Pod, evictionConfiguration *eviction.CPUPressureEvictionConfiguration,
 ) ([]*v1.Pod, map[string]float64, error) {
 	cgroupCPUs, cgroupPaths, overlapReclaim, err := p.resolveGroupCgroup(stat.GroupID, poolCPUSet, allocation)
 	if err != nil {
@@ -306,9 +350,23 @@ func (p *CPUPressureSuppression) collectSuppressionGroupCandidates(
 		return nil, nil, fmt.Errorf("group %d get reclaim metrics failed: %w", stat.GroupID, err)
 	}
 
-	// filter active pods: reclaimed QoS and this group's NUMA membership, while
-	// accumulating total cpu request for the real-time suppression rate.
+	// accumulate live group demand over all active reclaimed pods (including
+	// skip-eviction pods filtered out by EvictionManager) so realTimeRate
+	// matches sync().
 	totalCPURequest := resource.Quantity{}
+	for _, pod := range allActiveReclaimPods {
+		result, err := qos.GetActualNUMABindingResult(p.conf.QoSConfiguration, pod)
+		if err != nil {
+			general.Errorf("pod %s get numa binding result failed: %s", native.GenerateUniqObjectNameKey(pod), err)
+			continue
+		}
+		if (stat.GroupID == nonNUMABindingGroupID && result == -1) ||
+			(stat.GroupID != nonNUMABindingGroupID && result == stat.GroupID) {
+			totalCPURequest.Add(native.CPUQuantityGetter()(native.SumUpPodRequestResources(pod)))
+		}
+	}
+
+	// restrict eviction candidates strictly to request.ActivePods.
 	matchedPods := make([]*v1.Pod, 0)
 	for _, pod := range native.FilterPods(activePods, p.conf.CheckReclaimedQoSForPod) {
 		result, err := qos.GetActualNUMABindingResult(p.conf.QoSConfiguration, pod)
@@ -319,7 +377,6 @@ func (p *CPUPressureSuppression) collectSuppressionGroupCandidates(
 		if (stat.GroupID == nonNUMABindingGroupID && result == -1) ||
 			(stat.GroupID != nonNUMABindingGroupID && result == stat.GroupID) {
 			matchedPods = append(matchedPods, pod)
-			totalCPURequest.Add(native.CPUQuantityGetter()(native.SumUpPodRequestResources(pod)))
 		}
 	}
 
@@ -776,7 +833,7 @@ func (p *CPUPressureSuppression) prepareSuppressionSync(ctx context.Context, con
 		return state.AllocationStateSnapshot{}, machine.CPUSet{}, nil, fmt.Errorf("reclaim pool set is empty")
 	}
 
-	pods, err := p.metaServer.GetPodList(ctx, func(_ *v1.Pod) bool { return true })
+	pods, err := p.metaServer.GetPodList(ctx, native.PodIsActive)
 	if err != nil {
 		general.Errorf("get pod list failed: %s", err)
 		return state.AllocationStateSnapshot{}, machine.CPUSet{}, nil, err

@@ -17,6 +17,7 @@ limitations under the License.
 package metricring
 
 import (
+	"math"
 	"testing"
 	"time"
 
@@ -89,6 +90,21 @@ func TestMultiMetricRing_EmptyAvg(t *testing.T) {
 	assert.Equal(t, 0, ring.Len())
 	assert.Equal(t, 0.0, ring.Avg(testMetricRate))
 	assert.Equal(t, 0, ring.CountWhere(func(map[string]float64) bool { return true }))
+}
+
+func TestMultiMetricRing_AvgOverflowSafe(t *testing.T) {
+	t.Parallel()
+
+	ring := NewMultiMetricRing(3)
+	for i := 0; i < 3; i++ {
+		ring.Push(map[string]float64{testMetricRate: math.MaxFloat64})
+		time.Sleep(time.Millisecond)
+	}
+
+	avg := ring.Avg(testMetricRate)
+	assert.False(t, math.IsInf(avg, 0))
+	assert.False(t, math.IsNaN(avg))
+	assert.Equal(t, math.MaxFloat64, avg)
 }
 
 func TestNumaMultiMetricRing_PushAndIsolation(t *testing.T) {

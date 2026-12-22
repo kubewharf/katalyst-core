@@ -92,19 +92,17 @@ func (r *MultiMetricRing) Avg(metric string) float64 {
 	r.RLock()
 	defer r.RUnlock()
 
-	sum := 0.0
+	mean := 0.0
 	count := 0
 	for _, sample := range r.Queue {
 		if sample == nil {
 			continue
 		}
-		sum += sample.Values[metric]
 		count++
+		val := sample.Values[metric]
+		mean += val/float64(count) - mean/float64(count)
 	}
-	if count == 0 {
-		return 0
-	}
-	return sum / float64(count)
+	return mean
 }
 
 // CountWhere counts buffered samples for which fn returns true. The predicate

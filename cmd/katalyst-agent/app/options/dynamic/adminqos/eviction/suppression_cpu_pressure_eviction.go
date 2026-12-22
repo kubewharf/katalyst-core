@@ -88,7 +88,7 @@ func (o *SuppressionUsageCPUPressureEvictionOptions) AddFlags(fss *cliflag.Named
 	fs.Float64Var(&o.HardCPUUsageThreshold, "suppression-usage-cpu-pressure-eviction-hard-cpu-usage-threshold", o.HardCPUUsageThreshold,
 		"The hard threshold of the pool CPU usage ratio")
 	fs.Int64Var(&o.GracePeriod, "suppression-usage-cpu-pressure-eviction-grace-period", o.GracePeriod,
-		"The grace period (in seconds) after a pod starts before it can be considered for eviction due to suppression usage")
+		"The deletion grace period (in seconds) for pods evicted due to suppression usage")
 }
 
 // isFiniteFloat reports whether v is neither NaN nor Inf.

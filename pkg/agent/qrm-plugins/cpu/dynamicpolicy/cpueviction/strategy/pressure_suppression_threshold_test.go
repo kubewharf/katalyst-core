@@ -680,3 +680,145 @@ func TestCPUPressureSuppression_PrepareSuppressionSync_InvalidConfig(t *testing.
 		})
 	}
 }
+
+func TestCPUPressureSuppression_GetSyncPeriod(t *testing.T) {
+	t.Parallel()
+
+	conf := makeSuppressionUsageCPUPressureEvictionConf()
+	p, _, _ := setupSuppressionUsageCPUPressureEvictionPlugin(t, conf)
+
+	p.suppressionUsageCPUPressureEvictionConfig.SyncPeriod = 0
+	assert.Equal(t, time.Duration(defaultSuppressionUsageSyncPeriodSeconds)*time.Second, p.getSyncPeriod())
+
+	p.suppressionUsageCPUPressureEvictionConfig.SyncPeriod = 5
+	assert.Equal(t, 5*time.Second, p.getSyncPeriod())
+
+	// dynamic config update is picked up on subsequent syncs
+	conf.GetDynamicConfiguration().CPUPressureEvictionConfiguration.SuppressionUsageCPUPressureEvictionConfiguration.SyncPeriod = 2
+	p.sync(context.TODO())
+	assert.Equal(t, 2*time.Second, p.getSyncPeriod())
+}
+
+func TestCPUPressureSuppression_TerminalPodsExcludedFromSampling(t *testing.T) {
+	t.Parallel()
+
+	conf := makeSuppressionUsageCPUPressureEvictionConf()
+	activeEntry := makeSuppressionReclaimAllocation(string(uuid.NewUUID()), "active-pod", 6, "1.2")
+	terminalEntry := makeSuppressionReclaimAllocation(string(uuid.NewUUID()), "terminal-pod", 20, "1.2")
+	p, store, _ := setupSuppressionUsageCPUPressureEvictionPlugin(t, conf, activeEntry, terminalEntry)
+
+	activePod := makeSuppressionReclaimPod(activeEntry)
+	terminalPod := makeSuppressionReclaimPod(terminalEntry)
+	terminalPod.Status.Phase = v1.PodSucceeded
+	p.metaServer = makeMetaServerWithPodList(store, p.metaServer.CPUTopology, []*v1.Pod{activePod, terminalPod})
+
+	// supply = 1 (quota 1000/1000), usage = 0.9:
+	//   active only -> rate = 6/1 = 6 (soft met only, not hard met)
+	//   if terminal pod were included -> rate = 26/1 = 26 (hard met)
+	setReclaimPoolMetrics(store, time.Now(), 0.9, 1000)
+	runSuppressionUsageSyncs(p, testSuppressionUsageRingSize)
+
+	resp, err := p.ThresholdMet(context.TODO(), &evictionpluginapi.GetThresholdMetRequest{})
+	require.NoError(t, err)
+	assert.Equal(t, evictionpluginapi.ThresholdMetType_SOFT_MET, resp.MetType)
+	assert.InDelta(t, 6.0, resp.ObservedValue, 1e-9)
+}
+
+func TestCPUPressureSuppression_ProtectedPodCountedInLiveDemandOnly(t *testing.T) {
+	t.Parallel()
+
+	conf := makeSuppressionUsageCPUPressureEvictionConf()
+	protectedEntry := makeSuppressionReclaimAllocation(string(uuid.NewUUID()), "protected-pod", 9, "1.2")
+	eligibleEntry := makeSuppressionReclaimAllocation(string(uuid.NewUUID()), "eligible-pod", 6, "1.2")
+	p, store, _ := setupSuppressionUsageCPUPressureEvictionPlugin(t, conf, protectedEntry, eligibleEntry)
+
+	now := time.Now()
+	// supply = 1 (quota 1000/1000), usage = 0.9, total demand = 15 (hard met)
+	setReclaimPoolMetrics(store, now, 0.9, 1000)
+	store.SetContainerMetric(eligibleEntry.PodUid, eligibleEntry.ContainerName, pkgconsts.MetricCPUUsageContainer, utilmetric.MetricData{Value: 0.5, Time: &now})
+	runSuppressionUsageSyncs(p, testSuppressionUsageRingSize)
+
+	metResp, err := p.ThresholdMet(context.TODO(), &evictionpluginapi.GetThresholdMetRequest{})
+	require.NoError(t, err)
+	assert.Equal(t, evictionpluginapi.ThresholdMetType_HARD_MET, metResp.MetType)
+
+	// EvictionManager strips skip-eviction protected pods before passing ActivePods.
+	// Group demand must still include protected-pod (rate 15 > hard 10), while
+	// only eligible-pod can be returned.
+	eligiblePod := makeSuppressionReclaimPod(eligibleEntry)
+	resp, err := p.GetTopEvictionPods(context.TODO(), &evictionpluginapi.GetTopEvictionPodsRequest{
+		ActivePods: []*v1.Pod{eligiblePod},
+		TopN:       1,
+	})
+	require.NoError(t, err)
+	require.Len(t, resp.TargetPods, 1)
+	assert.Equal(t, eligiblePod.Name, resp.TargetPods[0].Name)
+}
+
+func TestCPUPressureSuppression_HardDecisionDoesNotFallbackToSoftGroup(t *testing.T) {
+	t.Parallel()
+
+	conf := makeSuppressionUsageCPUPressureEvictionConf()
+	// group 0 pod has tolerance higher than live rate -> ineligible
+	hardGroupEntry := makeSuppressionReclaimAllocation(string(uuid.NewUUID()), "hard-pod", 15, "100")
+	hardGroupEntry.Annotations[apiconsts.PodAnnotationNUMABindResultKey] = "0"
+	// group -1 pod is eligible, but group -1 is soft-only
+	softGroupEntry := makeSuppressionReclaimAllocation(string(uuid.NewUUID()), "soft-pod", 15, "1.2")
+
+	p, store, _ := setupSuppressionUsageCPUPressureEvictionPlugin(t, conf, hardGroupEntry, softGroupEntry)
+	p.numaBindingReclaimRelativeRootCgroupPaths = map[int][]string{0: {"numa-0"}}
+
+	now := time.Now()
+	setReclaimPoolMetrics(store, now, 8, 1000)
+	store.SetCgroupMetric("numa-0", pkgconsts.MetricCPUUsageCgroup, utilmetric.MetricData{Value: 8, Time: &now})
+	store.SetCgroupMetric("numa-0", pkgconsts.MetricCPUQuotaCgroup, utilmetric.MetricData{Value: 1000, Time: &now})
+	store.SetCgroupMetric("numa-0", pkgconsts.MetricCPUPeriodCgroup, utilmetric.MetricData{Value: 1000, Time: &now})
+	store.SetContainerMetric(hardGroupEntry.PodUid, hardGroupEntry.ContainerName, pkgconsts.MetricCPUUsageContainer, utilmetric.MetricData{Value: 2, Time: &now})
+	store.SetContainerMetric(softGroupEntry.PodUid, softGroupEntry.ContainerName, pkgconsts.MetricCPUUsageContainer, utilmetric.MetricData{Value: 2, Time: &now})
+
+	p.suppressionOverStats = []SuppressionOverStat{
+		{GroupID: 0, RateAvg: 15, UsageRatioAvg: 8, IsHardOver: true, IsSoftOver: true},
+		{GroupID: nonNUMABindingGroupID, RateAvg: 8, UsageRatioAvg: 1, IsHardOver: false, IsSoftOver: true},
+	}
+
+	metResp, err := p.ThresholdMet(context.TODO(), &evictionpluginapi.GetThresholdMetRequest{})
+	require.NoError(t, err)
+	assert.Equal(t, evictionpluginapi.ThresholdMetType_HARD_MET, metResp.MetType)
+
+	resp, err := p.GetTopEvictionPods(context.TODO(), &evictionpluginapi.GetTopEvictionPodsRequest{
+		ActivePods: []*v1.Pod{makeSuppressionReclaimPod(hardGroupEntry), makeSuppressionReclaimPod(softGroupEntry)},
+		TopN:       1,
+	})
+	require.NoError(t, err)
+	assert.Empty(t, resp.TargetPods)
+}
+
+func TestCPUPressureSuppression_IsolatesGroupMetricFailureWithinTier(t *testing.T) {
+	t.Parallel()
+
+	conf := makeSuppressionUsageCPUPressureEvictionConf()
+	failedGroupEntry := makeSuppressionReclaimAllocation(string(uuid.NewUUID()), "failed-pod", 15, "1.2")
+	failedGroupEntry.Annotations[apiconsts.PodAnnotationNUMABindResultKey] = "0"
+	healthyGroupEntry := makeSuppressionReclaimAllocation(string(uuid.NewUUID()), "healthy-pod", 15, "1.2")
+
+	p, store, _ := setupSuppressionUsageCPUPressureEvictionPlugin(t, conf, failedGroupEntry, healthyGroupEntry)
+	p.numaBindingReclaimRelativeRootCgroupPaths = map[int][]string{0: {"missing-numa-0"}}
+
+	now := time.Now()
+	// only non-NUMA group ("test") has valid metrics; missing-numa-0 errors
+	setReclaimPoolMetrics(store, now, 8, 1000)
+	store.SetContainerMetric(healthyGroupEntry.PodUid, healthyGroupEntry.ContainerName, pkgconsts.MetricCPUUsageContainer, utilmetric.MetricData{Value: 2, Time: &now})
+
+	p.suppressionOverStats = []SuppressionOverStat{
+		{GroupID: 0, RateAvg: 20, UsageRatioAvg: 8, IsHardOver: true, IsSoftOver: true},
+		{GroupID: nonNUMABindingGroupID, RateAvg: 15, UsageRatioAvg: 8, IsHardOver: true, IsSoftOver: true},
+	}
+
+	resp, err := p.GetTopEvictionPods(context.TODO(), &evictionpluginapi.GetTopEvictionPodsRequest{
+		ActivePods: []*v1.Pod{makeSuppressionReclaimPod(failedGroupEntry), makeSuppressionReclaimPod(healthyGroupEntry)},
+		TopN:       1,
+	})
+	require.NoError(t, err)
+	require.Len(t, resp.TargetPods, 1)
+	assert.Equal(t, healthyGroupEntry.PodName, resp.TargetPods[0].Name)
+}
