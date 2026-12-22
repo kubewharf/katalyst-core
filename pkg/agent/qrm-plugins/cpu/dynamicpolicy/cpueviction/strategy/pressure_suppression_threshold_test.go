@@ -18,6 +18,7 @@ package strategy
 
 import (
 	"context"
+	"math"
 	"testing"
 	"time"
 
@@ -628,6 +629,27 @@ func TestCPUPressureSuppression_PrepareSuppressionSync_InvalidConfig(t *testing.
 			name: "usage ratio outside [0,1] rejected",
 			mutate: func(c *SuppressionUsageCPUPressureEvictionConfig) {
 				c.SoftCPUUsageThreshold = 1.5
+			},
+			wantError: true,
+		},
+		{
+			name: "threshold met percentage NaN rejected",
+			mutate: func(c *SuppressionUsageCPUPressureEvictionConfig) {
+				c.ThresholdMetPercentage = math.NaN()
+			},
+			wantError: true,
+		},
+		{
+			name: "suppression rate +Inf rejected",
+			mutate: func(c *SuppressionUsageCPUPressureEvictionConfig) {
+				c.HardSuppressionRateThreshold = math.Inf(1)
+			},
+			wantError: true,
+		},
+		{
+			name: "usage ratio -Inf rejected",
+			mutate: func(c *SuppressionUsageCPUPressureEvictionConfig) {
+				c.HardCPUUsageThreshold = math.Inf(-1)
 			},
 			wantError: true,
 		},

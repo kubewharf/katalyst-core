@@ -18,6 +18,7 @@ package eviction
 
 import (
 	"fmt"
+	"math"
 
 	cliflag "k8s.io/component-base/cli/flag"
 
@@ -90,9 +91,23 @@ func (o *SuppressionUsageCPUPressureEvictionOptions) AddFlags(fss *cliflag.Named
 		"The grace period (in seconds) after a pod starts before it can be considered for eviction due to suppression usage")
 }
 
+// isFiniteFloat reports whether v is neither NaN nor Inf.
+func isFiniteFloat(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0)
+}
+
 // ApplyTo applies the options to the config, validating the numeric fields
 // that the strategy relies on.
 func (o *SuppressionUsageCPUPressureEvictionOptions) ApplyTo(c *eviction.SuppressionUsageCPUPressureEvictionConfiguration) error {
+	if !isFiniteFloat(o.ThresholdMetPercentage) ||
+		!isFiniteFloat(o.SoftSuppressionRateThreshold) ||
+		!isFiniteFloat(o.HardSuppressionRateThreshold) ||
+		!isFiniteFloat(o.SoftCPUUsageThreshold) ||
+		!isFiniteFloat(o.HardCPUUsageThreshold) {
+		return fmt.Errorf("invalid suppression usage cpu pressure eviction options: float thresholds must be finite: thresholdMetPercentage=%v softRate=%v hardRate=%v softCPUUsage=%v hardCPUUsage=%v",
+			o.ThresholdMetPercentage, o.SoftSuppressionRateThreshold, o.HardSuppressionRateThreshold,
+			o.SoftCPUUsageThreshold, o.HardCPUUsageThreshold)
+	}
 	if o.SyncPeriod <= 0 || o.MetricRingSize <= 0 || o.ThresholdMetPercentage <= 0 || o.ThresholdMetPercentage > 1 {
 		return fmt.Errorf("invalid suppression usage cpu pressure eviction options: syncPeriod=%d metricRingSize=%d thresholdMetPercentage=%v",
 			o.SyncPeriod, o.MetricRingSize, o.ThresholdMetPercentage)

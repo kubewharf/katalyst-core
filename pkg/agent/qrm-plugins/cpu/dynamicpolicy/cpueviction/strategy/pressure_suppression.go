@@ -118,8 +118,8 @@ func NewCPUPressureSuppressionEviction(emitter metrics.MetricEmitter, metaServer
 		numaBindingReclaimRelativeRootCgroupPaths: reclaim.AggregateNumaBindingCgroupPaths(),
 		existingRelativeCgroupPaths:               common.GetExistingRelativeCgroupPaths,
 		suppressionUsageCPUPressureEvictionConfig: evictionConfig,
-		metricsHistory:                            metricring.NewNumaMultiMetricRing(evictionConfig.MetricRingSize),
-		suppressionOverStats:                      make([]SuppressionOverStat, 0),
+		metricsHistory:       metricring.NewNumaMultiMetricRing(evictionConfig.MetricRingSize),
+		suppressionOverStats: make([]SuppressionOverStat, 0),
 	}, nil
 }
 
@@ -710,6 +710,20 @@ func (p *CPUPressureSuppression) prepareSuppressionSync(ctx context.Context, con
 	if config.MetricRingSize <= 0 {
 		general.Errorf("invalid metric ring size %d", config.MetricRingSize)
 		return state.AllocationStateSnapshot{}, machine.CPUSet{}, nil, fmt.Errorf("invalid metric ring size %d", config.MetricRingSize)
+	}
+	// the CRD path copies float thresholds without validation, so reject
+	// non-finite values before range checks (NaN compares false against bounds).
+	if math.IsNaN(config.ThresholdMetPercentage) || math.IsInf(config.ThresholdMetPercentage, 0) ||
+		math.IsNaN(config.SoftSuppressionRateThreshold) || math.IsInf(config.SoftSuppressionRateThreshold, 0) ||
+		math.IsNaN(config.HardSuppressionRateThreshold) || math.IsInf(config.HardSuppressionRateThreshold, 0) ||
+		math.IsNaN(config.SoftCPUUsageThreshold) || math.IsInf(config.SoftCPUUsageThreshold, 0) ||
+		math.IsNaN(config.HardCPUUsageThreshold) || math.IsInf(config.HardCPUUsageThreshold, 0) {
+		general.Errorf("invalid non-finite suppression usage thresholds: thresholdMetPercentage=%v softRate=%v hardRate=%v softCPUUsage=%v hardCPUUsage=%v",
+			config.ThresholdMetPercentage, config.SoftSuppressionRateThreshold, config.HardSuppressionRateThreshold,
+			config.SoftCPUUsageThreshold, config.HardCPUUsageThreshold)
+		return state.AllocationStateSnapshot{}, machine.CPUSet{}, nil, fmt.Errorf("invalid non-finite suppression usage thresholds: thresholdMetPercentage=%v softRate=%v hardRate=%v softCPUUsage=%v hardCPUUsage=%v",
+			config.ThresholdMetPercentage, config.SoftSuppressionRateThreshold, config.HardSuppressionRateThreshold,
+			config.SoftCPUUsageThreshold, config.HardCPUUsageThreshold)
 	}
 	// the CRD path copies ThresholdMetPercentage without validation, so reject a
 	// non-positive or greater-than-1 value here: <=0 would make the sustained
