@@ -108,8 +108,9 @@ func TestProcess(t *testing.T) {
 		podResources:      newPodResourcesChk(),
 		resourceExecutor:  executor.NewExecutor(&cgroupmgr.FakeCgroupManager{}),
 		checkpointManager: checkpointManager,
-		podAddChan:        make(chan string, 1),
-		podDeleteChan:     make(chan string, 1),
+		podAddChan:        make(chan string, conf.ORMPodNotifyChanLen),
+		podDeleteChan:     make(chan string, conf.ORMPodNotifyChanLen),
+		emitter:           metrics.DummyMetrics{},
 		qosConfig:         generic.NewQoSConfiguration(),
 	}
 	defer func() { _ = os.Remove("/tmp/process/kubelet_qrm_checkpoint") }()
@@ -129,7 +130,9 @@ func TestProcess(t *testing.T) {
 		m.onPodAdd(string(pod.UID))
 	}
 
-	time.Sleep(1 * time.Second)
+	assert.Eventually(t, func() bool {
+		return m.podResources.podResources(string(pods[0].UID)) != nil
+	}, 10*time.Second, 10*time.Millisecond)
 	containerResources := m.podResources.podResources(string(pods[0].UID))
 	assert.NotNil(t, containerResources)
 	assert.Equal(t, len(containerResources), 1)
@@ -152,7 +155,9 @@ func TestProcess(t *testing.T) {
 	for _, pod := range pods {
 		m.onPodDelete(string(pod.UID))
 	}
-	time.Sleep(500 * time.Millisecond)
+	assert.Eventually(t, func() bool {
+		return len(m.podResources.allAllocatedResourceNames()) == 0 && len(m.podResources.pods()) == 0
+	}, 10*time.Second, 10*time.Millisecond)
 	assert.Equal(t, len(m.podResources.allAllocatedResourceNames()), 0)
 	assert.Equal(t, len(m.podResources.pods()), 0)
 }
@@ -380,8 +385,9 @@ func TestRun(t *testing.T) {
 		podResources:      newPodResourcesChk(),
 		resourceExecutor:  executor.NewExecutor(&cgroupmgr.FakeCgroupManager{}),
 		checkpointManager: checkpointManager,
-		podAddChan:        make(chan string, 1),
-		podDeleteChan:     make(chan string, 1),
+		podAddChan:        make(chan string, conf.ORMPodNotifyChanLen),
+		podDeleteChan:     make(chan string, conf.ORMPodNotifyChanLen),
+		emitter:           metrics.DummyMetrics{},
 		qosConfig:         generic.NewQoSConfiguration(),
 		podResourceSocket: "unix:/tmp/run/podresource.sock",
 	}
@@ -404,7 +410,9 @@ func TestRun(t *testing.T) {
 	defer cancel()
 
 	m.Run(ctx)
-	time.Sleep(5 * time.Second)
+	assert.Eventually(t, func() bool {
+		return len(m.podResources.pods()) == 2 && len(m.podResources.allAllocatedResourceNames()) == 2
+	}, 15*time.Second, 100*time.Millisecond)
 
 	assert.Equal(t, len(m.podResources.pods()), 2)
 	assert.Equal(t, len(m.podResources.allAllocatedResourceNames()), 2)
