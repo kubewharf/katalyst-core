@@ -727,6 +727,104 @@ func TestMemoryHeadroomWindowRecoveryUsesSuccessfulPublication(t *testing.T) {
 	reportMemoryWindowSample(t, m, advisor, 100, 100, 60, 60)
 }
 
+func TestMemoryHeadroomWindowFastDropOnlyLowersAndFeedsValley(t *testing.T) {
+	m, advisor := newTestMemoryHeadroomWindow(t, 3*time.Minute, time.Minute, "average")
+	// Before initialization, fastDrop must not publish or write placeholders.
+	probeMemoryWindowSample(m, advisor, 10, 10)
+	_, err := m.GetNumaAllocatable()
+	require.Error(t, err)
+	_, found := m.metaCache.GetHeadroomEntries(string(v1.ResourceMemory))
+	require.False(t, found)
+
+	for i := 0; i < 3; i++ {
+		syncMemoryWindowSample(m, advisor, 50, 50)
+	}
+	assertMemoryWindowReport(t, m, 50, 50)
+
+	// fastDrop only lowers NUMA 0 and leaves NUMA 1 unchanged even though its sample rose.
+	probeMemoryWindowSample(m, advisor, 40, 60)
+	assertMemoryWindowReport(t, m, 40, 50)
+	probeMemoryWindowSample(m, advisor, 45, 45)
+	assertMemoryWindowReport(t, m, 40, 45)
+
+	// Recorded valleys feed into the window on the next sync:
+	// NUMA 0 window [50, 50, 40] avg 46 (gain 6 < MinStep 10);
+	// NUMA 1 window [50, 50, 45] avg 48 (gain 3 < MinStep 10).
+	reportMemoryWindowSample(t, m, advisor, 50, 50, 40, 45)
+}
+
+func TestMemoryHeadroomWindowLargeFastDropResetsWindow(t *testing.T) {
+	for _, aggregate := range []string{"average", "percentile"} {
+		t.Run(aggregate, func(t *testing.T) {
+			m, advisor := newTestMemoryHeadroomWindow(t, 3*time.Minute, time.Minute, aggregate)
+			for i := 0; i < 3; i++ {
+				syncMemoryWindowSample(m, advisor, 50, 50)
+			}
+			assertMemoryWindowReport(t, m, 50, 50)
+
+			// Drop of 30 >= MaxStep (20) resets the window.
+			probeMemoryWindowSample(m, advisor, 20, 50)
+			assertMemoryWindowReport(t, m, 20, 50)
+			require.True(t, m.reportSlidingWindow.Empty())
+
+			// Recovery stays paused while the new 3-sample window refills.
+			reportMemoryWindowSample(t, m, advisor, 50, 50, 20, 50)
+			reportMemoryWindowSample(t, m, advisor, 50, 50, 20, 50)
+			// Third sample fills the window; NUMA 0 recovers by one MaxStep (20).
+			reportMemoryWindowSample(t, m, advisor, 50, 50, 40, 50)
+		})
+	}
+}
+
+func TestMemoryHeadroomWindowSmallFastDropKeepsWindow(t *testing.T) {
+	m, advisor := newTestMemoryHeadroomWindow(t, 3*time.Minute, time.Minute, "average")
+	for i := 0; i < 3; i++ {
+		syncMemoryWindowSample(m, advisor, 50, 50)
+	}
+	assertMemoryWindowReport(t, m, 50, 50)
+
+	probeMemoryWindowSample(m, advisor, 45, 50)
+	assertMemoryWindowReport(t, m, 45, 50)
+	require.False(t, m.reportSlidingWindow.Empty())
+}
+
+func TestMemoryHeadroomWindowRunProbesFastDrop(t *testing.T) {
+	m, advisor := newTestMemoryHeadroomWindow(t, time.Hour, time.Hour, "average")
+	advisor.total.Set(50)
+	advisor.numa = map[int]resource.Quantity{0: resource.MustParse("50")}
+	m.probePeriod = 10 * time.Millisecond
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		m.Run(ctx)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+
+	require.Eventually(t, func() bool {
+		_, err := m.GetNumaAllocatable()
+		return err == nil
+	}, time.Second, time.Millisecond)
+
+	m.Lock()
+	advisor.total.Set(10)
+	advisor.numa = map[int]resource.Quantity{0: resource.MustParse("10")}
+	m.Unlock()
+
+	require.Eventually(t, func() bool {
+		got, err := m.GetNumaAllocatable()
+		if err != nil {
+			return false
+		}
+		q := got[0]
+		return q.Value() == 10
+	}, 2*time.Second, 5*time.Millisecond)
+}
+
 type failingWindowMetaCache struct{ metacache.MetaCache }
 
 func (failingWindowMetaCache) SetHeadroomEntries(string, *types.HeadroomInfo) error {
@@ -759,6 +857,12 @@ func syncMemoryWindowSample(m *memoryHeadroomManagerImpl, advisor *staticSubReso
 	advisor.total.Set(left + right)
 	advisor.numa = map[int]resource.Quantity{0: *resource.NewQuantity(left, resource.BinarySI), 1: *resource.NewQuantity(right, resource.BinarySI)}
 	m.sync(context.Background())
+}
+
+func probeMemoryWindowSample(m *memoryHeadroomManagerImpl, advisor *staticSubResourceAdvisor, left, right int64) {
+	advisor.total.Set(left + right)
+	advisor.numa = map[int]resource.Quantity{0: *resource.NewQuantity(left, resource.BinarySI), 1: *resource.NewQuantity(right, resource.BinarySI)}
+	m.fastDrop(context.Background())
 }
 
 func assertMemoryWindowReport(t *testing.T, m *memoryHeadroomManagerImpl, wantLeft, wantRight int64) {

@@ -18,7 +18,10 @@ package resource
 
 import (
 	"context"
+	"fmt"
 	"math/bits"
+	"sync"
+	"time"
 
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -37,7 +40,14 @@ import (
 
 type memoryHeadroomManagerImpl struct {
 	*GenericHeadroomManager
-	initialized bool // a complete window has been successfully published
+	initialized bool          // a complete window has been successfully published
+	probePeriod time.Duration // decrease-only probe period; disabled unless shorter than syncPeriod
+	valley      *memorySample // lowest raw advisor samples seen by probes since the last sync
+}
+
+type memorySample struct {
+	total int64
+	numa  map[int]int64
 }
 
 func NewMemoryHeadroomManager(emitter metrics.MetricEmitter, metaServer *metaserver.MetaServer, metaCache metacache.MetaCache,
@@ -56,7 +66,10 @@ func NewMemoryHeadroomManager(emitter metrics.MetricEmitter, metaServer *metaser
 		metaCache,
 		WithSlidingWindowFactory(newMemoryWindow),
 	)
-	return &memoryHeadroomManagerImpl{GenericHeadroomManager: gm}, nil
+	return &memoryHeadroomManagerImpl{
+		GenericHeadroomManager: gm,
+		probePeriod:            conf.QoSAwarePluginConfiguration.SyncPeriod,
+	}, nil
 }
 
 // Memory applies step limits to the published values, not the window's samples.
@@ -68,7 +81,114 @@ func newMemoryWindow(opts general.SmoothWindowOpts) general.SmoothWindow {
 }
 
 func (m *memoryHeadroomManagerImpl) Run(ctx context.Context) {
+	if m.probePeriod <= 0 || m.probePeriod >= m.syncPeriod {
+		wait.UntilWithContext(ctx, m.sync, m.syncPeriod)
+		return
+	}
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		wait.UntilWithContext(ctx, m.fastDrop, m.probePeriod)
+	}()
 	wait.UntilWithContext(ctx, m.sync, m.syncPeriod)
+	wg.Wait()
+}
+
+// fastDrop publishes decreases between window syncs. Increases still wait for sync.
+func (m *memoryHeadroomManagerImpl) fastDrop(_ context.Context) {
+	m.Lock()
+	defer m.Unlock()
+
+	if !m.initialized {
+		return
+	}
+	opts := m.getReclaimOptions()
+	if !opts.EnableReclaim {
+		return // sync owns disabling
+	}
+	total, numa, err := m.advisorHeadroom()
+	if err == nil {
+		err = validateMemorySample(total, numa)
+	}
+	if err != nil {
+		general.InfofV(4, "skip fast drop for %s: %v", m.resourceName, err)
+		return
+	}
+
+	nodes := m.metaServer.CPUDetails.NUMANodes().ToSliceInt()
+	current := make(map[int]int64, len(nodes))
+	for _, id := range nodes {
+		value := numa[id]
+		current[id] = value.Value()
+	}
+	m.recordValley(total.Value(), current)
+	scaleMemoryWindow(current, memoryReportBudget(total, opts))
+
+	maxStep := general.MaxInt64(m.slidingWindowOptions.MaxStep.Value(), 0)
+	dropped, reset := false, false
+	for id, value := range current {
+		previous := m.lastNUMAReportResult[id]
+		last := previous.Value()
+		if value >= last {
+			current[id] = last
+			continue
+		}
+		dropped = true
+		if maxStep > 0 && last-value >= maxStep {
+			m.reportNUMASlidingWindow[id] = m.newSlidingWindow()
+			reset = true
+		}
+	}
+	if !dropped {
+		return
+	}
+	if reset {
+		// Old high samples must not drive recovery after a large drop.
+		m.reportSlidingWindow = m.newSlidingWindow()
+	}
+	reportTotal := *resource.NewQuantity(sumMemoryWindow(current), resource.BinarySI)
+	allocations := make(map[int]resource.Quantity, len(current))
+	for id, value := range current {
+		allocations[id] = *resource.NewQuantity(value, resource.BinarySI)
+	}
+	general.Infof("fast drop memory headroom to %s, reset window: %v", reportTotal.String(), reset)
+	m.publishHeadroom(reportTotal, allocations, nil)
+}
+
+func (m *memoryHeadroomManagerImpl) recordValley(total int64, numa map[int]int64) {
+	if m.valley == nil {
+		m.valley = &memorySample{total: total, numa: make(map[int]int64, len(numa))}
+		for id, value := range numa {
+			m.valley.numa[id] = value
+		}
+		return
+	}
+	m.valley.total = general.MinInt64(m.valley.total, total)
+	for id, value := range numa {
+		if low, ok := m.valley.numa[id]; !ok || value < low {
+			m.valley.numa[id] = value
+		}
+	}
+}
+
+func validateMemorySample(total resource.Quantity, numa map[int]resource.Quantity) error {
+	if total.Sign() < 0 {
+		return fmt.Errorf("negative advisor total headroom: %s", total.String())
+	}
+	for id, value := range numa {
+		if value.Sign() < 0 {
+			return fmt.Errorf("negative advisor numa %d headroom: %s", id, value.String())
+		}
+	}
+	return nil
+}
+
+func lowerQuantity(value resource.Quantity, low int64, ok bool) resource.Quantity {
+	if ok && low < value.Value() {
+		return *resource.NewQuantity(low, resource.BinarySI)
+	}
+	return value
 }
 
 func (m *memoryHeadroomManagerImpl) sync(_ context.Context) {
@@ -97,6 +217,7 @@ func (m *memoryHeadroomManagerImpl) sync(_ context.Context) {
 }
 
 func (m *memoryHeadroomManagerImpl) disableHeadroom() {
+	m.valley = nil
 	if !m.reportSlidingWindow.Empty() || len(m.reportNUMASlidingWindow) != 0 {
 		m.reportSlidingWindow = m.newSlidingWindow()
 		m.reportNUMASlidingWindow = make(map[int]general.SmoothWindow)
@@ -111,33 +232,38 @@ func (m *memoryHeadroomManagerImpl) disableHeadroom() {
 // windowHeadroom waits for a complete window before the first publication.
 // Afterwards the current sample can lower the result without waiting for the window.
 func (m *memoryHeadroomManagerImpl) windowHeadroom(total resource.Quantity, numa map[int]resource.Quantity, opts GenericReclaimOptions) (resource.Quantity, map[int]resource.Quantity, bool) {
-	if total.Sign() < 0 {
-		general.Warningf("skip update reclaimed resource %s with negative advisor total headroom: %s", m.resourceName, total.String())
+	if err := validateMemorySample(total, numa); err != nil {
+		general.Warningf("skip update reclaimed resource %s: %v", m.resourceName, err)
 		return resource.Quantity{}, nil, false
-	}
-	for id, value := range numa {
-		if value.Sign() < 0 {
-			general.Warningf("skip update reclaimed resource %s with negative advisor numa %d headroom: %s", m.resourceName, id, value.String())
-			return resource.Quantity{}, nil, false
-		}
 	}
 
 	nodes := m.metaServer.CPUDetails.NUMANodes().ToSliceInt()
 	current := make(map[int]int64, len(nodes))
 	smoothed := make(map[int]int64, len(nodes))
-	windowTotal := m.reportSlidingWindow.GetWindowedResources(total)
+	var valleyTotal int64
+	hasValley := m.valley != nil
+	if hasValley {
+		valleyTotal = m.valley.total
+	}
+	windowTotal := m.reportSlidingWindow.GetWindowedResources(lowerQuantity(total, valleyTotal, hasValley))
 	ready := windowTotal != nil
 	// A successful canonical policy only lists eligible NUMAs. Missing physical
 	// NUMAs are zero, not stale allocations or missing samples.
 	for _, id := range nodes {
 		value := numa[id]
 		current[id] = value.Value()
-		if q := m.numaSlidingWindow(id).GetWindowedResources(value); q != nil {
+		var low int64
+		var ok bool
+		if hasValley {
+			low, ok = m.valley.numa[id]
+		}
+		if q := m.numaSlidingWindow(id).GetWindowedResources(lowerQuantity(value, low, ok)); q != nil {
 			smoothed[id] = q.Value()
 		} else {
 			ready = false
 		}
 	}
+	m.valley = nil
 	if !ready && !m.initialized {
 		general.Infof("skip update reclaimed resource %s without enough valid sample", m.resourceName)
 		return resource.Quantity{}, nil, false
