@@ -40,7 +40,10 @@ const (
 	CgroupSubsysCPUSet = "cpuset"
 	CgroupSubsysMemory = "memory"
 	CgroupSubsysCPU    = "cpu"
-	CgroupSubsysIO     = "io"
+	// CgroupSubsysCPUAcct identifies CPU accounting in v1, distinct from the
+	// cpu scheduling controller. In v2, path helpers use the unified hierarchy.
+	CgroupSubsysCPUAcct = "cpuacct"
+	CgroupSubsysIO      = "io"
 	// CgroupSubsysNetCls is the net_cls sub-system
 	CgroupSubsysNetCls = "net_cls"
 
@@ -262,13 +265,18 @@ type CgroupResources struct {
 }
 
 type AbsoluteCgroupPathHandler struct {
-	Name    string
-	Handler func(subsys, podUID, containerId string) (string, bool, error)
+	Name string
+	// SourceBound handlers run before fallback probes. A non-skipped result,
+	// including an error, is final for the source that owns the object.
+	SourceBound bool
+	Handler     func(subsys, podUID, containerId string) (string, bool, error)
 }
 
 type RelativeCgroupPathHandler struct {
-	Name    string
-	Handler func(podUID, containerId string) (string, bool, error)
+	Name string
+	// SourceBound has the same ownership contract as the absolute handler.
+	SourceBound bool
+	Handler     func(podUID, containerId string) (string, bool, error)
 }
 
 // GetMemoryLimitFile returns the cgroup memory hard-limit control file name

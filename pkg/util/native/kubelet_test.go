@@ -19,7 +19,14 @@ package native
 import (
 	"context"
 	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"k8s.io/kubernetes/pkg/kubelet/checkpointmanager"
@@ -52,6 +59,27 @@ func TestInsecureConfig(t *testing.T) {
 
 	_, err := insecureConfig(host, authTokenFile)
 	assert.Error(t, err)
+}
+
+func TestGetAndUnmarshalForHttpsQuery(t *testing.T) {
+	t.Parallel()
+	requests := make(chan string, 1)
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests <- r.RequestURI
+		assert.Equal(t, "Bearer test-token", r.Header.Get("Authorization"))
+		fmt.Fprint(w, `{ "node": { "nodeName": "test-node" } }`)
+	}))
+	defer server.Close()
+	token := filepath.Join(t.TempDir(), "token")
+	assert.NoError(t, os.WriteFile(token, []byte("test-token"), 0o600))
+	var result map[string]interface{}
+	err := GetAndUnmarshalForHttpsWithTimeout(context.Background(), server.Listener.Addr().(*net.TCPAddr).Port,
+		"127.0.0.1", "/stats/summary?only_cpu_and_memory=true", token, &result, time.Second)
+	assert.NoError(t, err)
+	u, parseErr := url.Parse(<-requests)
+	assert.NoError(t, parseErr)
+	assert.Equal(t, "/stats/summary", u.Path)
+	assert.Equal(t, "true", u.Query().Get("only_cpu_and_memory"))
 }
 
 func TestGetAndUnmarshalForHttps(t *testing.T) {

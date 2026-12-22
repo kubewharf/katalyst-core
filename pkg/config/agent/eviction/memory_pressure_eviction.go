@@ -16,17 +16,53 @@ limitations under the License.
 
 package eviction
 
-import "k8s.io/apimachinery/pkg/labels"
+import (
+	"fmt"
+	"time"
+
+	"k8s.io/apimachinery/pkg/labels"
+)
+
+// SystemPressureTrendConfiguration contains the bounds shared by the two
+// predictors. The action switches belong to dynamic eviction configuration.
+type SystemPressureTrendConfiguration struct {
+	KubeletHorizon, WatermarkHorizon time.Duration
+	MaxAge, MaxGap, Window           time.Duration
+	MinRateBytesPerSecond, MaxBytes  int64
+	MaxCapacityFraction              float64
+}
+
+// HostMemoryPSIConfiguration bounds the opt-in host-wide stall signal.
+// It does not participate in memory trend compensation or workload PSI.
+type HostMemoryPSIConfiguration struct {
+	MaxAge, MaxGap, Window                        time.Duration
+	LowFreeMaxBytes                               int64
+	LowFreeCapacityFraction, MinFullStallFraction float64
+}
+
+// ValidateSamplingPeriod checks that two stall intervals can fit the PSI window.
+// The sliding sampler also spends time collecting each round, so equality leaves no margin.
+func (c HostMemoryPSIConfiguration) ValidateSamplingPeriod(period time.Duration) error {
+	if period <= 0 || c.Window <= 0 || period >= c.MaxGap || period > (c.Window-1)/2 {
+		return fmt.Errorf("system pressure sync period %s must be positive and below host memory PSI max gap %s, with two periods below window %s", period, c.MaxGap, c.Window)
+	}
+	return nil
+}
 
 // MemoryPressureEvictionConfiguration is the config of MemoryPressureEviction
 type MemoryPressureEvictionConfiguration struct {
-	RSSOveruseEvictionFilter     labels.Set
-	SystemPressureSyncPeriod     int
-	SystemPressureCoolDownPeriod int
-	WorkloadPath                 string
-	MemPressureSomeThreshold     int
-	MemPressureFullThreshold     int
-	MemPressureDuration          int
+	RSSOveruseEvictionFilter         labels.Set
+	SystemPressureSyncPeriod         int
+	SystemPressureUseWholePodRanking bool
+	SystemPressureTrend              SystemPressureTrendConfiguration
+	HostMemoryPSI                    HostMemoryPSIConfiguration
+	KubeletMemorySampleMaxAge        time.Duration
+	SystemPressureCoolDownPeriod     int
+	// WorkloadPaths contains normalized, non-overlapping absolute PSI roots.
+	WorkloadPaths            []string
+	MemPressureSomeThreshold int
+	MemPressureFullThreshold int
+	MemPressureDuration      int
 }
 
 // NewMemoryPressureEvictionPluginConfiguration returns a new MemoryPressureEvictionConfiguration
