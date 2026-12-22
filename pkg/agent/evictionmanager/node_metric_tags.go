@@ -23,11 +23,12 @@ import (
 	"sync"
 	"time"
 
+	clocks "k8s.io/utils/clock"
+
 	evictionconfig "github.com/kubewharf/katalyst-core/pkg/config/agent/eviction"
 	metanode "github.com/kubewharf/katalyst-core/pkg/metaserver/agent/node"
 	"github.com/kubewharf/katalyst-core/pkg/metrics"
 	"github.com/kubewharf/katalyst-core/pkg/util/general"
-	clocks "k8s.io/utils/clock"
 )
 
 // nodeMetricTags owns an in-memory snapshot for one agent node. Network I/O is

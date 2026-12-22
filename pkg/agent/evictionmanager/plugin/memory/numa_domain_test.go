@@ -63,6 +63,7 @@ func domainTestPod(qos, binding string) *v1.Pod {
 }
 
 func TestNumaEvictionUsesSustainedPressureAndDomainAvailableMemory(t *testing.T) {
+	t.Parallel()
 	conf := makeConf()
 	cfg := conf.GetDynamicConfiguration()
 	cfg.NumaSafeAvailableEvictionGateEnabled = true
@@ -110,6 +111,7 @@ func TestNumaEvictionUsesSustainedPressureAndDomainAvailableMemory(t *testing.T)
 }
 
 func TestNumaEvictionKeepsEmergencyIndependentOfLow(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name         string
 		enhanced     bool
@@ -134,7 +136,9 @@ func TestNumaEvictionKeepsEmergencyIndependentOfLow(t *testing.T) {
 			want:   pluginapi.ThresholdMetType_HARD_MET,
 		},
 	} {
+		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			conf := makeConf()
 			cfg := conf.GetDynamicConfiguration()
 			cfg.NumaSafeAvailableEvictionGateEnabled = tc.enhanced
@@ -164,6 +168,7 @@ func TestNumaEvictionKeepsEmergencyIndependentOfLow(t *testing.T) {
 }
 
 func TestBuildNumaDomains(t *testing.T) {
+	t.Parallel()
 	dedicated := func(bind string) *v1.Pod { return domainTestPod(apiconsts.PodAnnotationQoSLevelDedicatedCores, bind) }
 	shared := func(bind string) *v1.Pod { return domainTestPod(apiconsts.PodAnnotationQoSLevelSharedCores, bind) }
 	inactive := dedicated("2")
@@ -192,7 +197,9 @@ func TestBuildNumaDomains(t *testing.T) {
 		{"out of topology", []int{0, 1}, []*v1.Pod{dedicated("0,2")}, nil},
 		{"empty explicit result", []int{0, 1}, []*v1.Pod{emptyResult}, nil},
 	} {
+		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			domains, err := buildNumaDomains(machine.NewCPUSet(tc.nodes...), tc.pods, generic.NewQoSConfiguration())
 			if tc.want == nil {
 				require.Error(t, err)
@@ -208,6 +215,7 @@ func TestBuildNumaDomains(t *testing.T) {
 }
 
 func TestNumaDomainUsesTargetLowAndStrictDiscountedLimit(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		factor        float64
 		domainMissing bool
@@ -219,7 +227,9 @@ func TestNumaDomainUsesTargetLowAndStrictDiscountedLimit(t *testing.T) {
 		{0.25, false, actionReclaimedEviction},
 		{0, true, actionNoop},
 	} {
+		tc := tc
 		t.Run(fmt.Sprintf("factor=%g/missing=%t", tc.factor, tc.domainMissing), func(t *testing.T) {
+			t.Parallel()
 			p, err := makeNumaPressureEvictionPlugin(makeConf())
 			require.NoError(t, err)
 			p.metaServer.SetPodFetcher(&pod.PodFetcherStub{PodList: []*v1.Pod{

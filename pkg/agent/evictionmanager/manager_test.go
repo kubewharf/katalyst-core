@@ -916,8 +916,11 @@ func (p *roundContractEndpoint) GetTopEvictionPods(context.Context, *pluginapi.G
 }
 
 func TestEvictionManagerUsesCurrentRoundThreshold(t *testing.T) {
+	t.Parallel()
 	for _, dryRun := range []bool{false, true} {
+		dryRun := dryRun
 		t.Run(fmt.Sprintf("dryRun=%t", dryRun), func(t *testing.T) {
+			t.Parallel()
 			mgr := makeEvictionManager(t)
 			ep := &roundContractEndpoint{met: true, victim: pods[0]}
 			mgr.endpoints = map[string]endpointpkg.Endpoint{"round-contract": ep}

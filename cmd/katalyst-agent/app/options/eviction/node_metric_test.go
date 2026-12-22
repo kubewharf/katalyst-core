@@ -21,9 +21,10 @@ import (
 	"testing"
 	"time"
 
-	evictionconfig "github.com/kubewharf/katalyst-core/pkg/config/agent/eviction"
 	"github.com/stretchr/testify/require"
 	cliflag "k8s.io/component-base/cli/flag"
+
+	evictionconfig "github.com/kubewharf/katalyst-core/pkg/config/agent/eviction"
 )
 
 func TestEvictionNodeMetricFlags(t *testing.T) {
@@ -99,7 +100,9 @@ func TestEvictionNodeMetricValidation(t *testing.T) {
 		{"age-below-refresh", func(o *GenericEvictionOptions) { o.NodeMetricMaxAge = time.Second }},
 	}
 	for _, tc := range cases {
+		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			o := NewGenericEvictionOptions()
 			o.NodeMetricLabels = map[string]string{"scenario": "node_scenario"}
 			tc.change(o)

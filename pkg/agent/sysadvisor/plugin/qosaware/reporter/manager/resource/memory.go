@@ -326,6 +326,11 @@ func (m *memoryHeadroomManagerImpl) limitRecovery(current, smoothed map[int]int6
 	}
 	if net > maxStep {
 		scaleMemoryWindow(increases, maxStep+decrease)
+		// Floor division during scaling can drop the net increase below minStep.
+		net = sumMemoryWindow(increases) - decrease
+		if net > 0 && net < minStep {
+			return
+		}
 	}
 	for id, step := range increases {
 		current[id] += step

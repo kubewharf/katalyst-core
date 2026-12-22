@@ -29,6 +29,7 @@ import (
 )
 
 func TestGetActualNUMABindingResultSet(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name    string
 		result  *string
@@ -49,7 +50,9 @@ func TestGetActualNUMABindingResultSet(t *testing.T) {
 		{name: "invalid token", result: stringPointer("0,x"), wantErr: true},
 		{name: "overflow", result: stringPointer("999999999999999999999999"), wantErr: true},
 	} {
+		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			p := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{}}}
 			if tc.result != nil {
 				p.Annotations[apiconsts.PodAnnotationNUMABindResultKey] = *tc.result

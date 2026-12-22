@@ -270,6 +270,7 @@ func TestMemoryPressureEvictionConfigurationNumaSafeAvailableDefaults(t *testing
 }
 
 func TestNumaSafeReclaimableFactor(t *testing.T) {
+	t.Parallel()
 	for _, tt := range []struct {
 		input *float64
 		want  float64

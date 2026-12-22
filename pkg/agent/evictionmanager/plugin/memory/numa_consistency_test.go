@@ -49,6 +49,7 @@ func seedNumaTestPlan(p *NumaMemoryPressurePlugin) {
 }
 
 func TestNumaSamplingSerialOwnerAndTiming(t *testing.T) {
+	t.Parallel()
 	p, err := makeNumaPressureEvictionPlugin(makeConf())
 	require.NoError(t, err)
 	var active, maximum, calls int32
@@ -79,6 +80,7 @@ func TestNumaSamplingSerialOwnerAndTiming(t *testing.T) {
 }
 
 func TestNumaCachedSamplesAdvancePerDetection(t *testing.T) {
+	t.Parallel()
 	p, err := makeNumaPressureEvictionPlugin(makeConf())
 	require.NoError(t, err)
 	cfg := p.dynamicConfig.GetDynamicConfiguration()
@@ -110,12 +112,17 @@ func TestNumaCachedSamplesAdvancePerDetection(t *testing.T) {
 }
 
 func TestNumaRoundPlanSurvivesLaterBackgroundSamples(t *testing.T) {
+	t.Parallel()
 	for _, failure := range []bool{false, true} {
+		failure := failure
 		name := "recovery"
 		if failure {
 			name = "read failure"
 		}
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			numaHealthzTestMu.Lock()
+			defer numaHealthzTestMu.Unlock()
 			p, err := makeNumaPressureEvictionPlugin(makeConf())
 			require.NoError(t, err)
 			cfg := p.dynamicConfig.GetDynamicConfiguration()
@@ -161,9 +168,10 @@ func TestNumaRoundPlanSurvivesLaterBackgroundSamples(t *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, top.TargetPods, 1, "GetTop consumes the finalized detection, not a newer sample")
 			p.Lock()
-			require.Equal(t, generation, p.state.generation)
-			require.Equal(t, count, p.state.pressureCounts[0], "background samples never advance or erase counts")
+			gotGeneration, gotCount := p.state.generation, p.state.pressureCounts[0]
 			p.Unlock()
+			require.Equal(t, generation, gotGeneration)
+			require.Equal(t, count, gotCount, "background samples never advance or erase counts")
 			resp, err = p.ThresholdMet(context.Background(), nil)
 			require.NoError(t, err)
 			require.Equal(t, pluginapi.ThresholdMetType_NOT_MET, resp.MetType, "the next detection consumes recovery/failure")
@@ -175,6 +183,7 @@ func TestNumaRoundPlanSurvivesLaterBackgroundSamples(t *testing.T) {
 }
 
 func TestNumaRoundConfigurationSnapshot(t *testing.T) {
+	t.Parallel()
 	p, err := makeNumaPressureEvictionPlugin(makeConf())
 	require.NoError(t, err)
 	cfg := p.dynamicConfig.GetDynamicConfiguration()
@@ -214,6 +223,7 @@ func TestNumaRoundConfigurationSnapshot(t *testing.T) {
 }
 
 func TestNumaValidZeroLowUsesEffectiveGuard(t *testing.T) {
+	t.Parallel()
 	p, err := makeNumaPressureEvictionPlugin(makeConf())
 	require.NoError(t, err)
 	p.metaServer.SetPodFetcher(&pod.PodFetcherStub{})
@@ -234,6 +244,7 @@ func TestNumaValidZeroLowUsesEffectiveGuard(t *testing.T) {
 }
 
 func TestNumaSlowSampleRejectedAtDetection(t *testing.T) {
+	t.Parallel()
 	p, err := makeNumaPressureEvictionPlugin(makeConf())
 	require.NoError(t, err)
 	cfg := p.dynamicConfig.GetDynamicConfiguration()
@@ -253,6 +264,7 @@ func TestNumaSlowSampleRejectedAtDetection(t *testing.T) {
 }
 
 func TestNumaSampleMissingLowClearsNormalPressure(t *testing.T) {
+	t.Parallel()
 	p, err := makeNumaPressureEvictionPlugin(makeConf())
 	require.NoError(t, err)
 	p.dynamicConfig.GetDynamicConfiguration().NumaSafeAvailableEvictionGateEnabled = true
@@ -266,6 +278,7 @@ func TestNumaSampleMissingLowClearsNormalPressure(t *testing.T) {
 }
 
 func TestNumaMetricsFallbackCountsAcrossRounds(t *testing.T) {
+	t.Parallel()
 	p, err := makeNumaPressureEvictionPlugin(makeConf())
 	require.NoError(t, err)
 	cfg := p.dynamicConfig.GetDynamicConfiguration()
@@ -288,6 +301,7 @@ func TestNumaMetricsFallbackCountsAcrossRounds(t *testing.T) {
 }
 
 func TestNumaEmergencyElevenPlateau(t *testing.T) {
+	t.Parallel()
 	p, err := makeNumaPressureEvictionPlugin(makeConf())
 	require.NoError(t, err)
 	cfg := p.dynamicConfig.GetDynamicConfiguration().MemoryPressureEvictionConfiguration
@@ -337,8 +351,11 @@ func (e *numaTargetCountEmitter) counts() []int64 {
 }
 
 func TestNumaSelectionInFlightTransitions(t *testing.T) {
+	t.Parallel()
 	for _, transition := range []string{"new detection", "stop", "delegation", "cancel", "disable"} {
+		transition := transition
 		t.Run(transition, func(t *testing.T) {
+			t.Parallel()
 			p, err := makeNumaPressureEvictionPlugin(makeConf())
 			require.NoError(t, err)
 			p.memGuardPages, p.memGapPages, p.memLowReservePages = 0, 0, 0
@@ -385,7 +402,9 @@ func TestNumaSelectionInFlightTransitions(t *testing.T) {
 				require.NoError(t, err)
 				require.Equal(t, pluginapi.ThresholdMetType_HARD_MET, resp.MetType)
 			case "stop":
+				numaHealthzTestMu.Lock()
 				p.Stop()
+				numaHealthzTestMu.Unlock()
 			case "delegation":
 				p.SetDelegated(true)
 			case "cancel":
@@ -408,9 +427,10 @@ func TestNumaSelectionInFlightTransitions(t *testing.T) {
 			require.Empty(t, response.TargetPods)
 			require.Empty(t, emitter.counts(), "discarded selection must not emit a successful target count")
 			p.Lock()
-			require.Equal(t, version, p.state.generation)
-			require.Equal(t, plan, p.state.plan, "old selection does not mutate the current plan")
+			gotVersion, gotPlan := p.state.generation, p.state.plan
 			p.Unlock()
+			require.Equal(t, version, gotVersion)
+			require.Equal(t, plan, gotPlan, "old selection does not mutate the current plan")
 		})
 	}
 }
@@ -426,6 +446,7 @@ func (f *numaSelectionMetricsFetcher) GetNumaMetric(id int, name string) (utilme
 }
 
 func TestNumaSelectionDoesNotFetchIdleNumaMetrics(t *testing.T) {
+	t.Parallel()
 	p, err := makeNumaPressureEvictionPlugin(makeConf())
 	require.NoError(t, err)
 	fetcher := p.metaServer.MetricsFetcher.(*metric.FakeMetricsFetcher)

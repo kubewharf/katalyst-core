@@ -30,7 +30,14 @@ import (
 	"github.com/kubewharf/katalyst-core/pkg/util/machine"
 )
 
+// numaHealthzTestMu serializes parallel tests that share the global healthz
+// registration key EvictionPluginNameNumaMemoryPressure.
+var numaHealthzTestMu sync.Mutex
+
 func TestNumaLifecycleDelegationAndHotDisableClearPlan(t *testing.T) {
+	t.Parallel()
+	numaHealthzTestMu.Lock()
+	defer numaHealthzTestMu.Unlock()
 	p, err := makeNumaPressureEvictionPlugin(makeConf())
 	require.NoError(t, err)
 	p.sampler.reader = func() []machine.NormalZoneInfo {
@@ -45,9 +52,10 @@ func TestNumaLifecycleDelegationAndHotDisableClearPlan(t *testing.T) {
 	p.Unlock()
 	p.SetDelegated(true)
 	p.Lock()
-	require.Empty(t, p.state.plan.decisions)
-	require.Empty(t, p.state.pressureCounts)
+	decisionsLen, countsLen := len(p.state.plan.decisions), len(p.state.pressureCounts)
 	p.Unlock()
+	require.Zero(t, decisionsLen)
+	require.Zero(t, countsLen)
 	require.True(t, general.GetRegisterReadinessCheckResult()[general.HealthzCheckName(p.Name())].Ready)
 	p.SetDelegated(false)
 	p.Lock()
@@ -62,17 +70,22 @@ func TestNumaLifecycleDelegationAndHotDisableClearPlan(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, top.TargetPods)
 	p.Lock()
-	require.Equal(t, 12, p.state.pressureCounts[0], "selection does not own count resets")
+	gotCount := p.state.pressureCounts[0]
 	p.Unlock()
+	require.Equal(t, 12, gotCount, "selection does not own count resets")
 	_, err = p.ThresholdMet(context.Background(), nil)
 	require.NoError(t, err)
 	p.Lock()
-	require.Empty(t, p.state.plan.decisions, "disabled detection clears the old round")
-	require.Empty(t, p.state.pressureCounts)
+	decisionsLen, countsLen = len(p.state.plan.decisions), len(p.state.pressureCounts)
 	p.Unlock()
+	require.Zero(t, decisionsLen, "disabled detection clears the old round")
+	require.Zero(t, countsLen)
 }
 
 func TestNumaLifecycleRestart(t *testing.T) {
+	t.Parallel()
+	numaHealthzTestMu.Lock()
+	defer numaHealthzTestMu.Unlock()
 	p, err := makeNumaPressureEvictionPlugin(makeConf())
 	require.NoError(t, err)
 	defer p.Stop()
@@ -99,6 +112,9 @@ func TestNumaLifecycleRestart(t *testing.T) {
 }
 
 func TestNumaLifecycleStopWaitsForReadAndConcurrentRestart(t *testing.T) {
+	t.Parallel()
+	numaHealthzTestMu.Lock()
+	defer numaHealthzTestMu.Unlock()
 	p, err := makeNumaPressureEvictionPlugin(makeConf())
 	require.NoError(t, err)
 	cfg := p.dynamicConfig.GetDynamicConfiguration()
@@ -209,6 +225,9 @@ func TestNumaLifecycleStopWaitsForReadAndConcurrentRestart(t *testing.T) {
 }
 
 func TestNumaLifecycleDisabledHeartbeat(t *testing.T) {
+	t.Parallel()
+	numaHealthzTestMu.Lock()
+	defer numaHealthzTestMu.Unlock()
 	p, err := makeNumaPressureEvictionPlugin(makeConf())
 	require.NoError(t, err)
 	conf := p.dynamicConfig.GetDynamicConfiguration()

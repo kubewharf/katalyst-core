@@ -23,6 +23,7 @@ import (
 )
 
 func TestStopControlResetAndGracePeriod(t *testing.T) {
+	t.Parallel()
 	sc := NewStopControl(time.Now().Add(-2 * endpointStopGracePeriod))
 	if !sc.IsStopped() || !sc.StopGracePeriodExpired() {
 		t.Fatal("old stop must expire its grace period")
@@ -42,6 +43,7 @@ func TestStopControlResetAndGracePeriod(t *testing.T) {
 }
 
 func TestStopControlConcurrentReset(t *testing.T) {
+	t.Parallel()
 	sc := NewStopControl(time.Time{})
 	var wg sync.WaitGroup
 	for i := 0; i < 4; i++ {

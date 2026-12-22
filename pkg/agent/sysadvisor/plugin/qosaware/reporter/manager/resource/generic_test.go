@@ -452,6 +452,7 @@ func TestGenericHeadroomManager_DefaultMemoryNUMARatioIsUnchanged(t *testing.T) 
 }
 
 func TestMemoryHeadroomWindowRunUsesMemoryPolicy(t *testing.T) {
+	t.Parallel()
 	m, advisor := newTestMemoryHeadroomWindow(t, time.Minute, time.Minute, "average")
 	advisor.total.Set(50)
 	advisor.numa = map[int]resource.Quantity{0: resource.MustParse("50")}
@@ -473,6 +474,7 @@ func TestMemoryHeadroomWindowRunUsesMemoryPolicy(t *testing.T) {
 }
 
 func TestMemoryHeadroomWindowWaitsForFirstFullWindow(t *testing.T) {
+	t.Parallel()
 	m, advisor := newTestMemoryHeadroomWindow(t, 3*time.Minute, time.Minute, "average")
 	for _, sample := range [][2]int64{{90, 30}, {30, 30}} {
 		syncMemoryWindowSample(m, advisor, sample[0], sample[1])
@@ -520,8 +522,11 @@ func TestMemoryHeadroomWindowWaitsForFirstFullWindow(t *testing.T) {
 }
 
 func TestMemoryHeadroomWindowFastDecreaseSlowRecovery(t *testing.T) {
+	t.Parallel()
 	for _, aggregate := range []string{"average", "percentile"} {
+		aggregate := aggregate
 		t.Run(aggregate, func(t *testing.T) {
+			t.Parallel()
 			m, advisor := newTestMemoryHeadroomWindow(t, 3*time.Minute, time.Minute, aggregate)
 			for i := 0; i < 3; i++ {
 				syncMemoryWindowSample(m, advisor, 50, 50)
@@ -538,6 +543,7 @@ func TestMemoryHeadroomWindowFastDecreaseSlowRecovery(t *testing.T) {
 }
 
 func TestMemoryHeadroomWindowLimitsPublishedValuesAfterReserve(t *testing.T) {
+	t.Parallel()
 	m, advisor := newTestMemoryHeadroomWindow(t, time.Minute, time.Minute, "average")
 	original := m.getReclaimOptions
 	reserve, minimum := resource.MustParse("100"), resource.MustParse("0")
@@ -581,6 +587,7 @@ func TestMemoryHeadroomWindowLimitsPublishedValuesAfterReserve(t *testing.T) {
 }
 
 func TestMemoryHeadroomWindowMinStepAndMultiNUMANetRecovery(t *testing.T) {
+	t.Parallel()
 	// 1. Per-NUMA MinStep and node-wide net MinStep only constrain recovery, never decreases.
 	m, advisor := newTestMemoryHeadroomWindow(t, time.Minute, time.Minute, "average")
 	reportMemoryWindowSample(t, m, advisor, 50, 50, 50, 50)
@@ -680,6 +687,7 @@ func TestMemoryHeadroomWindowDoesNotRecoverFromExpiredSamples(t *testing.T) {
 }
 
 func TestMemoryHeadroomWindowPublishesZeroForIneligibleNUMAs(t *testing.T) {
+	t.Parallel()
 	m, advisor := newTestMemoryHeadroomWindow(t, time.Minute, time.Minute, "average")
 	reportMemoryWindowSample(t, m, advisor, 50, 50, 50, 50)
 	advisor.total.Set(50)
@@ -694,6 +702,7 @@ func TestMemoryHeadroomWindowPublishesZeroForIneligibleNUMAs(t *testing.T) {
 }
 
 func TestMemoryHeadroomWindowReenableUsesFreshWindow(t *testing.T) {
+	t.Parallel()
 	m, advisor := newTestMemoryHeadroomWindow(t, 2*time.Minute, time.Minute, "average")
 	syncMemoryWindowSample(m, advisor, 50, 50)
 	reportMemoryWindowSample(t, m, advisor, 50, 50, 50, 50)
@@ -707,6 +716,7 @@ func TestMemoryHeadroomWindowReenableUsesFreshWindow(t *testing.T) {
 }
 
 func TestMemoryHeadroomWindowRecoveryUsesSuccessfulPublication(t *testing.T) {
+	t.Parallel()
 	m, advisor := newTestMemoryHeadroomWindow(t, time.Minute, time.Minute, "average")
 	cache := m.metaCache
 	m.metaCache = failingWindowMetaCache{cache}
@@ -728,6 +738,7 @@ func TestMemoryHeadroomWindowRecoveryUsesSuccessfulPublication(t *testing.T) {
 }
 
 func TestMemoryHeadroomWindowFastDropOnlyLowersAndFeedsValley(t *testing.T) {
+	t.Parallel()
 	m, advisor := newTestMemoryHeadroomWindow(t, 3*time.Minute, time.Minute, "average")
 	// Before initialization, fastDrop must not publish or write placeholders.
 	probeMemoryWindowSample(m, advisor, 10, 10)
@@ -754,8 +765,11 @@ func TestMemoryHeadroomWindowFastDropOnlyLowersAndFeedsValley(t *testing.T) {
 }
 
 func TestMemoryHeadroomWindowLargeFastDropResetsWindow(t *testing.T) {
+	t.Parallel()
 	for _, aggregate := range []string{"average", "percentile"} {
+		aggregate := aggregate
 		t.Run(aggregate, func(t *testing.T) {
+			t.Parallel()
 			m, advisor := newTestMemoryHeadroomWindow(t, 3*time.Minute, time.Minute, aggregate)
 			for i := 0; i < 3; i++ {
 				syncMemoryWindowSample(m, advisor, 50, 50)
@@ -777,6 +791,7 @@ func TestMemoryHeadroomWindowLargeFastDropResetsWindow(t *testing.T) {
 }
 
 func TestMemoryHeadroomWindowSmallFastDropKeepsWindow(t *testing.T) {
+	t.Parallel()
 	m, advisor := newTestMemoryHeadroomWindow(t, 3*time.Minute, time.Minute, "average")
 	for i := 0; i < 3; i++ {
 		syncMemoryWindowSample(m, advisor, 50, 50)
@@ -789,6 +804,7 @@ func TestMemoryHeadroomWindowSmallFastDropKeepsWindow(t *testing.T) {
 }
 
 func TestMemoryHeadroomWindowRunProbesFastDrop(t *testing.T) {
+	t.Parallel()
 	m, advisor := newTestMemoryHeadroomWindow(t, time.Hour, time.Hour, "average")
 	advisor.total.Set(50)
 	advisor.numa = map[int]resource.Quantity{0: resource.MustParse("50")}
@@ -823,6 +839,60 @@ func TestMemoryHeadroomWindowRunProbesFastDrop(t *testing.T) {
 		q := got[0]
 		return q.Value() == 10
 	}, 2*time.Second, 5*time.Millisecond)
+}
+
+func TestMemoryHeadroomWindowNetMinStepAfterScaling(t *testing.T) {
+	t.Parallel()
+
+	// 3 NUMAs via a custom 3-node topology (or 4 NUMAs where the 4th stays constant).
+	cpuTopology, err := machine.GenerateDummyCPUTopology(96, 2, 4)
+	require.NoError(t, err)
+	metaServer := &metaserver.MetaServer{
+		MetaAgent: &agent.MetaAgent{
+			KatalystMachineInfo: &machine.KatalystMachineInfo{
+				MachineInfo: &info.MachineInfo{NumCores: 96, MemoryCapacity: 500 << 30},
+				CPUTopology: cpuTopology,
+			},
+		},
+		ServiceProfilingManager: &spd.DummyServiceProfilingManager{},
+	}
+	conf := config.NewConfiguration()
+	conf.GetDynamicConfiguration().EnableReclaim = true
+	conf.HeadroomReporterSyncPeriod = time.Minute
+	conf.HeadroomReporterSlidingWindowTime = time.Minute
+	conf.HeadroomReporterSlidingWindowAggregateFunction = "average"
+	conf.HeadroomReporterSlidingWindowMinStep[v1.ResourceMemory] = resource.MustParse("2")
+	conf.HeadroomReporterSlidingWindowMaxStep[v1.ResourceMemory] = resource.MustParse("2")
+	advisor := &staticSubResourceAdvisor{}
+	mgr, err := NewMemoryHeadroomManager(metrics.DummyMetrics{}, metaServer, newTestMetaCache(t), conf, &staticResourceAdvisor{subAdvisor: advisor})
+	require.NoError(t, err)
+	m := mgr.(*memoryHeadroomManagerImpl)
+
+	sync4 := func(v0, v1n, v2, v3 int64) {
+		advisor.total.Set(v0 + v1n + v2 + v3)
+		advisor.numa = map[int]resource.Quantity{
+			0: *resource.NewQuantity(v0, resource.BinarySI),
+			1: *resource.NewQuantity(v1n, resource.BinarySI),
+			2: *resource.NewQuantity(v2, resource.BinarySI),
+			3: *resource.NewQuantity(v3, resource.BinarySI),
+		}
+		m.sync(context.Background())
+	}
+	assert4 := func(w0, w1, w2, w3 int64) {
+		t.Helper()
+		got, err := m.GetNumaAllocatable()
+		require.NoError(t, err)
+		require.Len(t, got, 4)
+		q0, q1, q2, q3 := got[0], got[1], got[2], got[3]
+		require.Equal(t, []int64{w0, w1, w2, w3}, []int64{q0.Value(), q1.Value(), q2.Value(), q3.Value()})
+	}
+
+	sync4(50, 50, 50, 50)
+	assert4(50, 50, 50, 50)
+	// NUMA 0 drops by 1; NUMA 1 and 2 each cap to +2 (sum 4), scaled to budget 2+1=3 -> floor 1 each.
+	// Post-scale net increase is (1+1)-1 = 1 < MinStep (2), so increases are withheld while drop applies.
+	sync4(49, 70, 70, 50)
+	assert4(49, 50, 50, 50)
 }
 
 type failingWindowMetaCache struct{ metacache.MetaCache }
