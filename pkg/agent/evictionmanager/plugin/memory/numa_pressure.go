@@ -57,8 +57,6 @@ const (
 	minDuration = 2
 )
 
-var hostZoneInfoFile = "/proc/zoneinfo"
-
 // NewNumaMemoryPressureEvictionPlugin returns a new MemoryPressureEvictionPlugin
 func NewNumaMemoryPressureEvictionPlugin(_ *client.GenericClientSet, _ events.EventRecorder,
 	metaServer *metaserver.MetaServer, emitter metrics.MetricEmitter, conf *config.Configuration,
@@ -68,6 +66,7 @@ func NewNumaMemoryPressureEvictionPlugin(_ *client.GenericClientSet, _ events.Ev
 		emitter:                        emitter,
 		StopControl:                    process.NewStopControl(time.Time{}),
 		metaServer:                     metaServer,
+		zoneInfoFile:                   consts.ProcZoneInfoPath,
 		dynamicConfig:                  conf.DynamicAgentConfiguration,
 		reclaimedPodFilter:             conf.CheckReclaimedQoSForPod,
 		numaActionMap:                  make(map[int]int),
@@ -106,6 +105,7 @@ type NumaMemoryPressurePlugin struct {
 	reclaimedPodFilter func(pod *v1.Pod) (bool, error)
 	pluginName         string
 	metaServer         *metaserver.MetaServer
+	zoneInfoFile       string
 	evictionHelper     *EvictionHelper
 
 	dynamicConfig *dynamic.DynamicAgentConfiguration
@@ -172,7 +172,7 @@ func (n *NumaMemoryPressurePlugin) detectNumaPressures() error {
 	n.numaWatermarkSnapshotMap = make(map[int]*numaWatermarkSnapshot)
 
 	// step1, check zoneinfo
-	zoneinfo := machine.GetNormalZoneInfo(hostZoneInfoFile)
+	zoneinfo := machine.GetNormalZoneInfo(n.zoneInfoFile)
 	for _, numaID := range n.metaServer.CPUDetails.NUMANodes().ToSliceNoSortInt() {
 		n.numaActionMap[numaID] = actionNoop
 		if _, ok := n.numaFreeBelowWatermarkTimesMap[numaID]; !ok {
