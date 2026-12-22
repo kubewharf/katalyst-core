@@ -19,14 +19,12 @@ package plugin
 import (
 	"errors"
 	"os"
-	"sync"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 
 	v1alpha1 "github.com/kubewharf/katalyst-api/pkg/apis/config/v1alpha1"
-
 	"github.com/kubewharf/katalyst-core/pkg/agent/qrm-plugins/memory/dynamicpolicy/memoryadvisor"
 	tmoconf "github.com/kubewharf/katalyst-core/pkg/config/agent/dynamic/tmo"
 	"github.com/kubewharf/katalyst-core/pkg/consts"
@@ -36,9 +34,6 @@ import (
 	"github.com/kubewharf/katalyst-core/pkg/metrics"
 	utilmetric "github.com/kubewharf/katalyst-core/pkg/util/metric"
 )
-
-// Shared with upstream TMO configuration tests after merging the current main branch.
-var transparentMemoryOffloadingTestMutex sync.Mutex //nolint:deadcode // Used by upstream tests absent from the split stack base.
 
 type mockDirEntry struct {
 	name  string

@@ -19,6 +19,7 @@ package client
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -31,10 +32,109 @@ import (
 	apitypes "k8s.io/apimachinery/pkg/types"
 
 	"github.com/kubewharf/katalyst-core/pkg/metaserver/agent/metric/provisioner/malachite/types"
+	metrictypes "github.com/kubewharf/katalyst-core/pkg/metaserver/agent/metric/types"
 	"github.com/kubewharf/katalyst-core/pkg/metaserver/agent/pod"
 	"github.com/kubewharf/katalyst-core/pkg/metrics"
 	"github.com/kubewharf/katalyst-core/pkg/util/cgroup/common"
 )
+
+type sourceOwnershipPodFetcher struct {
+	pod.PodFetcherStub
+	handled      bool
+	resolveErr   error
+	resolveCalls int
+	resolveCtx   context.Context
+}
+
+func (f *sourceOwnershipPodFetcher) GetPodMetricTargets(context.Context) ([]metrictypes.PodMetricTarget, error) {
+	return nil, nil
+}
+
+func (f *sourceOwnershipPodFetcher) ResolvePodMetricTarget(ctx context.Context, p *v1.Pod) (metrictypes.PodMetricTarget, bool, error) {
+	f.resolveCalls++
+	f.resolveCtx = ctx
+	if p.UID == "target" {
+		return metrictypes.PodMetricTarget{}, f.handled, f.resolveErr
+	}
+	return metrictypes.PodMetricTarget{}, false, nil
+}
+
+func TestContainerInventoryUsesResolvedSourceOwnership(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name       string
+		handled    bool
+		resolveErr error
+		include    bool
+	}{
+		{name: "whole-pod", handled: true},
+		{name: "mapping-unavailable", handled: true, resolveErr: errors.New("mapping not initialized")},
+		{name: "terminal-target-gone", handled: true, resolveErr: metrictypes.ErrPodMetricTargetGone},
+		{name: "source-unknown", resolveErr: errors.New("target source unavailable")},
+		{name: "container", include: true},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			fetcher := &sourceOwnershipPodFetcher{
+				PodFetcherStub: pod.PodFetcherStub{PodList: []*v1.Pod{
+					{ObjectMeta: metav1.ObjectMeta{UID: "target"}},
+					{ObjectMeta: metav1.ObjectMeta{UID: "ordinary"}},
+				}},
+				handled: tc.handled, resolveErr: tc.resolveErr,
+			}
+			client := NewMalachiteClient(fetcher, metrics.DummyMetrics{})
+			stats, err := client.GetAllPodContainersStats(ctx)
+			assert.NoError(t, err)
+			want := map[string]bool{"ordinary": true}
+			if tc.include {
+				want["target"] = true
+			}
+			assert.Equal(t, want, stats.PodUIDSet)
+			assert.Equal(t, 2, fetcher.resolveCalls)
+			assert.Same(t, ctx, fetcher.resolveCtx)
+		})
+	}
+}
+
+type resolveErrorPodFetcher struct {
+	pod.PodFetcherStub
+	errUID string
+}
+
+func (f *resolveErrorPodFetcher) GetPodMetricTargets(context.Context) ([]metrictypes.PodMetricTarget, error) {
+	return nil, nil
+}
+
+func (f *resolveErrorPodFetcher) ResolvePodMetricTarget(
+	_ context.Context,
+	p *v1.Pod,
+) (metrictypes.PodMetricTarget, bool, error) {
+	if string(p.UID) == f.errUID {
+		return metrictypes.PodMetricTarget{}, false, errors.New("target source unavailable")
+	}
+	return metrictypes.PodMetricTarget{}, false, nil
+}
+
+func TestGetAllPodContainersStatsSkipsPodWhenMetricTargetResolutionFails(t *testing.T) {
+	t.Parallel()
+
+	fetcher := &resolveErrorPodFetcher{
+		PodFetcherStub: pod.PodFetcherStub{PodList: []*v1.Pod{
+			{ObjectMeta: metav1.ObjectMeta{UID: "bad"}},
+			{ObjectMeta: metav1.ObjectMeta{UID: "good"}},
+		}},
+		errUID: "bad",
+	}
+	client := NewMalachiteClient(fetcher, metrics.DummyMetrics{})
+
+	stats, err := client.GetAllPodContainersStats(context.Background())
+	assert.NoError(t, err)
+	assert.Equal(t, map[string]bool{"good": true}, stats.PodUIDSet)
+	assert.Empty(t, stats.Stats)
+}
 
 func TestGetPodContainerStats(t *testing.T) {
 	t.Parallel()
@@ -160,8 +260,9 @@ func TestGetPodContainerStats(t *testing.T) {
 	})
 
 	stats, err := malachiteClient.GetAllPodContainersStats(context.Background())
-	assert.NoError(t, err)
-	assert.Equal(t, 0, len(stats))
+	assert.Error(t, err)
+	assert.Empty(t, stats.Stats)
+	assert.Len(t, stats.PodUIDSet, 4)
 
 	relativePathFunc := func(podUID, containerId string) (string, error) {
 		return path.Join(fmt.Sprintf("%s%s", common.PodCgroupPathPrefix, podUID), containerId), nil
@@ -169,18 +270,19 @@ func TestGetPodContainerStats(t *testing.T) {
 	malachiteClient.relativePathFunc = &relativePathFunc
 
 	stats, err = malachiteClient.GetAllPodContainersStats(context.Background())
-	assert.NoError(t, err)
-	assert.Equal(t, 3, len(stats))
+	assert.Error(t, err)
+	assert.Len(t, stats.Stats, 3)
+	assert.Len(t, stats.PodUIDSet, 4)
 
-	assert.NotNil(t, stats["p-uid1"]["p1-c-name1"].V1)
-	assert.Nil(t, stats["p-uid1"]["p1-c-name1"].V2)
+	assert.NotNil(t, stats.Stats["p-uid1"]["p1-c-name1"].V1)
+	assert.Nil(t, stats.Stats["p-uid1"]["p1-c-name1"].V2)
 
-	assert.NotNil(t, stats["p-uid1"]["p1-c-name2"].V2)
-	assert.Nil(t, stats["p-uid1"]["p1-c-name2"].V1)
+	assert.NotNil(t, stats.Stats["p-uid1"]["p1-c-name2"].V2)
+	assert.Nil(t, stats.Stats["p-uid1"]["p1-c-name2"].V1)
 
-	assert.NotNil(t, stats["p-uid2"]["p2-c-name1"].V1)
-	assert.Nil(t, stats["p-uid2"]["p2-c-name1"].V2)
+	assert.NotNil(t, stats.Stats["p-uid2"]["p2-c-name1"].V1)
+	assert.Nil(t, stats.Stats["p-uid2"]["p2-c-name1"].V2)
 
-	assert.NotNil(t, stats["p-uid3"]["p3-c-name1"].V2)
-	assert.Nil(t, stats["p-uid3"]["p3-c-name1"].V1)
+	assert.NotNil(t, stats.Stats["p-uid3"]["p3-c-name1"].V2)
+	assert.Nil(t, stats.Stats["p-uid3"]["p3-c-name1"].V1)
 }

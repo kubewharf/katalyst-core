@@ -54,6 +54,8 @@ func generateTestMetaServer(pods []*v1.Pod) *metaserver.MetaServer {
 
 func TestManagerImpl_UpdateCPUBurst(t *testing.T) {
 	t.Parallel()
+	burstSandboxTestMutex.Lock()
+	defer burstSandboxTestMutex.Unlock()
 	type resultState map[string]uint64
 
 	tests := []struct {
