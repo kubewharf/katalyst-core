@@ -822,3 +822,33 @@ func TestCPUPressureSuppression_IsolatesGroupMetricFailureWithinTier(t *testing.
 	require.Len(t, resp.TargetPods, 1)
 	assert.Equal(t, healthyGroupEntry.PodName, resp.TargetPods[0].Name)
 }
+
+func TestCPUPressureSuppression_ConfigRejectionResetsMetricsHistory(t *testing.T) {
+	t.Parallel()
+
+	conf := makeSuppressionUsageCPUPressureEvictionConf()
+	podEntry := makeSuppressionReclaimAllocation(string(uuid.NewUUID()), "pod-1", 15, "1.2")
+	p, store, _ := setupSuppressionUsageCPUPressureEvictionPlugin(t, conf, podEntry)
+
+	setReclaimPoolMetrics(store, time.Now(), 8, 1000)
+	runSuppressionUsageSyncs(p, testSuppressionUsageRingSize)
+
+	metResp, err := p.ThresholdMet(context.TODO(), &evictionpluginapi.GetThresholdMetRequest{})
+	require.NoError(t, err)
+	require.Equal(t, evictionpluginapi.ThresholdMetType_HARD_MET, metResp.MetType)
+
+	// reject an invalid dynamic config: both over stats and buffered samples must be cleared.
+	supConf := &conf.GetDynamicConfiguration().CPUPressureEvictionConfiguration.SuppressionUsageCPUPressureEvictionConfiguration
+	supConf.SoftCPUUsageThreshold = math.NaN()
+	p.sync(context.TODO())
+	assert.Empty(t, p.suppressionOverStats)
+	assert.Empty(t, p.metricsHistory.Inner)
+
+	// restore valid config and push one fresh sample (1/3 < 0.5): must NOT
+	// combine with pre-rejection samples to re-trigger HARD_MET.
+	supConf.SoftCPUUsageThreshold = testSuppressionSoftUsage
+	runSuppressionUsageSyncs(p, 1)
+	metResp, err = p.ThresholdMet(context.TODO(), &evictionpluginapi.GetThresholdMetRequest{})
+	require.NoError(t, err)
+	assert.Equal(t, evictionpluginapi.ThresholdMetType_NOT_MET, metResp.MetType)
+}

@@ -764,54 +764,12 @@ func (p *CPUPressureSuppression) prepareSuppressionSync(ctx context.Context, con
 		p.resetMetricsHistory()
 		return state.AllocationStateSnapshot{}, machine.CPUSet{}, nil, fmt.Errorf("suppression usage eviction disabled")
 	}
-	if config.MetricRingSize <= 0 {
-		general.Errorf("invalid metric ring size %d", config.MetricRingSize)
-		return state.AllocationStateSnapshot{}, machine.CPUSet{}, nil, fmt.Errorf("invalid metric ring size %d", config.MetricRingSize)
-	}
-	// the CRD path copies float thresholds without validation, so reject
-	// non-finite values before range checks (NaN compares false against bounds).
-	if math.IsNaN(config.ThresholdMetPercentage) || math.IsInf(config.ThresholdMetPercentage, 0) ||
-		math.IsNaN(config.SoftSuppressionRateThreshold) || math.IsInf(config.SoftSuppressionRateThreshold, 0) ||
-		math.IsNaN(config.HardSuppressionRateThreshold) || math.IsInf(config.HardSuppressionRateThreshold, 0) ||
-		math.IsNaN(config.SoftCPUUsageThreshold) || math.IsInf(config.SoftCPUUsageThreshold, 0) ||
-		math.IsNaN(config.HardCPUUsageThreshold) || math.IsInf(config.HardCPUUsageThreshold, 0) {
-		general.Errorf("invalid non-finite suppression usage thresholds: thresholdMetPercentage=%v softRate=%v hardRate=%v softCPUUsage=%v hardCPUUsage=%v",
-			config.ThresholdMetPercentage, config.SoftSuppressionRateThreshold, config.HardSuppressionRateThreshold,
-			config.SoftCPUUsageThreshold, config.HardCPUUsageThreshold)
-		return state.AllocationStateSnapshot{}, machine.CPUSet{}, nil, fmt.Errorf("invalid non-finite suppression usage thresholds: thresholdMetPercentage=%v softRate=%v hardRate=%v softCPUUsage=%v hardCPUUsage=%v",
-			config.ThresholdMetPercentage, config.SoftSuppressionRateThreshold, config.HardSuppressionRateThreshold,
-			config.SoftCPUUsageThreshold, config.HardCPUUsageThreshold)
-	}
-	// the CRD path copies ThresholdMetPercentage without validation, so reject a
-	// non-positive or greater-than-1 value here: <=0 would make the sustained
-	// check always pass (hardCount/ringSize >= 0), while >1 silently disables it
-	if config.ThresholdMetPercentage <= 0 || config.ThresholdMetPercentage > 1 {
-		general.Errorf("invalid threshold met percentage %v, must be in (0, 1]", config.ThresholdMetPercentage)
-		return state.AllocationStateSnapshot{}, machine.CPUSet{}, nil, fmt.Errorf("invalid threshold met percentage %v, must be in (0, 1]", config.ThresholdMetPercentage)
-	}
-
-	// validate the soft/hard threshold relationship and ranges: the hard
-	// suppression-rate threshold must not be below the soft one (otherwise the
-	// hard tier can be met before the soft tier), and the CPU usage thresholds
-	// are ratios that must stay within [0, 1].
-	if config.SoftSuppressionRateThreshold < 0 || config.HardSuppressionRateThreshold < 0 {
-		general.Errorf("invalid suppression rate threshold: soft=%v hard=%v, must be non-negative",
-			config.SoftSuppressionRateThreshold, config.HardSuppressionRateThreshold)
-		return state.AllocationStateSnapshot{}, machine.CPUSet{}, nil, fmt.Errorf("invalid suppression rate threshold: soft=%v hard=%v, must be non-negative",
-			config.SoftSuppressionRateThreshold, config.HardSuppressionRateThreshold)
-	}
-	if config.HardSuppressionRateThreshold < config.SoftSuppressionRateThreshold {
-		general.Errorf("invalid suppression rate thresholds: hard %v < soft %v, hard must be no less than soft",
-			config.HardSuppressionRateThreshold, config.SoftSuppressionRateThreshold)
-		return state.AllocationStateSnapshot{}, machine.CPUSet{}, nil, fmt.Errorf("invalid suppression rate thresholds: hard %v < soft %v, hard must be no less than soft",
-			config.HardSuppressionRateThreshold, config.SoftSuppressionRateThreshold)
-	}
-	if config.SoftCPUUsageThreshold < 0 || config.SoftCPUUsageThreshold > 1 ||
-		config.HardCPUUsageThreshold < 0 || config.HardCPUUsageThreshold > 1 {
-		general.Errorf("invalid cpu usage threshold: soft=%v hard=%v, must be within [0, 1]",
-			config.SoftCPUUsageThreshold, config.HardCPUUsageThreshold)
-		return state.AllocationStateSnapshot{}, machine.CPUSet{}, nil, fmt.Errorf("invalid cpu usage threshold: soft=%v hard=%v, must be within [0, 1]",
-			config.SoftCPUUsageThreshold, config.HardCPUUsageThreshold)
+	if err := validateSuppressionUsageConfig(config); err != nil {
+		general.Errorf("%v", err)
+		// clear accumulated samples so restoring a valid config cannot combine
+		// a fresh sample with pre-rejection history.
+		p.resetMetricsHistory()
+		return state.AllocationStateSnapshot{}, machine.CPUSet{}, nil, err
 	}
 
 	// rebuild the metric history when the ring size changes via the dynamic
@@ -840,6 +798,47 @@ func (p *CPUPressureSuppression) prepareSuppressionSync(ctx context.Context, con
 	}
 	reclaimPods := native.FilterPods(pods, p.conf.CheckReclaimedQoSForPod)
 	return allocation, poolCPUSet, reclaimPods, nil
+}
+
+// validateSuppressionUsageConfig validates the numeric suppression usage
+// config fields that may bypass CLI validation on the dynamic CRD path.
+func validateSuppressionUsageConfig(config *SuppressionUsageCPUPressureEvictionConfig) error {
+	if config.MetricRingSize <= 0 {
+		return fmt.Errorf("invalid metric ring size %d", config.MetricRingSize)
+	}
+	// the CRD path copies float thresholds without validation, so reject
+	// non-finite values before range checks (NaN compares false against bounds).
+	if math.IsNaN(config.ThresholdMetPercentage) || math.IsInf(config.ThresholdMetPercentage, 0) ||
+		math.IsNaN(config.SoftSuppressionRateThreshold) || math.IsInf(config.SoftSuppressionRateThreshold, 0) ||
+		math.IsNaN(config.HardSuppressionRateThreshold) || math.IsInf(config.HardSuppressionRateThreshold, 0) ||
+		math.IsNaN(config.SoftCPUUsageThreshold) || math.IsInf(config.SoftCPUUsageThreshold, 0) ||
+		math.IsNaN(config.HardCPUUsageThreshold) || math.IsInf(config.HardCPUUsageThreshold, 0) {
+		return fmt.Errorf("invalid non-finite suppression usage thresholds: thresholdMetPercentage=%v softRate=%v hardRate=%v softCPUUsage=%v hardCPUUsage=%v",
+			config.ThresholdMetPercentage, config.SoftSuppressionRateThreshold, config.HardSuppressionRateThreshold,
+			config.SoftCPUUsageThreshold, config.HardCPUUsageThreshold)
+	}
+	// <=0 would make the sustained check always pass (hardCount/ringSize >= 0),
+	// while >1 silently disables it.
+	if config.ThresholdMetPercentage <= 0 || config.ThresholdMetPercentage > 1 {
+		return fmt.Errorf("invalid threshold met percentage %v, must be in (0, 1]", config.ThresholdMetPercentage)
+	}
+	// the hard suppression-rate threshold must not be below the soft one
+	// (otherwise the hard tier can be met before the soft tier), and the CPU
+	// usage thresholds are ratios that must stay within [0, 1].
+	if config.SoftSuppressionRateThreshold < 0 || config.HardSuppressionRateThreshold < 0 {
+		return fmt.Errorf("invalid suppression rate threshold: soft=%v hard=%v, must be non-negative",
+			config.SoftSuppressionRateThreshold, config.HardSuppressionRateThreshold)
+	}
+	if config.HardSuppressionRateThreshold < config.SoftSuppressionRateThreshold {
+		return fmt.Errorf("invalid suppression rate thresholds: hard %v < soft %v, hard must be no less than soft",
+			config.HardSuppressionRateThreshold, config.SoftSuppressionRateThreshold)
+	}
+	if config.SoftCPUUsageThreshold < 0 || config.SoftCPUUsageThreshold > 1 ||
+		config.HardCPUUsageThreshold < 0 || config.HardCPUUsageThreshold > 1 {
+		return fmt.Errorf("invalid cpu usage threshold: soft=%v hard=%v, must be within [0, 1]",
+			config.SoftCPUUsageThreshold, config.HardCPUUsageThreshold)
+	}
+	return nil
 }
 
 // resetMetricsHistory drops all buffered samples while preserving the previously
