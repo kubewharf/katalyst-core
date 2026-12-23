@@ -1067,11 +1067,12 @@ func TestNumaMemCompactPeriodicReadiness(t *testing.T) {
 	// t=0: falling-edge compaction of NUMA 0.
 	doNumaMemCompact(coreconfig.NewConfiguration(), metaServer, emitter, true, interval, degradedThreshold, false, 3)
 	assert.Equal(t, []int{0}, *compacted)
-	idleTags := map[string]string{"numa_id": "0", "idle_numa": "true"}
-	assert.Equal(t, idleTags, emitter.intTags[metricNameMemoryCompact])
-	assert.Equal(t, idleTags, emitter.intTags[metricNameMemoryCompactCost])
-	assert.Equal(t, idleTags, emitter.intTags[metricNameNumaMemCompactTHPOrderPlusFreeSizeDiffBytes])
-	assert.Equal(t, idleTags, emitter.floatTags[metricNameNumaMemCompactTHPUnusableIndexDiff])
+	initialTags := map[string]string{"numa_id": "0", "compact_type": "initial"}
+	assert.Equal(t, initialTags, emitter.intTags[metricNameMemoryCompact])
+	assert.Equal(t, initialTags, emitter.intTags[metricNameMemoryCompactCost])
+	assert.Equal(t, initialTags, emitter.intTags[metricNameNumaMemCompactTHPOrderPlusFreeSizeDiffBytes])
+	assert.Equal(t, initialTags, emitter.intTags[metricNameNumaMemPostCompactTHPOrderPlusFreeSizeBytes])
+	assert.Equal(t, initialTags, emitter.floatTags[metricNameNumaMemCompactTHPUnusableIndexDiff])
 	compactState, found := getNumaLastCompactState(0)
 	assert.True(t, found)
 	assert.InDelta(t, baselineUnusableIndex, compactState.postCompactTHPUnusableIndex, 0.001)
@@ -1094,10 +1095,11 @@ func TestNumaMemCompactPeriodicReadiness(t *testing.T) {
 	writeFakeUnusableIndex(t, readinessPath, 0, baselineUnusableIndex+degradedThreshold+1)
 	doNumaMemCompact(coreconfig.NewConfiguration(), metaServer, emitter, true, interval, degradedThreshold, false, 3)
 	assert.Equal(t, []int{0, 0}, *compacted)
-	periodicTags := map[string]string{"numa_id": "0", "idle_numa": "false"}
+	periodicTags := map[string]string{"numa_id": "0", "compact_type": "periodic"}
 	assert.Equal(t, periodicTags, emitter.intTags[metricNameMemoryCompact])
 	assert.Equal(t, periodicTags, emitter.intTags[metricNameMemoryCompactCost])
 	assert.Equal(t, periodicTags, emitter.intTags[metricNameNumaMemCompactTHPOrderPlusFreeSizeDiffBytes])
+	assert.Equal(t, periodicTags, emitter.intTags[metricNameNumaMemPostCompactTHPOrderPlusFreeSizeBytes])
 	assert.Equal(t, periodicTags, emitter.floatTags[metricNameNumaMemCompactTHPUnusableIndexDiff])
 	compactState, found = getNumaLastCompactState(0)
 	assert.True(t, found)
@@ -1217,7 +1219,7 @@ func TestNumaMemCompactKeepsCooldownWhenBaselineRefreshFails(t *testing.T) {
 	writeFakeUnusableIndex(t, readinessPath, 0, baselineUnusableIndex)
 	doNumaMemCompact(coreconfig.NewConfiguration(), metaServer, emitter, true, interval, testTHPUnusableIndexDegradedThreshold, false, 3)
 	assert.Equal(t, []int{0, 0, 0}, compacted)
-	assert.Equal(t, "false", emitter.intTag(metricNameMemoryCompact, "idle_numa"))
+	assert.Equal(t, "periodic", emitter.intTag(metricNameMemoryCompact, "compact_type"))
 	compactState, found = getNumaLastCompactState(0)
 	assert.True(t, found)
 	assert.InDelta(t, baselineUnusableIndex, compactState.postCompactTHPUnusableIndex, 0.001)
@@ -1263,8 +1265,8 @@ func TestNumaMemCompactEmitsCompactionDiffMetrics(t *testing.T) {
 	assert.InDelta(t, preCompactUnusableIndex-postCompactUnusableIndex,
 		emitter.floatValues[metricNameNumaMemCompactTHPUnusableIndexDiff], 0.001)
 	assert.Equal(t, map[string]string{
-		"numa_id":   "0",
-		"idle_numa": "true",
+		"numa_id":      "0",
+		"compact_type": "initial",
 	}, emitter.floatTags[metricNameNumaMemCompactTHPUnusableIndexDiff])
 
 	pageSize := uint64(os.Getpagesize())
@@ -1277,9 +1279,83 @@ func TestNumaMemCompactEmitsCompactionDiffMetrics(t *testing.T) {
 	assert.Equal(t, int64(postCompactTHPOrderPlusFreeSize)-int64(preCompactTHPOrderPlusFreeSize),
 		emitter.values[metricNameNumaMemCompactTHPOrderPlusFreeSizeDiffBytes])
 	assert.Equal(t, map[string]string{
-		"numa_id":   "0",
-		"idle_numa": "true",
+		"numa_id":      "0",
+		"compact_type": "initial",
 	}, emitter.intTags[metricNameNumaMemCompactTHPOrderPlusFreeSizeDiffBytes])
+	assert.Equal(t, int64(postCompactTHPOrderPlusFreeSize),
+		emitter.values[metricNameNumaMemPostCompactTHPOrderPlusFreeSizeBytes])
+	assert.Equal(t, map[string]string{
+		"numa_id":      "0",
+		"compact_type": "initial",
+	}, emitter.intTags[metricNameNumaMemPostCompactTHPOrderPlusFreeSizeBytes])
+}
+
+func TestNumaMemCompactPostCompactFreeSizeMetrics(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name           string
+		preReadFailed  bool
+		postReadFailed bool
+		postBlocks     [2]uint64
+	}{
+		{name: "valid readings", postBlocks: [2]uint64{4, 2}},
+		{name: "zero free size"},
+		{name: "pre-read failure", preReadFailed: true, postBlocks: [2]uint64{4, 2}},
+		{name: "post-read failure", postReadFailed: true},
+		{name: "both reads fail", preReadFailed: true, postReadFailed: true},
+	} {
+		tt := tt
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			serializeNumaCompactTest(t)
+			resetNumaCompactState()
+			t.Cleanup(resetNumaCompactState)
+			withRecordingCompactFn(t)
+			readinessPath := withFakeUnusableIndexPath(t)
+			writeFakeUnusableIndex(t, readinessPath, 0, 30)
+			procFSRoot := compaction.ProcFSRoot
+			buddyInfoPath := filepath.Join(procFSRoot, "buddyinfo")
+			if tt.preReadFailed {
+				require.NoError(t, os.Remove(buddyInfoPath))
+			}
+			compaction.CompactMemoryNodeFn = func(numaID int) error {
+				if tt.postReadFailed {
+					if !tt.preReadFailed {
+						require.NoError(t, os.Remove(buddyInfoPath))
+					}
+				} else {
+					writeFakeBuddyInfo(t, procFSRoot, map[int][2]uint64{numaID: tt.postBlocks})
+				}
+				return nil
+			}
+			setReadonlyStateWithPods(map[int]string{
+				0: "", 1: apiconsts.PodAnnotationQoSLevelSharedCores,
+			})
+			metaServer, err := makeMetaServer()
+			require.NoError(t, err)
+			emitter := newRecordingEmitter()
+			assert.True(t, doNumaMemCompact(coreconfig.NewConfiguration(), metaServer, emitter,
+				false, time.Hour, testTHPUnusableIndexDegradedThreshold, false, 3))
+
+			if tt.postReadFailed {
+				assert.NotContains(t, emitter.values, metricNameNumaMemPostCompactTHPOrderPlusFreeSizeBytes)
+			} else {
+				wantBytes := uint64(os.Getpagesize()) *
+					(tt.postBlocks[0]*(uint64(1)<<testTHPOrder) + tt.postBlocks[1]*(uint64(1)<<(testTHPOrder+1)))
+				assert.Contains(t, emitter.values, metricNameNumaMemPostCompactTHPOrderPlusFreeSizeBytes)
+				assert.Equal(t, int64(wantBytes), emitter.values[metricNameNumaMemPostCompactTHPOrderPlusFreeSizeBytes])
+				assert.Equal(t, map[string]string{
+					"numa_id": "0", "compact_type": "initial",
+				}, emitter.intTags[metricNameNumaMemPostCompactTHPOrderPlusFreeSizeBytes])
+			}
+			if tt.preReadFailed || tt.postReadFailed {
+				assert.NotContains(t, emitter.values, metricNameNumaMemCompactTHPOrderPlusFreeSizeDiffBytes)
+			} else {
+				assert.Contains(t, emitter.values, metricNameNumaMemCompactTHPOrderPlusFreeSizeDiffBytes)
+			}
+			assert.Equal(t, 1, emitter.counts[metricNameMemoryCompact])
+		})
+	}
 }
 
 func TestNumaMemCompact(t *testing.T) {
@@ -1651,6 +1727,7 @@ func TestNumaMemCompactWriteFailure(t *testing.T) {
 				assert.NotContains(t, emitter.values, metricNameMemoryCompact)
 				assert.NotContains(t, emitter.values, metricNameMemoryCompactCost)
 				assert.NotContains(t, emitter.values, metricNameNumaMemCompactTHPOrderPlusFreeSizeDiffBytes)
+				assert.NotContains(t, emitter.values, metricNameNumaMemPostCompactTHPOrderPlusFreeSizeBytes)
 				assert.NotContains(t, emitter.floatValues, metricNameNumaMemCompactTHPUnusableIndexDiff)
 				assert.NotContains(t, emitter.values, metricNameNumaMemCompactTaskDurationSeconds)
 				now = now.Add(10 * time.Second)

@@ -85,14 +85,15 @@ type numaCompactState struct {
 }
 
 type numaCompactResult struct {
-	// idleNuma marks the first compaction in an idle period; periodic retries use false.
-	idleNuma                             bool
-	costMs                               int64
-	preCompactUnusableIndex              float64
-	postCompactUnusableIndex             float64
-	preCompactTHPOrderPlusFreeSize       uint64
-	postCompactTHPOrderPlusFreeSize      uint64
-	thpOrderPlusFreeSizeMetricsAvailable bool
+	// initialCompact marks the first compaction in an idle period; periodic retries use false.
+	initialCompact                           bool
+	costMs                                   int64
+	preCompactUnusableIndex                  float64
+	postCompactUnusableIndex                 float64
+	preCompactTHPOrderPlusFreeSize           uint64
+	postCompactTHPOrderPlusFreeSize          uint64
+	preCompactTHPOrderPlusFreeSizeAvailable  bool
+	postCompactTHPOrderPlusFreeSizeAvailable bool
 }
 
 // getNumaLastCompactState returns the idle-compaction state of numaID and whether it has one.
@@ -144,9 +145,13 @@ func emitNumaMemCompactError(emitter metrics.MetricEmitter, reason string) {
 }
 
 func reportNumaMemCompactResult(emitter metrics.MetricEmitter, numaID int, result numaCompactResult) {
+	compactType := "periodic"
+	if result.initialCompact {
+		compactType = "initial"
+	}
 	tags := []metrics.MetricTag{
 		{Key: "numa_id", Val: strconv.Itoa(numaID)},
-		{Key: "idle_numa", Val: strconv.FormatBool(result.idleNuma)},
+		{Key: "compact_type", Val: compactType},
 	}
 	_ = emitter.StoreInt64(metricNameMemoryCompact, 1, metrics.MetricTypeNameRaw, tags...)
 	_ = emitter.StoreInt64(metricNameMemoryCompactCost, result.costMs, metrics.MetricTypeNameRaw, tags...)
@@ -164,7 +169,11 @@ func reportNumaMemCompactResult(emitter metrics.MetricEmitter, numaID int, resul
 		general.Infof("NUMA %d memory compaction completed, cost=%dms", numaID, result.costMs)
 	}
 
-	if result.thpOrderPlusFreeSizeMetricsAvailable {
+	if result.postCompactTHPOrderPlusFreeSizeAvailable {
+		_ = emitter.StoreInt64(metricNameNumaMemPostCompactTHPOrderPlusFreeSizeBytes,
+			int64(result.postCompactTHPOrderPlusFreeSize), metrics.MetricTypeNameRaw, tags...)
+	}
+	if result.preCompactTHPOrderPlusFreeSizeAvailable && result.postCompactTHPOrderPlusFreeSizeAvailable {
 		freeSizeDiff := int64(result.postCompactTHPOrderPlusFreeSize) -
 			int64(result.preCompactTHPOrderPlusFreeSize)
 		_ = emitter.StoreInt64(metricNameNumaMemCompactTHPOrderPlusFreeSizeDiffBytes,
@@ -386,7 +395,7 @@ func doNumaMemCompact(conf *coreconfig.Configuration, metaServer *metaserver.Met
 		}
 
 		// Compact this NUMA node unless its own kcompactd is busy (R/D state). Emit the
-		// per-compaction metrics (tagged with numa_id and idle_numa) and record the post-compaction
+		// per-compaction metrics (tagged with numa_id and compact_type) and record the post-compaction
 		// state. Also emit how long the compaction took.
 		start := nowFn()
 		if compaction.TryCompactNUMANode(numaID) {
@@ -410,14 +419,14 @@ func doNumaMemCompact(conf *coreconfig.Configuration, metaServer *metaserver.Met
 			}
 
 			reportNumaMemCompactResult(emitter, numaID, numaCompactResult{
-				idleNuma:                        !hasCompacted,
-				costMs:                          costMs,
-				preCompactUnusableIndex:         preCompactUnusableIndex,
-				postCompactUnusableIndex:        postCompactUnusableIndex,
-				preCompactTHPOrderPlusFreeSize:  preCompactTHPOrderPlusFreeSize,
-				postCompactTHPOrderPlusFreeSize: postCompactTHPOrderPlusFreeSize,
-				thpOrderPlusFreeSizeMetricsAvailable: preCompactTHPOrderPlusFreeSizeErr == nil &&
-					postCompactTHPOrderPlusFreeSizeErr == nil,
+				initialCompact:                           !hasCompacted,
+				costMs:                                   costMs,
+				preCompactUnusableIndex:                  preCompactUnusableIndex,
+				postCompactUnusableIndex:                 postCompactUnusableIndex,
+				preCompactTHPOrderPlusFreeSize:           preCompactTHPOrderPlusFreeSize,
+				postCompactTHPOrderPlusFreeSize:          postCompactTHPOrderPlusFreeSize,
+				preCompactTHPOrderPlusFreeSizeAvailable:  preCompactTHPOrderPlusFreeSizeErr == nil,
+				postCompactTHPOrderPlusFreeSizeAvailable: postCompactTHPOrderPlusFreeSizeErr == nil,
 			})
 		}
 	}
