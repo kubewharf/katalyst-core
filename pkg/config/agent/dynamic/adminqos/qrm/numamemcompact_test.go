@@ -31,17 +31,22 @@ func TestNumaMemCompactConfigurationApplyConfiguration(t *testing.T) {
 
 	as := require.New(t)
 	enableNumaCompact := true
+	enableDropCache := true
+	dropCacheValue := int64(2)
 	enablePeriodicNumaCompact := false
 	intervalSeconds := int64(900)
 	degradedThreshold := 12.5
 
 	// A freshly constructed configuration applies the static defaults.
 	defaultConf := NewNumaMemCompactConfiguration()
+	as.False(defaultConf.EnableNumaMemCompactDropCache)
+	as.Equal(3, defaultConf.NumaMemCompactDropCacheValue)
 	as.True(defaultConf.EnablePeriodicNumaMemCompact)
 	as.Equal(defaultNumaMemCompactInterval, defaultConf.NumaMemCompactInterval)
 	as.Equal(defaultTHPUnusableIndexDegradedThreshold, defaultConf.THPUnusableIndexDegradedThreshold)
 
 	conf := NewNumaMemCompactConfiguration()
+	conf.NumaMemCompactDropCacheValue = 1
 	conf.ApplyConfiguration(&crd.DynamicConfigCRD{
 		AdminQoSConfiguration: &apiconfig.AdminQoSConfiguration{
 			Spec: apiconfig.AdminQoSConfigurationSpec{
@@ -50,6 +55,8 @@ func TestNumaMemCompactConfigurationApplyConfiguration(t *testing.T) {
 						MemoryPluginConfig: &apiconfig.MemoryPluginConfig{
 							NumaMemCompactConfig: &apiconfig.NumaMemCompactConfig{
 								EnableNumaMemCompact:              &enableNumaCompact,
+								EnableNumaMemCompactDropCache:     &enableDropCache,
+								NumaMemCompactDropCacheValue:      &dropCacheValue,
 								EnablePeriodicNumaMemCompact:      &enablePeriodicNumaCompact,
 								NumaMemCompactIntervalSeconds:     &intervalSeconds,
 								THPUnusableIndexDegradedThreshold: &degradedThreshold,
@@ -62,9 +69,54 @@ func TestNumaMemCompactConfigurationApplyConfiguration(t *testing.T) {
 	})
 
 	as.True(conf.EnableNumaMemCompact)
+	as.True(conf.EnableNumaMemCompactDropCache)
+	as.Equal(2, conf.NumaMemCompactDropCacheValue)
 	as.False(conf.EnablePeriodicNumaMemCompact)
 	as.Equal(900*time.Second, conf.NumaMemCompactInterval)
 	as.Equal(12.5, conf.THPUnusableIndexDegradedThreshold)
+}
+
+func TestNumaMemCompactConfigurationInvalidDropCacheValue(t *testing.T) {
+	t.Parallel()
+
+	enableNumaCompact := true
+	enableDropCache := true
+	dropCacheValue := int64(4)
+	enablePeriodicNumaCompact := false
+	intervalSeconds := int64(900)
+	degradedThreshold := 12.5
+	input := &crd.DynamicConfigCRD{
+		AdminQoSConfiguration: &apiconfig.AdminQoSConfiguration{
+			Spec: apiconfig.AdminQoSConfigurationSpec{
+				Config: apiconfig.AdminQoSConfig{
+					QRMPluginConfig: &apiconfig.QRMPluginConfig{
+						MemoryPluginConfig: &apiconfig.MemoryPluginConfig{
+							NumaMemCompactConfig: &apiconfig.NumaMemCompactConfig{
+								EnableNumaMemCompact:              &enableNumaCompact,
+								EnableNumaMemCompactDropCache:     &enableDropCache,
+								NumaMemCompactDropCacheValue:      &dropCacheValue,
+								EnablePeriodicNumaMemCompact:      &enablePeriodicNumaCompact,
+								NumaMemCompactIntervalSeconds:     &intervalSeconds,
+								THPUnusableIndexDegradedThreshold: &degradedThreshold,
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+	conf := NewNumaMemCompactConfiguration()
+	conf.ApplyConfiguration(input)
+	require.Equal(t, 3, conf.NumaMemCompactDropCacheValue)
+	require.True(t, conf.EnableNumaMemCompact)
+	require.True(t, conf.EnableNumaMemCompactDropCache)
+	require.False(t, conf.EnablePeriodicNumaMemCompact)
+	require.Equal(t, 900*time.Second, conf.NumaMemCompactInterval)
+	require.Equal(t, 12.5, conf.THPUnusableIndexDegradedThreshold)
+
+	conf.NumaMemCompactDropCacheValue = 1
+	conf.ApplyConfiguration(input)
+	require.Equal(t, 1, conf.NumaMemCompactDropCacheValue)
 }
 
 func TestNumaMemCompactConfigurationPeriodicDefaultsToEnabled(t *testing.T) {
@@ -72,6 +124,8 @@ func TestNumaMemCompactConfigurationPeriodicDefaultsToEnabled(t *testing.T) {
 
 	enableNumaCompact := true
 	conf := NewNumaMemCompactConfiguration()
+	conf.EnableNumaMemCompactDropCache = true
+	conf.NumaMemCompactDropCacheValue = 1
 	conf.ApplyConfiguration(&crd.DynamicConfigCRD{
 		AdminQoSConfiguration: &apiconfig.AdminQoSConfiguration{
 			Spec: apiconfig.AdminQoSConfigurationSpec{
@@ -90,6 +144,8 @@ func TestNumaMemCompactConfigurationPeriodicDefaultsToEnabled(t *testing.T) {
 
 	as := require.New(t)
 	as.True(conf.EnableNumaMemCompact)
+	as.True(conf.EnableNumaMemCompactDropCache)
+	as.Equal(1, conf.NumaMemCompactDropCacheValue)
 	as.True(conf.EnablePeriodicNumaMemCompact)
 	as.Equal(defaultNumaMemCompactInterval, conf.NumaMemCompactInterval)
 }

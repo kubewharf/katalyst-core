@@ -26,6 +26,8 @@ import (
 
 type NumaMemCompactOptions struct {
 	EnableNumaMemCompact              bool
+	EnableNumaMemCompactDropCache     bool
+	NumaMemCompactDropCacheValue      int
 	EnablePeriodicNumaMemCompact      bool
 	NumaMemCompactInterval            time.Duration
 	THPUnusableIndexDegradedThreshold float64
@@ -34,6 +36,8 @@ type NumaMemCompactOptions struct {
 func NewNumaMemCompactOptions() *NumaMemCompactOptions {
 	return &NumaMemCompactOptions{
 		EnableNumaMemCompact:              false,
+		EnableNumaMemCompactDropCache:     false,
+		NumaMemCompactDropCacheValue:      3,
 		EnablePeriodicNumaMemCompact:      true,
 		NumaMemCompactInterval:            1800 * time.Second,
 		THPUnusableIndexDegradedThreshold: 5.0,
@@ -44,6 +48,12 @@ func (o *NumaMemCompactOptions) AddFlags(fss *cliflag.NamedFlagSets) {
 	fs := fss.FlagSet("memory_resource_plugin")
 	fs.BoolVar(&o.EnableNumaMemCompact, "qrm-memory-enable-numa-mem-compact",
 		o.EnableNumaMemCompact, "if set true, we will proactively compact idle NUMA nodes (those without shared_cores/dedicated_cores pods)")
+	fs.BoolVar(&o.EnableNumaMemCompactDropCache, "qrm-memory-enable-numa-mem-compact-drop-cache",
+		o.EnableNumaMemCompactDropCache, "if set true, sync and drop configured host caches once per confirmed host idle period; "+
+			"both the active pod list and complete QRM memory state must confirm no shared_cores/dedicated_cores pods; "+
+			"another attempt requires observing online pods before the next idle transition, and failures are not retried in the same idle period")
+	fs.IntVar(&o.NumaMemCompactDropCacheValue, "qrm-memory-numa-mem-compact-drop-cache-value",
+		o.NumaMemCompactDropCacheValue, "the vm.drop_caches value for each host idle-transition attempt: 1 for page cache, 2 for reclaimable slab, or 3 for both")
 	fs.BoolVar(&o.EnablePeriodicNumaMemCompact, "qrm-memory-enable-periodic-numa-mem-compact",
 		o.EnablePeriodicNumaMemCompact, "if set true, we will periodically compact idle NUMA nodes when their THP-order unusable index degrades")
 	fs.DurationVar(&o.NumaMemCompactInterval, "qrm-memory-numa-mem-compact-interval",
@@ -55,7 +65,12 @@ func (o *NumaMemCompactOptions) AddFlags(fss *cliflag.NamedFlagSets) {
 }
 
 func (o *NumaMemCompactOptions) ApplyTo(c *dynamicqrm.NumaMemCompactConfiguration) error {
+	if err := dynamicqrm.ValidateNumaMemCompactDropCacheValue(int64(o.NumaMemCompactDropCacheValue)); err != nil {
+		return err
+	}
 	c.EnableNumaMemCompact = o.EnableNumaMemCompact
+	c.EnableNumaMemCompactDropCache = o.EnableNumaMemCompactDropCache
+	c.NumaMemCompactDropCacheValue = o.NumaMemCompactDropCacheValue
 	c.EnablePeriodicNumaMemCompact = o.EnablePeriodicNumaMemCompact
 	// Apply the same guard as the AdminQoSConfiguration path so a misconfigured static flag cannot
 	// cause an idle NUMA node to be compacted too frequently.

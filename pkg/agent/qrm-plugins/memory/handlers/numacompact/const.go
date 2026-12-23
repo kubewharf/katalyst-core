@@ -34,6 +34,10 @@ const (
 	// is actually compacted, reporting how long the compaction took in milliseconds.
 	metricNameMemoryCompactCost = "numa_memory_compact_cost_ms"
 
+	// metricNameNumaMemCompactDropCache reports each host cache-drop attempt after it returns,
+	// with drop_cache_value (1/2/3) and success (true/false) tags. Skipped drops produce no sample.
+	metricNameNumaMemCompactDropCache = "numa_memory_compact_drop_cache"
+
 	// metricNameNumaMemCompactTHPUnusableIndexDiff reports the pre-compaction minus
 	// post-compaction THP-order unusable index.
 	metricNameNumaMemCompactTHPUnusableIndexDiff = "numa_memory_compact_thp_unusable_index_diff"
@@ -62,6 +66,8 @@ const (
 	errReasonNilInput                 = "nil_input"
 	errReasonDynamicConfMissing       = "dynamic_config_missing"
 	errReasonReadStateFailed          = "read_state_failed"
+	errReasonCheckOnlinePodsFailed    = "check_online_pods_failed"
+	errReasonDropCacheFailed          = "drop_cache_failed"
 	errReasonReadTHPOrder             = "read_thp_order_failed"
 	errReasonReadTHPUnusableIndex     = "read_thp_unusable_index_failed"
 	errReasonReadTHPOrderPlusFreeSize = "read_thp_order_plus_free_size_failed"

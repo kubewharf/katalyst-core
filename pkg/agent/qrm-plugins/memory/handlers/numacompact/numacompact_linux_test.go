@@ -20,6 +20,7 @@ limitations under the License.
 package numacompact
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -33,6 +34,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	v1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	pluginapi "k8s.io/kubelet/pkg/apis/resourceplugin/v1alpha1"
 
 	apiconsts "github.com/kubewharf/katalyst-api/pkg/consts"
@@ -91,7 +93,7 @@ func waitNumaMemCompactTask(t *testing.T) {
 
 func makeMetaServer() (*metaserver.MetaServer, error) {
 	server := &metaserver.MetaServer{
-		MetaAgent: &metaagent.MetaAgent{},
+		MetaAgent: &metaagent.MetaAgent{PodFetcher: &pod.PodFetcherStub{}},
 	}
 
 	cpuTopology, err := machine.GenerateDummyCPUTopology(16, 1, 2)
@@ -166,6 +168,9 @@ func (f *sequencedReadonlyState) GetMachineState() state.NUMANodeResourcesMap {
 
 func resetNumaCompactState() {
 	clearNumaCompactStates()
+	numaLastCompactMu.Lock()
+	hostIdle = false
+	numaLastCompactMu.Unlock()
 }
 
 // isNumaCompacted reports whether numaID currently has a recorded idle-compaction time.
@@ -334,6 +339,587 @@ func TestNumaHasOnlineBusinessPods(t *testing.T) {
 	assert.False(t, numaHasOnlineBusinessPods(machineState, 3)) // idle
 }
 
+func TestDropCachesValue(t *testing.T) {
+	t.Parallel()
+	for _, value := range []int{-1, 0, 1, 2, 3, 4, 7} {
+		value := value
+		t.Run(strconv.Itoa(value), func(t *testing.T) {
+			t.Parallel()
+			serializeNumaCompactTest(t)
+			root := withFakeProcFS(t)
+			path := filepath.Join(root, "sys/vm/drop_caches")
+			require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+			require.NoError(t, os.WriteFile(path, []byte("unchanged"), 0o644))
+			syncCalls := 0
+			oldSync := syncFn
+			syncFn = func() {
+				syncCalls++
+				contents, err := os.ReadFile(path)
+				require.NoError(t, err)
+				assert.Equal(t, "unchanged", string(contents), "sync must precede the cache write")
+			}
+			t.Cleanup(func() { syncFn = oldSync })
+
+			err := dropCaches(value)
+			contents, readErr := os.ReadFile(path)
+			require.NoError(t, readErr)
+			if value < 1 || value > 3 {
+				require.ErrorContains(t, err, "must be one of 1, 2, 3")
+				assert.Zero(t, syncCalls)
+				assert.Equal(t, "unchanged", string(contents))
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, 1, syncCalls)
+			assert.Equal(t, strconv.Itoa(value), string(contents))
+		})
+	}
+}
+
+func podForQoS(qosLevel string, phase v1.PodPhase) *v1.Pod {
+	annotations := map[string]string{}
+	if qosLevel != "" {
+		annotations[apiconsts.PodAnnotationQoSLevelKey] = qosLevel
+	}
+	return &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "test", Name: "pod", Annotations: annotations},
+		Status:     v1.PodStatus{Phase: phase},
+	}
+}
+
+type countingPodFetcher struct {
+	*pod.PodFetcherStub
+	err          error
+	calls        int
+	onGetPodList func()
+}
+
+func (f *countingPodFetcher) GetPodList(ctx context.Context, filter func(*v1.Pod) bool) ([]*v1.Pod, error) {
+	f.calls++
+	if f.onGetPodList != nil {
+		f.onGetPodList()
+	}
+	if f.err != nil {
+		return nil, f.err
+	}
+	return f.PodFetcherStub.GetPodList(ctx, filter)
+}
+
+func TestHasOnlinePods(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name      string
+		pods      []*v1.Pod
+		fetchErr  error
+		want      bool
+		wantError bool
+	}{
+		{name: "empty host"},
+		{name: "shared pod", pods: []*v1.Pod{podForQoS(apiconsts.PodAnnotationQoSLevelSharedCores, v1.PodRunning)}, want: true},
+		{name: "dedicated pod", pods: []*v1.Pod{podForQoS(apiconsts.PodAnnotationQoSLevelDedicatedCores, v1.PodRunning)}, want: true},
+		{name: "default QoS", pods: []*v1.Pod{podForQoS("", v1.PodRunning)}, want: true},
+		{name: "pending shared pod", pods: []*v1.Pod{podForQoS(apiconsts.PodAnnotationQoSLevelSharedCores, v1.PodPending)}, want: true},
+		{name: "offline and system pods", pods: []*v1.Pod{
+			podForQoS(apiconsts.PodAnnotationQoSLevelReclaimedCores, v1.PodRunning),
+			podForQoS(apiconsts.PodAnnotationQoSLevelSystemCores, v1.PodRunning),
+		}},
+		{name: "completed shared pod", pods: []*v1.Pod{podForQoS(apiconsts.PodAnnotationQoSLevelSharedCores, v1.PodSucceeded)}},
+		{name: "failed dedicated pod", pods: []*v1.Pod{podForQoS(apiconsts.PodAnnotationQoSLevelDedicatedCores, v1.PodFailed)}},
+		{name: "query failure", fetchErr: os.ErrPermission, wantError: true},
+		{name: "invalid QoS", pods: []*v1.Pod{podForQoS("invalid", v1.PodRunning)}, wantError: true},
+	} {
+		tt := tt
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			metaServer, err := makeMetaServer()
+			require.NoError(t, err)
+			metaServer.PodFetcher = &countingPodFetcher{PodFetcherStub: &pod.PodFetcherStub{PodList: tt.pods}, err: tt.fetchErr}
+			hasOnline, err := hasOnlinePods(coreconfig.NewConfiguration(), metaServer)
+			if tt.wantError {
+				require.Error(t, err)
+				assert.False(t, hasOnline)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, hasOnline)
+		})
+	}
+}
+
+func withDropCachesFn(t *testing.T, fn func(int) error) {
+	t.Helper()
+	oldFn := dropCachesFn
+	dropCachesFn = fn
+	t.Cleanup(func() { dropCachesFn = oldFn })
+}
+
+func TestNumaMemCompactDropCaches(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name                string
+		enableCompact       bool
+		enableDrop          bool
+		dropValue           int
+		numaToQoS           map[int]string
+		podList             []*v1.Pod
+		podListError        error
+		wantCheckError      bool
+		registerDuringQuery bool
+		wantEvents          []string
+	}{
+		{name: "feature disabled", enableDrop: true, numaToQoS: map[int]string{0: "", 1: ""}},
+		{
+			name: "drop cache disabled", enableCompact: true, numaToQoS: map[int]string{0: "", 1: ""},
+			wantEvents: []string{"compact-0", "compact-1"},
+		},
+		{
+			name: "idle host", enableCompact: true, enableDrop: true, numaToQoS: map[int]string{0: "", 1: ""},
+			wantEvents: []string{"drop", "compact-0", "compact-1"},
+		},
+		{
+			name: "page cache only", enableCompact: true, enableDrop: true, dropValue: 1, numaToQoS: map[int]string{0: "", 1: ""},
+			wantEvents: []string{"drop", "compact-0", "compact-1"},
+		},
+		{
+			name: "slab only", enableCompact: true, enableDrop: true, dropValue: 2, numaToQoS: map[int]string{0: "", 1: ""},
+			wantEvents: []string{"drop", "compact-0", "compact-1"},
+		},
+		{name: "offline and system pods", enableCompact: true, enableDrop: true, numaToQoS: map[int]string{
+			0: apiconsts.PodAnnotationQoSLevelReclaimedCores,
+			1: apiconsts.PodAnnotationQoSLevelSystemCores,
+		}, wantEvents: []string{"drop", "compact-0", "compact-1"}},
+		{name: "shared pod elsewhere", enableCompact: true, enableDrop: true, numaToQoS: map[int]string{
+			0: "", 1: apiconsts.PodAnnotationQoSLevelSharedCores,
+		}, wantEvents: []string{"compact-0"}},
+		{name: "dedicated pod elsewhere", enableCompact: true, enableDrop: true, numaToQoS: map[int]string{
+			0: apiconsts.PodAnnotationQoSLevelDedicatedCores, 1: "",
+		}, wantEvents: []string{"compact-1"}},
+		{
+			name: "shared pod outside QRM state", enableCompact: true, enableDrop: true, numaToQoS: map[int]string{0: "", 1: ""},
+			podList:    []*v1.Pod{podForQoS(apiconsts.PodAnnotationQoSLevelSharedCores, v1.PodRunning)},
+			wantEvents: []string{"compact-0", "compact-1"},
+		},
+		{
+			name: "dedicated pod outside QRM state", enableCompact: true, enableDrop: true, numaToQoS: map[int]string{0: "", 1: ""},
+			podList:    []*v1.Pod{podForQoS(apiconsts.PodAnnotationQoSLevelDedicatedCores, v1.PodRunning)},
+			wantEvents: []string{"compact-0", "compact-1"},
+		},
+		{
+			name: "pending pod with default QoS", enableCompact: true, enableDrop: true, numaToQoS: map[int]string{0: "", 1: ""},
+			podList:    []*v1.Pod{podForQoS("", v1.PodPending)},
+			wantEvents: []string{"compact-0", "compact-1"},
+		},
+		{
+			name: "completed online pod", enableCompact: true, enableDrop: true, numaToQoS: map[int]string{0: "", 1: ""},
+			podList:    []*v1.Pod{podForQoS(apiconsts.PodAnnotationQoSLevelSharedCores, v1.PodSucceeded)},
+			wantEvents: []string{"drop", "compact-0", "compact-1"},
+		},
+		{
+			name: "pod query failure", enableCompact: true, enableDrop: true, numaToQoS: map[int]string{0: "", 1: ""},
+			podListError: os.ErrPermission, wantCheckError: true,
+			wantEvents: []string{"compact-0", "compact-1"},
+		},
+		{
+			name: "QoS classification failure", enableCompact: true, enableDrop: true, numaToQoS: map[int]string{0: "", 1: ""},
+			podList: []*v1.Pod{podForQoS("invalid", v1.PodRunning)}, wantCheckError: true,
+			wantEvents: []string{"compact-0", "compact-1"},
+		},
+		{
+			name: "QRM shared pod missing from pod cache", enableCompact: true, enableDrop: true,
+			numaToQoS: map[int]string{0: "", 1: apiconsts.PodAnnotationQoSLevelSharedCores},
+			podList:   []*v1.Pod{}, wantEvents: []string{"drop", "compact-0"},
+		},
+		{
+			name: "QRM dedicated pod missing from pod cache", enableCompact: true, enableDrop: true,
+			numaToQoS: map[int]string{0: apiconsts.PodAnnotationQoSLevelDedicatedCores, 1: ""},
+			podList:   []*v1.Pod{}, wantEvents: []string{"drop", "compact-1"},
+		},
+		{
+			name: "completed pod still recorded in QRM", enableCompact: true, enableDrop: true,
+			numaToQoS:  map[int]string{0: apiconsts.PodAnnotationQoSLevelDedicatedCores, 1: ""},
+			podList:    []*v1.Pod{podForQoS(apiconsts.PodAnnotationQoSLevelDedicatedCores, v1.PodSucceeded)},
+			wantEvents: []string{"drop", "compact-1"},
+		},
+		{
+			name: "incomplete QRM state", enableCompact: true, enableDrop: true,
+			numaToQoS: map[int]string{0: ""}, podList: []*v1.Pod{}, wantEvents: []string{"drop", "compact-0"},
+		},
+		{
+			name: "QRM pod registered during query", enableCompact: true, enableDrop: true,
+			numaToQoS: map[int]string{0: "", 1: ""}, registerDuringQuery: true,
+			wantEvents: []string{"drop", "compact-0"},
+		},
+	} {
+		tt := tt
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			serializeNumaCompactTest(t)
+			resetNumaCompactState()
+			t.Cleanup(resetNumaCompactState)
+			withRecordingCompactFn(t)
+			readinessPath := withFakeUnusableIndexPath(t)
+			writeFakeUnusableIndexes(t, readinessPath, map[int]float64{0: 30, 1: 30})
+			setReadonlyStateWithPods(tt.numaToQoS)
+
+			var events []string
+			var droppedValues []int
+			withDropCachesFn(t, func(value int) error {
+				events = append(events, "drop")
+				droppedValues = append(droppedValues, value)
+				return nil
+			})
+			compaction.CompactMemoryNodeFn = func(numaID int) error {
+				events = append(events, fmt.Sprintf("compact-%d", numaID))
+				return nil
+			}
+			metaServer, err := makeMetaServer()
+			require.NoError(t, err)
+			podList := tt.podList
+			if podList == nil {
+				for _, qosLevel := range tt.numaToQoS {
+					if qosLevel != "" {
+						podList = append(podList, podForQoS(qosLevel, v1.PodRunning))
+					}
+				}
+			}
+			fetcher := &countingPodFetcher{PodFetcherStub: &pod.PodFetcherStub{PodList: podList}, err: tt.podListError}
+			if tt.registerDuringQuery {
+				fetcher.onGetPodList = func() {
+					setReadonlyStateWithPods(map[int]string{0: "", 1: apiconsts.PodAnnotationQoSLevelSharedCores})
+				}
+			}
+			metaServer.PodFetcher = fetcher
+			conf, dynamicConf := makeNumaMemCompactCoreConf(tt.enableCompact)
+			dynamicConf.GetDynamicConfiguration().NumaMemCompactConfiguration.EnableNumaMemCompactDropCache = tt.enableDrop
+			if tt.dropValue != 0 {
+				dynamicConf.GetDynamicConfiguration().NumaMemCompactConfiguration.NumaMemCompactDropCacheValue = tt.dropValue
+			}
+
+			emitter := newRecordingEmitter()
+			NumaMemCompact(conf, nil, dynamicConf, emitter, metaServer)
+			waitNumaMemCompactTask(t)
+			assert.ElementsMatch(t, tt.wantEvents, events)
+			if len(tt.wantEvents) > 0 && tt.wantEvents[0] == "drop" {
+				require.NotEmpty(t, events)
+				assert.Equal(t, "drop", events[0], "caches must be dropped before any NUMA compaction")
+				require.Len(t, droppedValues, 1)
+				assert.Equal(t, []int{dynamicConf.GetDynamicConfiguration().NumaMemCompactConfiguration.NumaMemCompactDropCacheValue}, droppedValues)
+				assert.Equal(t, int64(1), emitter.intValue(metricNameNumaMemCompactDropCache))
+				assert.Equal(t, map[string]string{
+					"drop_cache_value": strconv.Itoa(droppedValues[0]),
+					"success":          "true",
+				}, emitter.intTags[metricNameNumaMemCompactDropCache])
+			} else {
+				assert.Empty(t, droppedValues)
+				assert.NotContains(t, emitter.values, metricNameNumaMemCompactDropCache)
+			}
+			assert.Equal(t, len(droppedValues), emitter.counts[metricNameNumaMemCompactDropCache])
+
+			// A scan during cooldown must neither drop caches nor compact again.
+			firstScanEvents := append([]string(nil), events...)
+			NumaMemCompact(conf, nil, dynamicConf, emitter, metaServer)
+			waitNumaMemCompactTask(t)
+			assert.Equal(t, firstScanEvents, events)
+			assert.LessOrEqual(t, len(droppedValues), 1)
+			assert.Equal(t, len(droppedValues), emitter.counts[metricNameNumaMemCompactDropCache],
+				"a scan without another cache drop must not emit another result")
+			wantQueries := 0
+			if tt.enableCompact && tt.enableDrop {
+				wantQueries = 2
+			}
+			assert.Equal(t, wantQueries, fetcher.calls)
+			wantErrors := 0
+			if tt.wantCheckError {
+				wantErrors = 2
+			}
+			assert.Equal(t, wantErrors, emitter.reasonCounts[metricNameNumaMemCompactError][errReasonCheckOnlinePodsFailed])
+		})
+	}
+}
+
+func TestNumaMemCompactDropCachesFailure(t *testing.T) {
+	t.Parallel()
+	serializeNumaCompactTest(t)
+	resetNumaCompactState()
+	t.Cleanup(resetNumaCompactState)
+	compacted := withRecordingCompactFn(t)
+	readinessPath := withFakeUnusableIndexPath(t)
+	writeFakeUnusableIndexes(t, readinessPath, map[int]float64{0: 30, 1: 30})
+	setReadonlyStateWithPods(map[int]string{0: "", 1: ""})
+	metaServer, err := makeMetaServer()
+	require.NoError(t, err)
+	fetcher := &pod.PodFetcherStub{}
+	metaServer.PodFetcher = fetcher
+	emitter := newRecordingEmitter()
+	dropAttempts := 0
+	withDropCachesFn(t, func(_ int) error {
+		dropAttempts++
+		if dropAttempts == 1 {
+			return os.ErrPermission
+		}
+		return nil
+	})
+
+	assert.False(t, doNumaMemCompact(coreconfig.NewConfiguration(), metaServer, emitter, false, time.Hour, testTHPUnusableIndexDegradedThreshold, true, 3))
+	assert.Empty(t, *compacted)
+	assert.False(t, isNumaCompacted(0))
+	assert.False(t, isNumaCompacted(1))
+	assert.Equal(t, 1, emitter.reasonCounts[metricNameNumaMemCompactError][errReasonDropCacheFailed])
+	assert.Equal(t, 1, emitter.counts[metricNameNumaMemCompactDropCache])
+	assert.Equal(t, int64(1), emitter.intValue(metricNameNumaMemCompactDropCache))
+	assert.Equal(t, map[string]string{
+		"drop_cache_value": "3",
+		"success":          "false",
+	}, emitter.intTags[metricNameNumaMemCompactDropCache])
+
+	// A failed drop consumes this host idle transition, while NUMA compaction can still retry.
+	assert.True(t, doNumaMemCompact(coreconfig.NewConfiguration(), metaServer, emitter, false, time.Hour, testTHPUnusableIndexDegradedThreshold, true, 3))
+	assert.Equal(t, 1, dropAttempts)
+	assert.ElementsMatch(t, []int{0, 1}, *compacted)
+	assert.Equal(t, 1, emitter.counts[metricNameNumaMemCompactDropCache])
+	assert.Equal(t, "false", emitter.intTag(metricNameNumaMemCompactDropCache, "success"))
+
+	setReadonlyStateWithPods(map[int]string{
+		0: apiconsts.PodAnnotationQoSLevelSharedCores,
+		1: apiconsts.PodAnnotationQoSLevelDedicatedCores,
+	})
+	fetcher.PodList = []*v1.Pod{
+		podForQoS(apiconsts.PodAnnotationQoSLevelSharedCores, v1.PodRunning),
+		podForQoS(apiconsts.PodAnnotationQoSLevelDedicatedCores, v1.PodRunning),
+	}
+	assert.False(t, doNumaMemCompact(coreconfig.NewConfiguration(), metaServer, emitter, false, time.Hour, testTHPUnusableIndexDegradedThreshold, true, 3))
+	setReadonlyStateWithPods(map[int]string{0: "", 1: ""})
+	fetcher.PodList = nil
+	assert.True(t, doNumaMemCompact(coreconfig.NewConfiguration(), metaServer, emitter, false, time.Hour, testTHPUnusableIndexDegradedThreshold, true, 3))
+	assert.Equal(t, 2, dropAttempts, "another drop requires a new host idle period")
+	require.Len(t, *compacted, 4)
+	assert.ElementsMatch(t, []int{0, 1}, (*compacted)[2:])
+	assert.Equal(t, 2, emitter.counts[metricNameNumaMemCompactDropCache])
+	assert.Equal(t, "true", emitter.intTag(metricNameNumaMemCompactDropCache, "success"))
+	assert.Equal(t, 1, emitter.reasonCounts[metricNameNumaMemCompactError][errReasonDropCacheFailed])
+}
+
+func TestNumaMemCompactDropCachesIdleTransitions(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name             string
+		busyState        map[int]string
+		busyPods         []*v1.Pod
+		queryError       error
+		wantDropAttempts int
+	}{
+		{name: "all NUMA nodes online", busyState: map[int]string{
+			0: apiconsts.PodAnnotationQoSLevelSharedCores,
+			1: apiconsts.PodAnnotationQoSLevelDedicatedCores,
+		}, busyPods: []*v1.Pod{
+			podForQoS(apiconsts.PodAnnotationQoSLevelSharedCores, v1.PodRunning),
+			podForQoS(apiconsts.PodAnnotationQoSLevelDedicatedCores, v1.PodRunning),
+		}, wantDropAttempts: 2},
+		{name: "online pod outside QRM", busyPods: []*v1.Pod{
+			podForQoS(apiconsts.PodAnnotationQoSLevelSharedCores, v1.PodRunning),
+		}, wantDropAttempts: 2},
+		{name: "pending pod outside QRM", busyPods: []*v1.Pod{
+			podForQoS(apiconsts.PodAnnotationQoSLevelDedicatedCores, v1.PodPending),
+		}, wantDropAttempts: 2},
+		{name: "QRM online but PodList idle", busyState: map[int]string{
+			0: apiconsts.PodAnnotationQoSLevelSharedCores,
+			1: apiconsts.PodAnnotationQoSLevelDedicatedCores,
+		}, wantDropAttempts: 1},
+		{name: "QRM online despite pod query error", queryError: os.ErrPermission, busyState: map[int]string{
+			0: apiconsts.PodAnnotationQoSLevelSharedCores,
+			1: apiconsts.PodAnnotationQoSLevelDedicatedCores,
+		}, wantDropAttempts: 1},
+	} {
+		tt := tt
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			serializeNumaCompactTest(t)
+			resetNumaCompactState()
+			t.Cleanup(resetNumaCompactState)
+			compacted := withRecordingCompactFn(t)
+			readinessPath := withFakeUnusableIndexPath(t)
+			writeFakeUnusableIndexes(t, readinessPath, map[int]float64{0: 30, 1: 30})
+			setReadonlyStateWithPods(map[int]string{0: "", 1: ""})
+			metaServer, err := makeMetaServer()
+			require.NoError(t, err)
+			fetcher := &countingPodFetcher{PodFetcherStub: &pod.PodFetcherStub{}}
+			metaServer.PodFetcher = fetcher
+			now := time.Unix(3600, 0)
+			oldNow := nowFn
+			nowFn = func() time.Time { return now }
+			t.Cleanup(func() { nowFn = oldNow })
+			dropAttempts := 0
+			withDropCachesFn(t, func(_ int) error {
+				dropAttempts++
+				return nil
+			})
+			conf := coreconfig.NewConfiguration()
+			scan := func() bool {
+				return doNumaMemCompact(conf, metaServer, metrics.DummyMetrics{}, true, time.Hour,
+					testTHPUnusableIndexDegradedThreshold, true, 3)
+			}
+
+			assert.True(t, scan())
+			assert.Equal(t, 1, dropAttempts)
+			assert.ElementsMatch(t, []int{0, 1}, *compacted)
+			now = now.Add(2 * time.Hour)
+			writeFakeUnusableIndexes(t, readinessPath, map[int]float64{0: 50, 1: 50})
+			assert.True(t, scan(), "periodic compaction still runs when readiness degrades")
+			assert.Equal(t, 1, dropAttempts, "periodic compaction must not repeat the host cache drop")
+			require.Len(t, *compacted, 4)
+			assert.ElementsMatch(t, []int{0, 1}, (*compacted)[2:])
+
+			if tt.busyState != nil {
+				setReadonlyStateWithPods(tt.busyState)
+			}
+			fetcher.PodList = tt.busyPods
+			fetcher.err = tt.queryError
+			assert.False(t, scan())
+			assert.Equal(t, 1, dropAttempts)
+
+			setReadonlyStateWithPods(map[int]string{0: "", 1: ""})
+			fetcher.PodList = nil
+			fetcher.err = nil
+			scan()
+			assert.Equal(t, tt.wantDropAttempts, dropAttempts,
+				"only a successful PodList online observation rearms cache dropping")
+			assert.False(t, scan())
+			assert.Equal(t, tt.wantDropAttempts, dropAttempts)
+		})
+	}
+}
+
+func TestNumaMemCompactDropCachesReadErrorsKeepIdleState(t *testing.T) {
+	t.Parallel()
+	serializeNumaCompactTest(t)
+	resetNumaCompactState()
+	t.Cleanup(resetNumaCompactState)
+	withRecordingCompactFn(t)
+	readinessPath := withFakeUnusableIndexPath(t)
+	writeFakeUnusableIndexes(t, readinessPath, map[int]float64{0: 30, 1: 30})
+	setReadonlyStateWithPods(map[int]string{0: "", 1: ""})
+	metaServer, err := makeMetaServer()
+	require.NoError(t, err)
+	fetcher := &countingPodFetcher{PodFetcherStub: &pod.PodFetcherStub{}}
+	metaServer.PodFetcher = fetcher
+	dropAttempts := 0
+	withDropCachesFn(t, func(_ int) error {
+		dropAttempts++
+		return nil
+	})
+	conf := coreconfig.NewConfiguration()
+	emitter := newRecordingEmitter()
+	scan := func() bool {
+		return doNumaMemCompact(conf, metaServer, emitter, false, time.Hour,
+			testTHPUnusableIndexDegradedThreshold, true, 3)
+	}
+	assert.True(t, scan())
+	assert.Equal(t, 1, dropAttempts)
+	fetcher.err = os.ErrPermission
+	assert.False(t, scan())
+	fetcher.err = nil
+	state.SetReadonlyState(&fakeReadonlyState{})
+	assert.False(t, scan())
+	setReadonlyStateWithPods(map[int]string{0: ""})
+	assert.False(t, scan())
+	setReadonlyStateWithPods(map[int]string{0: "", 1: ""})
+	assert.False(t, scan())
+	assert.Equal(t, 1, dropAttempts, "read errors and QRM state changes must not create a new host idle period")
+	assert.Equal(t, 1, emitter.reasonCounts[metricNameNumaMemCompactError][errReasonCheckOnlinePodsFailed])
+}
+
+func TestNumaMemCompactDropCachesSurvivesFeatureToggle(t *testing.T) {
+	t.Parallel()
+	serializeNumaCompactTest(t)
+	resetNumaCompactState()
+	t.Cleanup(resetNumaCompactState)
+	withRecordingCompactFn(t)
+	readinessPath := withFakeUnusableIndexPath(t)
+	writeFakeUnusableIndexes(t, readinessPath, map[int]float64{0: 30, 1: 30})
+	setReadonlyStateWithPods(map[int]string{0: "", 1: ""})
+	metaServer, err := makeMetaServer()
+	require.NoError(t, err)
+	conf, dynamicConf := makeNumaMemCompactCoreConf(true)
+	compactConf := dynamicConf.GetDynamicConfiguration().NumaMemCompactConfiguration
+	compactConf.EnableNumaMemCompactDropCache = true
+	dropAttempts := 0
+	withDropCachesFn(t, func(_ int) error {
+		dropAttempts++
+		return nil
+	})
+	scan := func() {
+		NumaMemCompact(conf, nil, dynamicConf, metrics.DummyMetrics{}, metaServer)
+		waitNumaMemCompactTask(t)
+	}
+	scan()
+	assert.Equal(t, 1, dropAttempts)
+	compactConf.EnableNumaMemCompact = false
+	scan()
+	compactConf.EnableNumaMemCompact = true
+	scan()
+	compactConf.EnableNumaMemCompactDropCache = false
+	scan()
+	compactConf.EnableNumaMemCompactDropCache = true
+	scan()
+	assert.Equal(t, 1, dropAttempts, "configuration toggles without online pods must not repeat the cache drop")
+}
+
+func TestNumaMemCompactRefreshesStateAfterDropCaches(t *testing.T) {
+	t.Parallel()
+	serializeNumaCompactTest(t)
+	resetNumaCompactState()
+	t.Cleanup(resetNumaCompactState)
+	compacted := withRecordingCompactFn(t)
+	readinessPath := withFakeUnusableIndexPath(t)
+	writeFakeUnusableIndexes(t, readinessPath, map[int]float64{0: 30, 1: 30})
+	setReadonlyStateWithPods(map[int]string{0: "", 1: ""})
+	withDropCachesFn(t, func(_ int) error {
+		// An online pod arrives while sync and cache reclaim are running.
+		setReadonlyStateWithPods(map[int]string{0: apiconsts.PodAnnotationQoSLevelSharedCores, 1: ""})
+		return nil
+	})
+	metaServer, err := makeMetaServer()
+	require.NoError(t, err)
+
+	assert.True(t, doNumaMemCompact(coreconfig.NewConfiguration(), metaServer, metrics.DummyMetrics{}, false, time.Hour, testTHPUnusableIndexDegradedThreshold, true, 3))
+	assert.Equal(t, []int{1}, *compacted)
+	assert.False(t, isNumaCompacted(0))
+}
+
+func TestNumaMemCompactDropCachesMissingState(t *testing.T) {
+	t.Parallel()
+	for _, afterDrop := range []bool{false, true} {
+		afterDrop := afterDrop
+		t.Run(fmt.Sprintf("after_drop=%t", afterDrop), func(t *testing.T) {
+			t.Parallel()
+			serializeNumaCompactTest(t)
+			resetNumaCompactState()
+			t.Cleanup(resetNumaCompactState)
+			compacted := withRecordingCompactFn(t)
+			setReadonlyStateWithPods(map[int]string{0: "", 1: ""})
+			if !afterDrop {
+				state.SetReadonlyState(&fakeReadonlyState{})
+			}
+			dropAttempts := 0
+			withDropCachesFn(t, func(_ int) error {
+				dropAttempts++
+				state.SetReadonlyState(&fakeReadonlyState{})
+				return nil
+			})
+			metaServer, err := makeMetaServer()
+			require.NoError(t, err)
+			emitter := newRecordingEmitter()
+
+			assert.False(t, doNumaMemCompact(coreconfig.NewConfiguration(), metaServer, emitter, false, time.Hour, testTHPUnusableIndexDegradedThreshold, true, 3))
+			assert.Empty(t, *compacted)
+			assert.Equal(t, 1, dropAttempts, "missing QRM state must not prevent cache dropping for an idle PodList")
+			assert.Equal(t, 1, emitter.reasonCounts[metricNameNumaMemCompactError][errReasonReadStateFailed])
+		})
+	}
+}
+
 func TestNumaMemCompactSkipsBusinessPods(t *testing.T) {
 	t.Parallel()
 	serializeNumaCompactTest(t)
@@ -352,7 +938,7 @@ func TestNumaMemCompactSkipsBusinessPods(t *testing.T) {
 		1: "",
 	})
 
-	doNumaMemCompact(metaServer, metrics.DummyMetrics{}, false, time.Hour, testTHPUnusableIndexDegradedThreshold)
+	doNumaMemCompact(coreconfig.NewConfiguration(), metaServer, metrics.DummyMetrics{}, false, time.Hour, testTHPUnusableIndexDegradedThreshold, false, 3)
 
 	// Only NUMA 1 (idle) is compacted; NUMA 0 (business) has no compaction record.
 	assert.Equal(t, []int{1}, *compacted)
@@ -389,9 +975,9 @@ func TestNumaMemCompactRefreshesStateForEachNUMA(t *testing.T) {
 		},
 	})
 
-	doNumaMemCompact(metaServer, metrics.DummyMetrics{}, false, time.Hour, testTHPUnusableIndexDegradedThreshold)
+	doNumaMemCompact(coreconfig.NewConfiguration(), metaServer, metrics.DummyMetrics{}, false, time.Hour, testTHPUnusableIndexDegradedThreshold, false, 3)
 
-	// NUMA iteration order is unspecified; after the first compaction either next node is busy.
+	// After the first compaction, the next NUMA node hosts an online business pod.
 	require.Len(t, *compacted, 1)
 	assert.True(t, isNumaCompacted((*compacted)[0]))
 	assert.False(t, isNumaCompacted(1-(*compacted)[0]))
@@ -417,7 +1003,7 @@ func TestNumaMemCompactEdgeTriggered(t *testing.T) {
 		0: "",
 		1: apiconsts.PodAnnotationQoSLevelSharedCores,
 	})
-	doNumaMemCompact(metaServer, metrics.DummyMetrics{}, false, interval, testTHPUnusableIndexDegradedThreshold)
+	doNumaMemCompact(coreconfig.NewConfiguration(), metaServer, metrics.DummyMetrics{}, false, interval, testTHPUnusableIndexDegradedThreshold, false, 3)
 	assert.Equal(t, []int{0}, *compacted)
 	_, found := getNumaLastCompactState(0)
 	assert.True(t, found)
@@ -425,16 +1011,16 @@ func TestNumaMemCompactEdgeTriggered(t *testing.T) {
 	// Cycle 2: both idle now. NUMA 0 already compacted while idle -> not compacted again;
 	// NUMA 1 just became idle after hosting business -> compacted once (the falling edge).
 	setReadonlyStateWithPods(map[int]string{0: "", 1: ""})
-	doNumaMemCompact(metaServer, metrics.DummyMetrics{}, false, interval, testTHPUnusableIndexDegradedThreshold)
+	doNumaMemCompact(coreconfig.NewConfiguration(), metaServer, metrics.DummyMetrics{}, false, interval, testTHPUnusableIndexDegradedThreshold, false, 3)
 	assert.Equal(t, []int{0, 1}, *compacted)
 
 	// Cycle 3: both still idle -> nothing compacted (interval disabled).
-	doNumaMemCompact(metaServer, metrics.DummyMetrics{}, false, interval, testTHPUnusableIndexDegradedThreshold)
+	doNumaMemCompact(coreconfig.NewConfiguration(), metaServer, metrics.DummyMetrics{}, false, interval, testTHPUnusableIndexDegradedThreshold, false, 3)
 	assert.Equal(t, []int{0, 1}, *compacted)
 
 	// Cycle 4: a business pod is scheduled onto NUMA 0, dropping its record -> not compacted while busy.
 	setReadonlyStateWithPods(map[int]string{0: apiconsts.PodAnnotationQoSLevelDedicatedCores, 1: ""})
-	doNumaMemCompact(metaServer, metrics.DummyMetrics{}, false, interval, testTHPUnusableIndexDegradedThreshold)
+	doNumaMemCompact(coreconfig.NewConfiguration(), metaServer, metrics.DummyMetrics{}, false, interval, testTHPUnusableIndexDegradedThreshold, false, 3)
 	assert.Equal(t, []int{0, 1}, *compacted)
 	assert.False(t, isNumaCompacted(0))
 	_, found = getNumaLastCompactState(0)
@@ -442,7 +1028,7 @@ func TestNumaMemCompactEdgeTriggered(t *testing.T) {
 
 	// Cycle 5: the business pod leaves NUMA 0 -> compacted once more on the new falling edge.
 	setReadonlyStateWithPods(map[int]string{0: "", 1: ""})
-	doNumaMemCompact(metaServer, metrics.DummyMetrics{}, false, interval, testTHPUnusableIndexDegradedThreshold)
+	doNumaMemCompact(coreconfig.NewConfiguration(), metaServer, metrics.DummyMetrics{}, false, interval, testTHPUnusableIndexDegradedThreshold, false, 3)
 	assert.Equal(t, []int{0, 1, 0}, *compacted)
 }
 
@@ -479,7 +1065,7 @@ func TestNumaMemCompactPeriodicReadiness(t *testing.T) {
 	})
 
 	// t=0: falling-edge compaction of NUMA 0.
-	doNumaMemCompact(metaServer, emitter, true, interval, degradedThreshold)
+	doNumaMemCompact(coreconfig.NewConfiguration(), metaServer, emitter, true, interval, degradedThreshold, false, 3)
 	assert.Equal(t, []int{0}, *compacted)
 	idleTags := map[string]string{"numa_id": "0", "idle_numa": "true"}
 	assert.Equal(t, idleTags, emitter.intTags[metricNameMemoryCompact])
@@ -492,13 +1078,13 @@ func TestNumaMemCompactPeriodicReadiness(t *testing.T) {
 
 	// t=+2m (< interval): not re-compacted.
 	now = base.Add(2 * time.Minute)
-	doNumaMemCompact(metaServer, emitter, true, interval, degradedThreshold)
+	doNumaMemCompact(coreconfig.NewConfiguration(), metaServer, emitter, true, interval, degradedThreshold, false, 3)
 	assert.Equal(t, []int{0}, *compacted)
 
 	// t=+5m (== interval): an unusable-index increase equal to the threshold is still ready.
 	now = base.Add(5 * time.Minute)
 	writeFakeUnusableIndex(t, readinessPath, 0, baselineUnusableIndex+degradedThreshold)
-	doNumaMemCompact(metaServer, emitter, true, interval, degradedThreshold)
+	doNumaMemCompact(coreconfig.NewConfiguration(), metaServer, emitter, true, interval, degradedThreshold, false, 3)
 	assert.Equal(t, []int{0}, *compacted)
 
 	// The successful readiness check does not postpone the next check. On the next handler cycle,
@@ -506,7 +1092,7 @@ func TestNumaMemCompactPeriodicReadiness(t *testing.T) {
 	// compaction has already elapsed.
 	now = base.Add(5*time.Minute + 10*time.Second)
 	writeFakeUnusableIndex(t, readinessPath, 0, baselineUnusableIndex+degradedThreshold+1)
-	doNumaMemCompact(metaServer, emitter, true, interval, degradedThreshold)
+	doNumaMemCompact(coreconfig.NewConfiguration(), metaServer, emitter, true, interval, degradedThreshold, false, 3)
 	assert.Equal(t, []int{0, 0}, *compacted)
 	periodicTags := map[string]string{"numa_id": "0", "idle_numa": "false"}
 	assert.Equal(t, periodicTags, emitter.intTags[metricNameMemoryCompact])
@@ -544,19 +1130,19 @@ func TestNumaMemCompactRetriesMissingTHPUnusableIndex(t *testing.T) {
 	})
 
 	const interval = 5 * time.Minute
-	doNumaMemCompact(metaServer, emitter, true, interval, testTHPUnusableIndexDegradedThreshold)
+	doNumaMemCompact(coreconfig.NewConfiguration(), metaServer, emitter, true, interval, testTHPUnusableIndexDegradedThreshold, false, 3)
 	assert.Equal(t, []int{0}, *compacted)
 
 	// Missing readiness data skips periodic compaction and leaves the check due for retry.
 	now = base.Add(interval)
 	assert.NoError(t, os.Remove(readinessPath))
-	doNumaMemCompact(metaServer, emitter, true, interval, testTHPUnusableIndexDegradedThreshold)
+	doNumaMemCompact(coreconfig.NewConfiguration(), metaServer, emitter, true, interval, testTHPUnusableIndexDegradedThreshold, false, 3)
 	assert.Equal(t, []int{0}, *compacted)
 	assert.Equal(t, 1, emitter.reasonCounts[metricNameNumaMemCompactError][errReasonReadTHPUnusableIndex])
 
 	// Once unusable_index becomes available and reports poor readiness, the next scan compacts.
 	writeFakeUnusableIndex(t, readinessPath, 0, baselineUnusableIndex+testTHPUnusableIndexDegradedThreshold+1)
-	doNumaMemCompact(metaServer, emitter, true, interval, testTHPUnusableIndexDegradedThreshold)
+	doNumaMemCompact(coreconfig.NewConfiguration(), metaServer, emitter, true, interval, testTHPUnusableIndexDegradedThreshold, false, 3)
 	assert.Equal(t, []int{0, 0}, *compacted)
 }
 
@@ -603,7 +1189,7 @@ func TestNumaMemCompactKeepsCooldownWhenBaselineRefreshFails(t *testing.T) {
 	})
 
 	const interval = 5 * time.Minute
-	doNumaMemCompact(metaServer, emitter, true, interval, testTHPUnusableIndexDegradedThreshold)
+	doNumaMemCompact(coreconfig.NewConfiguration(), metaServer, emitter, true, interval, testTHPUnusableIndexDegradedThreshold, false, 3)
 	assert.Equal(t, []int{0}, compacted)
 	compactState, found := getNumaLastCompactState(0)
 	assert.True(t, found)
@@ -611,7 +1197,7 @@ func TestNumaMemCompactKeepsCooldownWhenBaselineRefreshFails(t *testing.T) {
 
 	now = base.Add(interval)
 	writeFakeUnusableIndex(t, readinessPath, 0, baselineUnusableIndex+testTHPUnusableIndexDegradedThreshold+1)
-	doNumaMemCompact(metaServer, emitter, true, interval, testTHPUnusableIndexDegradedThreshold)
+	doNumaMemCompact(coreconfig.NewConfiguration(), metaServer, emitter, true, interval, testTHPUnusableIndexDegradedThreshold, false, 3)
 	assert.Equal(t, []int{0, 0}, compacted)
 	compactState, found = getNumaLastCompactState(0)
 	assert.True(t, found)
@@ -622,14 +1208,14 @@ func TestNumaMemCompactKeepsCooldownWhenBaselineRefreshFails(t *testing.T) {
 	// The failed baseline refresh still updates compactAt, so the next handler cycle remains within
 	// the cooldown and must not compact again.
 	now = base.Add(interval + 10*time.Second)
-	doNumaMemCompact(metaServer, emitter, true, interval, testTHPUnusableIndexDegradedThreshold)
+	doNumaMemCompact(coreconfig.NewConfiguration(), metaServer, emitter, true, interval, testTHPUnusableIndexDegradedThreshold, false, 3)
 	assert.Equal(t, []int{0, 0}, compacted)
 
 	// Once the next compact interval elapses, an invalid baseline bypasses degradation checking and
 	// allows compaction to retry capturing a post-compaction baseline.
 	now = base.Add(2 * interval)
 	writeFakeUnusableIndex(t, readinessPath, 0, baselineUnusableIndex)
-	doNumaMemCompact(metaServer, emitter, true, interval, testTHPUnusableIndexDegradedThreshold)
+	doNumaMemCompact(coreconfig.NewConfiguration(), metaServer, emitter, true, interval, testTHPUnusableIndexDegradedThreshold, false, 3)
 	assert.Equal(t, []int{0, 0, 0}, compacted)
 	assert.Equal(t, "false", emitter.intTag(metricNameMemoryCompact, "idle_numa"))
 	compactState, found = getNumaLastCompactState(0)
@@ -672,7 +1258,7 @@ func TestNumaMemCompactEmitsCompactionDiffMetrics(t *testing.T) {
 		1: apiconsts.PodAnnotationQoSLevelSharedCores,
 	})
 
-	doNumaMemCompact(metaServer, emitter, false, time.Hour, testTHPUnusableIndexDegradedThreshold)
+	doNumaMemCompact(coreconfig.NewConfiguration(), metaServer, emitter, false, time.Hour, testTHPUnusableIndexDegradedThreshold, false, 3)
 
 	assert.InDelta(t, preCompactUnusableIndex-postCompactUnusableIndex,
 		emitter.floatValues[metricNameNumaMemCompactTHPUnusableIndexDiff], 0.001)
@@ -1095,6 +1681,7 @@ type recordingEmitter struct {
 	metrics.DummyMetrics
 	mu           sync.Mutex
 	values       map[string]int64
+	counts       map[string]int
 	intTags      map[string]map[string]string
 	floatValues  map[string]float64
 	floatTags    map[string]map[string]string
@@ -1104,6 +1691,7 @@ type recordingEmitter struct {
 func newRecordingEmitter() *recordingEmitter {
 	return &recordingEmitter{
 		values:       make(map[string]int64),
+		counts:       make(map[string]int),
 		intTags:      make(map[string]map[string]string),
 		floatValues:  make(map[string]float64),
 		floatTags:    make(map[string]map[string]string),
@@ -1127,6 +1715,7 @@ func (e *recordingEmitter) StoreInt64(key string, val int64, _ metrics.MetricTyp
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.values[key] = val
+	e.counts[key]++
 	e.intTags[key] = make(map[string]string, len(tags))
 	for _, tag := range tags {
 		e.intTags[key][tag.Key] = tag.Val
