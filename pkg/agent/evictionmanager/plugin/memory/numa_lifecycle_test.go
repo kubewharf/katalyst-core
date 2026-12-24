@@ -89,6 +89,7 @@ func TestNumaLifecycleRestart(t *testing.T) {
 	p, err := makeNumaPressureEvictionPlugin(makeConf())
 	require.NoError(t, err)
 	defer p.Stop()
+	p.sampler.reader = func() []machine.NormalZoneInfo { return []machine.NormalZoneInfo{} }
 	control := p.StopControl
 	p.Stop()
 	require.True(t, p.IsStopped())
@@ -114,7 +115,7 @@ func TestNumaLifecycleRestart(t *testing.T) {
 func TestNumaLifecycleStopWaitsForReadAndConcurrentRestart(t *testing.T) {
 	t.Parallel()
 	numaHealthzTestMu.Lock()
-	defer numaHealthzTestMu.Unlock()
+	t.Cleanup(numaHealthzTestMu.Unlock)
 	p, err := makeNumaPressureEvictionPlugin(makeConf())
 	require.NoError(t, err)
 	cfg := p.dynamicConfig.GetDynamicConfiguration()
@@ -234,6 +235,7 @@ func TestNumaLifecycleDisabledHeartbeat(t *testing.T) {
 	conf.EnableNumaLevelEviction = false
 	conf.NumaSafeAvailableNormalSamplePeriod = time.Millisecond
 	p.dynamicConfig.SetDynamicConfiguration(conf)
+	p.sampler.reader = func() []machine.NormalZoneInfo { return []machine.NormalZoneInfo{} }
 	p.Start()
 	defer p.Stop()
 	general.UnregisterHealthCheck(EvictionPluginNameNumaMemoryPressure)
