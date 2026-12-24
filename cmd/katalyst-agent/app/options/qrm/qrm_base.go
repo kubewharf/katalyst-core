@@ -17,6 +17,8 @@ limitations under the License.
 package qrm
 
 import (
+	"strings"
+
 	cliflag "k8s.io/component-base/cli/flag"
 
 	"github.com/kubewharf/katalyst-core/cmd/katalyst-agent/app/options/qrm/statedirectory"
@@ -30,6 +32,7 @@ type GenericQRMPluginOptions struct {
 	PodDebugAnnoKeys                            []string
 	UseKubeletReservedConfig                    bool
 	PodAnnotationKeptKeys                       []string
+	ResourceDeclarationAnnotationKey            string
 	PodLabelKeptKeys                            []string
 	MainContainerAnnotationKey                  string
 	EnableReclaimNUMABinding                    bool
@@ -63,6 +66,9 @@ func (o *GenericQRMPluginOptions) AddFlags(fss *cliflag.NamedFlagSets) {
 		o.UseKubeletReservedConfig, "if set true, we will prefer to use kubelet reserved config to reserved resource configuration in katalyst")
 	fs.StringSliceVar(&o.PodAnnotationKeptKeys, "pod-annotation-kept-keys",
 		o.PodAnnotationKeptKeys, "pod annotation keys will be kept in qrm state")
+	fs.StringVar(&o.ResourceDeclarationAnnotationKey, "resource-declaration-annotation-key",
+		o.ResourceDeclarationAnnotationKey,
+		"pod resource declaration annotation key used by QRM plugins; must be listed in --pod-annotation-kept-keys; empty disables declaration-based processing")
 	fs.StringSliceVar(&o.PodLabelKeptKeys, "pod-label-kept-keys",
 		o.PodLabelKeptKeys, "pod label keys will be kept in qrm state")
 	fs.StringVar(&o.MainContainerAnnotationKey, "main-container-annotation-key",
@@ -84,6 +90,7 @@ func (o *GenericQRMPluginOptions) ApplyTo(conf *qrmconfig.GenericQRMPluginConfig
 	conf.PodDebugAnnoKeys = o.PodDebugAnnoKeys
 	conf.UseKubeletReservedConfig = o.UseKubeletReservedConfig
 	conf.PodAnnotationKeptKeys = append(conf.PodAnnotationKeptKeys, o.PodAnnotationKeptKeys...)
+	conf.ResourceDeclarationAnnotationKey = strings.TrimSpace(o.ResourceDeclarationAnnotationKey)
 	conf.PodLabelKeptKeys = append(conf.PodLabelKeptKeys, o.PodLabelKeptKeys...)
 	conf.MainContainerAnnotationKey = o.MainContainerAnnotationKey
 	conf.EnableReclaimNUMABinding = o.EnableReclaimNUMABinding

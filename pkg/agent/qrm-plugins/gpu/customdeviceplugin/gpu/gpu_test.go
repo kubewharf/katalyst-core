@@ -131,6 +131,56 @@ func makeTestBasePlugin(t *testing.T) *baseplugin.BasePlugin {
 	return basePlugin
 }
 
+func TestGPUDevicePlugin_NewHintTransformerDistinctRDMAResources(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name        string
+		deviceNames []string
+		wantError   bool
+	}{
+		{name: "duplicate resource", deviceNames: []string{"rdma0", "rdma0"}},
+		{name: "distinct resources", deviceNames: []string{"rdma0", "rdma1"}, wantError: true},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			conf := config.NewConfiguration()
+			conf.EnableHybridAccompanyResourceAllocation = true
+			conf.ResourceDeclarationAnnotationKey = "example.com/resources"
+			conf.AccompanyResourceSharedAnnotationKey = "example.com/shared"
+			conf.RDMADeviceNames = tc.deviceNames
+
+			registry := machine.NewDeviceTopologyRegistry(metrics.DummyMetrics{})
+			for _, resourceName := range []string{"gpu", "rdma0", "rdma1"} {
+				registry.RegisterDeviceTopologyProvider(resourceName, machine.NewDeviceTopologyProvider())
+				require.NoError(t, registry.SetDeviceTopology(resourceName, &machine.DeviceTopology{}))
+			}
+			p := &GPUDevicePlugin{BasePlugin: &baseplugin.BasePlugin{
+				Conf: conf, DeviceTopologyRegistry: registry,
+			}}
+			req := &pluginapi.ResourceRequest{
+				ContainerName: "container",
+				Annotations: map[string]string{
+					conf.AccompanyResourceSharedAnnotationKey: "true",
+					conf.ResourceDeclarationAnnotationKey:     `{"container":{"rdma0":{"accompanyResourceName":"gpu"},"rdma1":{"accompanyResourceName":"gpu"}}}`,
+				},
+			}
+
+			transformer, err := p.newHintTransformer(req, "gpu")
+			if tc.wantError {
+				require.ErrorContains(t, err, "multiple RDMA resources accompany")
+				require.Nil(t, transformer)
+				return
+			}
+			require.NoError(t, err)
+			require.NotNil(t, transformer)
+			require.Equal(t, "rdma0", transformer.GetTransformedResourceName())
+		})
+	}
+}
+
 func TestGPUDevicePlugin_UpdateAllocatableAssociatedDevices(t *testing.T) {
 	t.Parallel()
 

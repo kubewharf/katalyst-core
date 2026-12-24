@@ -19,7 +19,6 @@ package state
 import (
 	"encoding/json"
 	"fmt"
-	"math"
 	"sync"
 
 	v1 "k8s.io/api/core/v1"
@@ -326,27 +325,34 @@ func (arm AllocationResourcesMap) GetRatioOfAccompanyResourceToTargetResource(ac
 	return float64(accompanyResourceNumber) / float64(targetResourceNumber)
 }
 
-// CalculateTargetDevicesToAllocate calculates the number of target devices to be allocated
-// proportionally to the accompany resource devices.
-func (arm AllocationResourcesMap) CalculateTargetDevicesToAllocate(ratio float64, accompanyAllocatedDeviceCount int) (int, error) {
-	if ratio <= 0 {
-		ratio = 1
+// CalculateTargetDevicesToAllocate calculates the proportional target count.
+// roundUp allows non-integral ratios by taking the ceiling.
+func (arm AllocationResourcesMap) CalculateTargetDevicesToAllocate(
+	accompanyTotal, targetTotal, accompanyAllocatedDeviceCount int,
+	roundUp bool,
+) (int, error) {
+	// Preserve the ratio-of-one fallback when either inventory is empty.
+	if accompanyTotal <= 0 || targetTotal <= 0 {
+		accompanyTotal, targetTotal = 1, 1
 	}
 
-	devicesNeededFloat := float64(accompanyAllocatedDeviceCount) / ratio
-
-	// Ensure the calculated devices needed is a whole number (with a small epsilon for floating point precision)
-	if math.Abs(devicesNeededFloat-math.Round(devicesNeededFloat)) > 1e-9 {
-		return 0, fmt.Errorf("number of devices needed is not a whole number: %d / %g = %.2f", accompanyAllocatedDeviceCount, ratio, devicesNeededFloat)
+	numerator := accompanyAllocatedDeviceCount * targetTotal
+	if roundUp {
+		return (numerator + accompanyTotal - 1) / accompanyTotal, nil
 	}
 
-	devicesToBeAllocated := int(math.Round(devicesNeededFloat))
-	// Should have a minimum of 1 device to be allocated at all times
-	if devicesToBeAllocated < 1 {
-		devicesToBeAllocated = 1
+	if numerator%accompanyTotal != 0 {
+		return 0, fmt.Errorf(
+			"number of devices needed is not a whole number: %d * %d / %d",
+			accompanyAllocatedDeviceCount, targetTotal, accompanyTotal,
+		)
 	}
 
-	return devicesToBeAllocated, nil
+	devicesNeeded := numerator / accompanyTotal
+	if devicesNeeded < 1 {
+		devicesNeeded = 1
+	}
+	return devicesNeeded, nil
 }
 
 func (as *AllocationState) GetQuantityAllocated() float64 {
