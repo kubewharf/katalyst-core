@@ -31,7 +31,7 @@ func TestRegisterKillerInitializer(t *testing.T) {
 	t.Parallel()
 
 	name := "test-killer-register"
-	RegisterKillerInitializer(name, newDummyKillerForRegistryTest)
+	registerKillerInitializerForTest(t, name)
 
 	initializers := GetRegisteredKillerInitializers()
 	if initializers[name] == nil {
@@ -43,7 +43,7 @@ func TestRegisterKillerInitializerPanicsOnDuplicate(t *testing.T) {
 	t.Parallel()
 
 	name := "test-killer-duplicate"
-	RegisterKillerInitializer(name, newDummyKillerForRegistryTest)
+	registerKillerInitializerForTest(t, name)
 
 	assertPanic(t, func() {
 		RegisterKillerInitializer(name, newDummyKillerForRegistryTest)
@@ -97,6 +97,18 @@ func assertPanic(t *testing.T, fn func()) {
 		}
 	}()
 	fn()
+}
+
+func registerKillerInitializerForTest(t *testing.T, name string) {
+	t.Helper()
+	RegisterKillerInitializer(name, newDummyKillerForRegistryTest)
+	t.Cleanup(func() {
+		// Each repeated test run owns only its registration, including in
+		// parallel and shuffled suites; production registrations are retained.
+		killerInitializerLock.Lock()
+		defer killerInitializerLock.Unlock()
+		delete(killerInitializers, name)
+	})
 }
 
 func newDummyKillerForRegistryTest(_ *config.Configuration, _ kubernetes.Interface, _ events.EventRecorder, _ metrics.MetricEmitter) (Killer, error) {

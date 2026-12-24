@@ -34,12 +34,12 @@ import (
 	"github.com/kubewharf/katalyst-core/pkg/config"
 	"github.com/kubewharf/katalyst-core/pkg/config/agent/dynamic"
 	"github.com/kubewharf/katalyst-core/pkg/config/agent/dynamic/adminqos/eviction"
+	"github.com/kubewharf/katalyst-core/pkg/config/generic"
 	"github.com/kubewharf/katalyst-core/pkg/consts"
 	"github.com/kubewharf/katalyst-core/pkg/metaserver"
 	"github.com/kubewharf/katalyst-core/pkg/metaserver/agent/metric/helper"
 	"github.com/kubewharf/katalyst-core/pkg/metrics"
 	"github.com/kubewharf/katalyst-core/pkg/util/general"
-	"github.com/kubewharf/katalyst-core/pkg/util/machine"
 	"github.com/kubewharf/katalyst-core/pkg/util/native"
 	"github.com/kubewharf/katalyst-core/pkg/util/process"
 )
@@ -64,16 +64,18 @@ func NewNumaMemoryPressureEvictionPlugin(_ *client.GenericClientSet, _ events.Ev
 	metaServer *metaserver.MetaServer, emitter metrics.MetricEmitter, conf *config.Configuration,
 ) plugin.EvictionPlugin {
 	return &NumaMemoryPressurePlugin{
-		pluginName:                     EvictionPluginNameNumaMemoryPressure,
-		emitter:                        emitter,
-		StopControl:                    process.NewStopControl(time.Time{}),
-		metaServer:                     metaServer,
-		dynamicConfig:                  conf.DynamicAgentConfiguration,
-		reclaimedPodFilter:             conf.CheckReclaimedQoSForPod,
-		numaActionMap:                  make(map[int]int),
-		numaFreeBelowWatermarkTimesMap: make(map[int]int),
-		numaWatermarkSnapshotMap:       make(map[int]*numaWatermarkSnapshot),
-		evictionHelper:                 NewEvictionHelper(emitter, metaServer, conf),
+		pluginName:         EvictionPluginNameNumaMemoryPressure,
+		emitter:            emitter,
+		StopControl:        process.NewStopControl(time.Time{}),
+		metaServer:         metaServer,
+		dynamicConfig:      conf.DynamicAgentConfiguration,
+		reclaimedPodFilter: conf.CheckReclaimedQoSForPod,
+		qosConf:            conf.QoSConfiguration,
+		state: numaPressureState{
+			pressureCounts: make(map[int]int),
+			plan:           numaEvictionPlan{decisions: make(map[int]numaEvictionDecision)},
+		},
+		evictionHelper: NewEvictionHelper(emitter, metaServer, conf),
 
 		memLowReservePages: uint64(metaServer.KatalystMachineInfo.MemoryTopology.AlignToPageSize(memLowReservedSize)),
 		memGapPages:        uint64(metaServer.KatalystMachineInfo.MemoryTopology.AlignToPageSize(memGapSize)),
@@ -81,8 +83,8 @@ func NewNumaMemoryPressureEvictionPlugin(_ *client.GenericClientSet, _ events.Ev
 	}
 }
 
-// numaWatermarkSnapshot captures, per NUMA, the watermark values (in pages) read
-// during the most recent ThresholdMet detection. It is shared with
+// numaWatermarkSnapshot is immutable after publication. It captures per-NUMA
+// watermarks (in pages) from the most recent ThresholdMet detection and is shared with
 // GetTopEvictionPods (under the same lock) so the reclaimed-memory safe-zone gate
 // can apply the danger bypass against a consistent snapshot instead of re-reading
 // /proc/zoneinfo on a later call.
@@ -101,19 +103,18 @@ type numaWatermarkSnapshot struct {
 type NumaMemoryPressurePlugin struct {
 	*process.StopControl
 	sync.Mutex
+	lifecycle numaPluginLifecycle
+	sampler   numaZoneSampler
+	state     numaPressureState
 
 	emitter            metrics.MetricEmitter
 	reclaimedPodFilter func(pod *v1.Pod) (bool, error)
+	qosConf            *generic.QoSConfiguration
 	pluginName         string
 	metaServer         *metaserver.MetaServer
 	evictionHelper     *EvictionHelper
 
 	dynamicConfig *dynamic.DynamicAgentConfiguration
-
-	numaActionMap                  map[int]int
-	numaFreeBelowWatermarkTimesMap map[int]int
-	numaWatermarkSnapshotMap       map[int]*numaWatermarkSnapshot
-	isUnderNumaPressure            bool
 
 	// guard pages for numa.mem.pressure detection
 	memLowReservePages uint64 // minimum allowed mem.low
@@ -121,9 +122,81 @@ type NumaMemoryPressurePlugin struct {
 	memGuardPages      uint64 // a buffer depth to prevent kswpad ping-pong
 }
 
+type numaPluginLifecycle struct {
+	// The registration wrapper calls Stop before Start and on retries. Serialize
+	// transitions and drain each captured run before a replacement can start.
+	transitionMutex sync.Mutex
+	run             *numaSamplingRun // guarded by the plugin Mutex
+}
+
+// Each worker captures its immutable run, including the channel it closes.
+type numaSamplingRun struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
 func (n *NumaMemoryPressurePlugin) Start() {
-	general.RegisterHeartbeatCheck(EvictionPluginNameNumaMemoryPressure, healthCheckTimeout, general.HealthzCheckStateNotReady, healthCheckTimeout)
-	return
+	n.lifecycle.transitionMutex.Lock()
+	defer n.lifecycle.transitionMutex.Unlock()
+	n.Lock()
+	defer n.Unlock()
+	if n.lifecycle.run != nil {
+		return
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	run := &numaSamplingRun{ctx: ctx, cancel: cancel, done: make(chan struct{})}
+	n.lifecycle.run = run
+	n.StopControl.Reset()
+	n.clearNumaState()
+	general.RegisterHeartbeatCheck(n.Name(), healthCheckTimeout, general.HealthzCheckStateNotReady, healthCheckTimeout)
+	go func() {
+		defer close(run.done)
+		n.runNumaSampler(run.ctx)
+	}()
+}
+
+func (n *NumaMemoryPressurePlugin) Stop() {
+	n.lifecycle.transitionMutex.Lock()
+	defer n.lifecycle.transitionMutex.Unlock()
+	n.Lock()
+	run := n.lifecycle.run
+	if run != nil {
+		run.cancel()
+	}
+	n.StopControl.Stop()
+	n.clearNumaState()
+	n.Unlock()
+	if run != nil {
+		<-run.done
+	}
+	n.Lock()
+	n.lifecycle.run = nil
+	n.Unlock()
+	general.UnregisterHealthCheck(n.Name())
+}
+
+// SetDelegated revokes local decisions while another detector owns eviction.
+func (n *NumaMemoryPressurePlugin) SetDelegated(delegated bool) {
+	n.Lock()
+	defer n.Unlock()
+	if n.state.delegated == delegated {
+		return
+	}
+	n.state.delegated = delegated
+	if delegated {
+		n.clearNumaState()
+		if !n.IsStopped() && n.lifecycle.run != nil {
+			_ = general.UpdateHealthzStateByError(n.Name(), nil)
+		}
+	}
+}
+
+// clearNumaState requires Mutex. Lifecycle, disable and delegation share the
+// same invalidation boundary; no prior action survives it.
+func (n *NumaMemoryPressurePlugin) clearNumaState() {
+	n.state.reset()
+	n.sampler.clear()
 }
 
 func (n *NumaMemoryPressurePlugin) Name() string {
@@ -134,18 +207,9 @@ func (n *NumaMemoryPressurePlugin) Name() string {
 	return n.pluginName
 }
 
-func (n *NumaMemoryPressurePlugin) ThresholdMet(_ context.Context, _ *pluginapi.GetThresholdMetRequest) (*pluginapi.ThresholdMetResponse, error) {
-	var err error
-	defer func() {
-		_ = general.UpdateHealthzStateByError(EvictionPluginNameNumaMemoryPressure, err)
-	}()
-
+func (n *NumaMemoryPressurePlugin) ThresholdMet(ctx context.Context, _ *pluginapi.GetThresholdMetRequest) (*pluginapi.ThresholdMetResponse, error) {
 	resp := &pluginapi.ThresholdMetResponse{
 		MetType: pluginapi.ThresholdMetType_NOT_MET,
-	}
-
-	if !n.dynamicConfig.GetDynamicConfiguration().EnableNumaLevelEviction {
-		return resp, nil
 	}
 
 	// ThresholdMet and GetTopEvictionPods read/write the same action/snapshot
@@ -153,8 +217,21 @@ func (n *NumaMemoryPressurePlugin) ThresholdMet(_ context.Context, _ *pluginapi.
 	n.Lock()
 	defer n.Unlock()
 
-	err = n.detectNumaPressures()
-	if n.isUnderNumaPressure {
+	conf := n.dynamicConfig.GetDynamicConfiguration().MemoryPressureEvictionConfiguration
+	n.state.reconcilePressureConfig(conf)
+	if n.IsStopped() || n.state.delegated || !conf.EnableNumaLevelEviction {
+		n.clearNumaState()
+		return resp, nil
+	}
+	detectionError := n.detectNumaPressures(ctx, conf)
+	if ctx.Err() != nil || (n.lifecycle.run != nil && n.lifecycle.run.ctx.Err() != nil) {
+		n.clearNumaState()
+		return resp, nil
+	}
+	if n.lifecycle.run != nil {
+		_ = general.UpdateHealthzStateByError(n.Name(), detectionError)
+	}
+	if n.state.hasAction() {
 		resp = &pluginapi.ThresholdMetResponse{
 			MetType:       pluginapi.ThresholdMetType_HARD_MET,
 			EvictionScope: EvictionScopeNumaMemory,
@@ -164,52 +241,70 @@ func (n *NumaMemoryPressurePlugin) ThresholdMet(_ context.Context, _ *pluginapi.
 	return resp, nil
 }
 
-func (n *NumaMemoryPressurePlugin) detectNumaPressures() error {
+func (n *NumaMemoryPressurePlugin) detectNumaPressures(ctx context.Context, conf *eviction.MemoryPressureEvictionConfiguration) error {
 	var errList []error
-	n.isUnderNumaPressure = false
-	// Rebuild the watermark snapshot each detection cycle so stale entries from a
-	// NUMA that vanished or failed to fetch this round cannot leak into the gate.
-	n.numaWatermarkSnapshotMap = make(map[int]*numaWatermarkSnapshot)
-
-	// step1, check zoneinfo
-	zoneinfo := machine.GetNormalZoneInfo(hostZoneInfoFile)
-	for _, numaID := range n.metaServer.CPUDetails.NUMANodes().ToSliceNoSortInt() {
-		n.numaActionMap[numaID] = actionNoop
-		if _, ok := n.numaFreeBelowWatermarkTimesMap[numaID]; !ok {
-			n.numaFreeBelowWatermarkTimesMap[numaID] = 0
+	nodes := n.metaServer.CPUDetails.NUMANodes()
+	// Validate the input using the preceding round's cadence. The newly
+	// finalized actions determine the next sampling interval, not this input's age.
+	period := n.samplePeriod()
+	snapshot := n.currentNumaSnapshot(period)
+	samples := snapshot.samples
+	n.state.generation++
+	// KCC publishes a replacement configuration; retain this round's snapshot
+	// rather than copying a hand-maintained subset or comparing fingerprints.
+	n.state.plan = numaEvictionPlan{
+		config: conf, decisions: make(map[int]numaEvictionDecision, nodes.Size()),
+	}
+	legacyMetricsFallback := !conf.NumaSafeAvailableEvictionGateEnabled && !snapshot.ok && snapshot.withinWindow(period)
+	if !snapshot.fresh(period) && !legacyMetricsFallback {
+		// A slow read is not a new, fresh observation merely because it ended now.
+		n.state.clearHistoryAndPlan()
+		return fmt.Errorf("NUMA zone sample expired or unavailable")
+	}
+	for _, numaID := range nodes.ToSliceNoSortInt() {
+		info, present := samples[numaID]
+		var free, min, low int
+		if info.MinValid {
+			min = int(info.Min + n.memGapPages)
 		}
-
-		// Notice: the unit of free/min/low from zoneinfo is pages.
-		if numaID < len(zoneinfo) && zoneinfo[numaID].Node == int64(numaID) {
-			low := zoneinfo[numaID].Low
-			min := zoneinfo[numaID].Min
-			fileInactive := zoneinfo[numaID].FileInactive
-
-			// Notice: adding a buffer range for mem.low/mem.min to avoid kswapd ping-pong
-			low += n.memGuardPages
-			min += n.memGapPages
-
-			// step2, add a compensation mechanism to prevent system thrashing due to insufficient file memory
-			fileReserved := general.Max(int(n.memLowReservePages), int(low))
-			if fileInactive < uint64(fileReserved) {
-				tmp := low + n.memGapPages
-				low = uint64(general.Max(int(n.memLowReservePages), int(tmp)))
+		if conf.NumaSafeAvailableEvictionGateEnabled && (!present || (!info.LowValid && (!info.MinValid || int(info.Free) >= min))) {
+			n.state.invalidateNuma(numaID)
+			errList = append(errList, fmt.Errorf("NUMA %d required free/low sample unavailable", numaID))
+			continue
+		}
+		if info.LowValid {
+			free = int(info.Free)
+			low = int(info.Low + n.memGuardPages)
+			// Preserve the guard and file reserve from the local detector.
+			if info.FileInactive < uint64(general.Max(int(n.memLowReservePages), low)) {
+				low = general.Max(int(n.memLowReservePages), low+int(n.memGapPages))
 			}
-
-			// step3, compare mem.free, mem.low, mem.min
-			if err := n.detectNumaWatermarkPressure(numaID, int(zoneinfo[numaID].Free), int(min), int(low)); err != nil {
-				errList = append(errList, err)
-				continue
-			}
+		} else if conf.NumaSafeAvailableEvictionGateEnabled && int(info.Free) < min {
+			// An observed free/min pair is enough to prove danger; don't
+			// replace it with a metrics estimate just because low is missing.
+			free = int(info.Free)
 		} else {
-			// If there is no watermark info in zoneinfo, fall back to applying info from metaServer
-			if err := n.detectNumaWatermarkPressure(numaID, 0, 0, 0); err != nil {
-				errList = append(errList, err)
-				continue
-			}
+			min = 0
+		}
+		if err := n.detectNumaWatermarkPressure(numaID, free, min, low, !info.LowValid, conf); err != nil {
+			n.state.invalidateNuma(numaID)
+			errList = append(errList, err)
 		}
 	}
 
+	if conf.NumaSafeAvailableEvictionGateEnabled {
+		n.applyNumaDomainGate(ctx, nodes, samples, conf.NumaSafeReclaimableFactor)
+	}
+	for numaID, decision := range n.state.plan.decisions {
+		switch decision.action {
+		case actionReclaimedEviction:
+			n.emitNumaAction(numaID, metricsTagValueActionReclaimedEviction)
+		case actionEviction:
+			n.emitNumaAction(numaID, metricsTagValueActionEviction)
+		default:
+			continue
+		}
+	}
 	return errors.NewAggregate(errList)
 }
 
@@ -217,8 +312,8 @@ func (n *NumaMemoryPressurePlugin) isUnderAdditionalPressure(free, min, low int)
 	return free < (min+low)/2 || (low > int(n.memGapPages) && free < (low-int(n.memGapPages)))
 }
 
-func (n *NumaMemoryPressurePlugin) detectNumaWatermarkPressure(numaID, free, min, low int) error {
-	if low <= 0 {
+func (n *NumaMemoryPressurePlugin) detectNumaWatermarkPressure(numaID, free, min, low int, allowMetricsFallback bool, conf *eviction.MemoryPressureEvictionConfiguration) error {
+	if allowMetricsFallback && low <= 0 && free >= min {
 		// If there is no watermark info in zoneinfo, fall back to applying info from metaServer
 		// Notice: the unit of freeMem here is bytes.
 		freeBytes, totalBytes, scaleFactor, err := helper.GetWatermarkMetrics(n.metaServer.MetricsFetcher, n.emitter, numaID)
@@ -238,101 +333,84 @@ func (n *NumaMemoryPressurePlugin) detectNumaWatermarkPressure(numaID, free, min
 	// safe-zone gate in GetTopEvictionPods can apply the danger bypass on a
 	// consistent view. A fetch failure above returns before this point, leaving
 	// NUMA without a snapshot so the gate fails closed.
-	n.numaWatermarkSnapshotMap[numaID] = &numaWatermarkSnapshot{
+	decision := numaEvictionDecision{watermark: &numaWatermarkSnapshot{
 		valid: true,
 		free:  free,
 		min:   min,
 		low:   low,
-	}
+	}}
 
-	dynamicConfig := n.dynamicConfig.GetDynamicConfiguration()
-	_ = n.emitter.StoreFloat64(metricsNameNumaMetric, float64(n.numaFreeBelowWatermarkTimesMap[numaID]), metrics.MetricTypeNameRaw,
+	_ = n.emitter.StoreFloat64(metricsNameNumaMetric, float64(n.state.pressureCounts[numaID]), metrics.MetricTypeNameRaw,
 		metrics.ConvertMapToTags(map[string]string{
 			metricsTagKeyNumaID:     strconv.Itoa(numaID),
 			metricsTagKeyMetricName: metricsTagValueNumaFreeBelowWatermarkTimes,
 		})...)
 
-	// Notice:
-	// numaFreeBelowWatermarkTimes > NumaFreeBelowWatermarkTimesReclaimedThreshold, trigger actionReclaimedEviction
-	// numaFreeBelowWatermarkTimes > NumaFreeBelowWatermarkTimesThreshold, trigger actionEviction
-	// By default, the reclaimed threshold is half non-reclaimed.
-	actionReclaimedThreshold := dynamicConfig.NumaFreeBelowWatermarkTimesReclaimedThreshold
-	actionNonReclaimedThreshold := dynamicConfig.NumaFreeBelowWatermarkTimesThreshold
+	// Preserve the existing tier boundaries: strictly above the reclaimed
+	// threshold, and at or above the non-reclaimed threshold.
+	actionReclaimedThreshold := conf.NumaFreeBelowWatermarkTimesReclaimedThreshold
+	if conf.NumaSafeAvailableEvictionGateEnabled && conf.NumaSafeAvailableConsecutiveTimes > 0 {
+		actionReclaimedThreshold = conf.NumaSafeAvailableConsecutiveTimes
+	}
+	actionNonReclaimedThreshold := conf.NumaFreeBelowWatermarkTimesThreshold
 
-	if free < min {
-		// We are under a DANGEROUS situation, NEED A EVICTION NOW! IMMEDIATELY!
-		n.isUnderNumaPressure = true
-		n.numaActionMap[numaID] = actionReclaimedEviction
-		if n.numaFreeBelowWatermarkTimesMap[numaID] < actionNonReclaimedThreshold {
-			n.numaFreeBelowWatermarkTimesMap[numaID] = actionNonReclaimedThreshold - dynamicConfig.NumaFreeConstraintFastEvictionWaitCycle
-		}
-	} else if free < low {
-		n.numaFreeBelowWatermarkTimesMap[numaID]++
-
-		// avoid excessive pressure on LRU spinlock in kswapd
-		if n.numaFreeBelowWatermarkTimesMap[numaID] > minDuration && n.isUnderAdditionalPressure(free, min, low) {
-			n.numaFreeBelowWatermarkTimesMap[numaID]++
-		}
-
-		// Currently, the default value for NumaFreeBelowWatermarkTimesThreshold is 20,
-		// with a default periodic check interval of 5 seconds.
-		// This means if the free memory remains below the low watermark for 50 seconds, actionReclaimedEviction will be triggered.
-		// If the condition persists for 100 seconds, actionEviction will be triggered.
-		if n.numaFreeBelowWatermarkTimesMap[numaID] > actionReclaimedThreshold {
-			n.isUnderNumaPressure = true
-			n.numaActionMap[numaID] = actionReclaimedEviction
-		}
-	} else {
-		// added cooling mechanism to avoid kswapd ping-pong
-		if n.numaFreeBelowWatermarkTimesMap[numaID] > 0 {
-			n.numaFreeBelowWatermarkTimesMap[numaID]--
-			if n.numaFreeBelowWatermarkTimesMap[numaID] > actionReclaimedThreshold {
-				n.numaFreeBelowWatermarkTimesMap[numaID] = actionReclaimedThreshold
+	if free >= min && free >= low {
+		// Free is at or above both watermarks. Residual counts may cool down,
+		// but cannot produce an eviction action after local pressure has cleared.
+		if n.state.pressureCounts[numaID] > 0 {
+			n.state.pressureCounts[numaID]--
+			if n.state.pressureCounts[numaID] > actionReclaimedThreshold {
+				n.state.pressureCounts[numaID] = actionReclaimedThreshold
 			}
 		}
-	}
-	if n.numaFreeBelowWatermarkTimesMap[numaID] >= actionNonReclaimedThreshold {
-		n.numaActionMap[numaID] = actionEviction
+	} else {
+		if free < min {
+			decision.action = actionReclaimedEviction
+			if n.state.pressureCounts[numaID] < actionNonReclaimedThreshold {
+				// TODO: sustained emergency repeats the historical 11 plateau
+				// with defaults. A bounded full upgrade needs a separate policy decision.
+				n.state.pressureCounts[numaID] = actionNonReclaimedThreshold - conf.NumaFreeConstraintFastEvictionWaitCycle
+			}
+		} else {
+			// Free is below low; accumulate sustained local pressure.
+			n.state.pressureCounts[numaID]++
+			if n.state.pressureCounts[numaID] > minDuration && n.isUnderAdditionalPressure(free, min, low) {
+				n.state.pressureCounts[numaID]++
+			}
+			if n.state.pressureCounts[numaID] > actionReclaimedThreshold {
+				decision.action = actionReclaimedEviction
+			}
+		}
+		// Upgrade only while local pressure is present.
+		if n.state.pressureCounts[numaID] >= actionNonReclaimedThreshold {
+			decision.action = actionEviction
+		}
 	}
 
+	n.state.plan.decisions[numaID] = decision
 	general.Infof("numa ID: %d, "+
 		"free pages: %+v, min: %+v, low: %+v, belowTimes: %+v, numaReclaimedThreshold: %+v, numaNonReclaimedThreshold: %+v",
-		numaID, free, min, low, n.numaFreeBelowWatermarkTimesMap[numaID],
+		numaID, free, min, low, n.state.pressureCounts[numaID],
 		actionReclaimedThreshold, actionNonReclaimedThreshold)
-
-	switch n.numaActionMap[numaID] {
-	case actionReclaimedEviction:
-		_ = n.emitter.StoreInt64(metricsNameThresholdMet, 1, metrics.MetricTypeNameCount,
-			metrics.ConvertMapToTags(map[string]string{
-				metricsTagKeyEvictionScope:  EvictionScopeNumaMemory,
-				metricsTagKeyDetectionLevel: metricsTagValueDetectionLevelNuma,
-				metricsTagKeyNumaID:         strconv.Itoa(numaID),
-				metricsTagKeyAction:         metricsTagValueActionReclaimedEviction,
-			})...)
-	case actionEviction:
-		_ = n.emitter.StoreInt64(metricsNameThresholdMet, 1, metrics.MetricTypeNameCount,
-			metrics.ConvertMapToTags(map[string]string{
-				metricsTagKeyEvictionScope:  EvictionScopeNumaMemory,
-				metricsTagKeyDetectionLevel: metricsTagValueDetectionLevelNuma,
-				metricsTagKeyNumaID:         strconv.Itoa(numaID),
-				metricsTagKeyAction:         metricsTagValueActionEviction,
-			})...)
-	}
 
 	return nil
 }
 
-func (n *NumaMemoryPressurePlugin) GetTopEvictionPods(_ context.Context, request *pluginapi.GetTopEvictionPodsRequest) (*pluginapi.GetTopEvictionPodsResponse, error) {
+func (n *NumaMemoryPressurePlugin) emitNumaAction(numaID int, action string) {
+	_ = n.emitter.StoreInt64(metricsNameThresholdMet, 1, metrics.MetricTypeNameCount,
+		metrics.ConvertMapToTags(map[string]string{
+			metricsTagKeyEvictionScope:  EvictionScopeNumaMemory,
+			metricsTagKeyDetectionLevel: metricsTagValueDetectionLevelNuma,
+			metricsTagKeyNumaID:         strconv.Itoa(numaID),
+			metricsTagKeyAction:         action,
+		})...)
+}
+
+func (n *NumaMemoryPressurePlugin) GetTopEvictionPods(ctx context.Context, request *pluginapi.GetTopEvictionPodsRequest) (*pluginapi.GetTopEvictionPodsResponse, error) {
 	if request == nil {
 		return nil, fmt.Errorf("GetTopEvictionPods got nil request")
 	}
 
-	if len(request.ActivePods) == 0 {
-		general.Warningf("GetTopEvictionPods got empty active pods list")
-		return &pluginapi.GetTopEvictionPodsResponse{}, nil
-	}
-
-	dynamicConfig := n.dynamicConfig.GetDynamicConfiguration()
 	targetPods := make([]*v1.Pod, 0, len(request.ActivePods))
 	podToEvictMap := make(map[string]*v1.Pod)
 
@@ -341,53 +419,48 @@ func (n *NumaMemoryPressurePlugin) GetTopEvictionPods(_ context.Context, request
 	// into the MetricsFetcher). This keeps ThresholdMet and GetTopEvictionPods
 	// consistent without holding the lock across slow fetcher calls.
 	n.Lock()
-	type numaPlanItem struct {
-		action int
-		snap   *numaWatermarkSnapshot
+	if !n.canSelectNumaPlan() {
+		n.Unlock()
+		return &pluginapi.GetTopEvictionPodsResponse{}, nil
 	}
-	plan := make(map[int]numaPlanItem, len(n.numaActionMap))
-	for numaID, action := range n.numaActionMap {
-		item := numaPlanItem{action: action}
-		if action == actionReclaimedEviction {
-			if s, ok := n.numaWatermarkSnapshotMap[numaID]; ok && s != nil {
-				copied := *s
-				item.snap = &copied
-			}
+	if len(request.ActivePods) == 0 {
+		n.Unlock()
+		general.Warningf("GetTopEvictionPods got empty active pods list")
+		return &pluginapi.GetTopEvictionPodsResponse{}, nil
+	}
+	dynamicConfig := n.state.plan.config
+	version := n.state.generation
+	plan := make(map[int]numaEvictionDecision, len(n.state.plan.decisions))
+	for numaID, decision := range n.state.plan.decisions {
+		if decision.action == actionNoop {
+			continue
 		}
-		plan[numaID] = item
+		plan[numaID] = decision
 	}
-	underPressure := n.isUnderNumaPressure
 	n.Unlock()
 
-	general.Infof("GetTopEvictionPods condition, isUnderNumaPressure: %+v, plan: %+v",
-		underPressure, plan)
+	general.Infof("GetTopEvictionPods plan: %+v", plan)
 
-	if dynamicConfig.EnableNumaLevelEviction && underPressure {
-		for numaID, item := range plan {
-			action := item.action
-			// The reclaimed-memory safe-zone gate only applies to
-			// actionReclaimedEviction. actionEviction (evicting all pods) and
-			// actionNoop are unaffected.
-			if action == actionReclaimedEviction {
-				skip, reason := n.decideReclaimedMemorySafeZoneGate(numaID, item.snap, request.ActivePods, dynamicConfig.MemoryPressureEvictionConfiguration)
-				if skip {
-					general.Infof("reclaimed-memory safe-zone gate skipped actionReclaimedEviction on numa %d: %s", numaID, reason)
-					continue
-				}
+	for numaID, item := range plan {
+		action := item.action
+		// The reclaimed-memory safe-zone gate only applies to
+		// actionReclaimedEviction. actionEviction (evicting all pods) and
+		// actionNoop are unaffected.
+		if action == actionReclaimedEviction {
+			skip, reason := n.decideReclaimedMemorySafeZoneGate(numaID, item.watermark, request.ActivePods, dynamicConfig)
+			if skip {
+				general.Infof("reclaimed-memory safe-zone gate skipped actionReclaimedEviction on numa %d: %s", numaID, reason)
+				continue
 			}
-
-			candidates := n.evictionHelper.getCandidates(request.ActivePods, numaID, dynamicConfig.NumaVictimMinimumUtilizationThreshold)
-			n.evictionHelper.selectTopNPodsToEvictByMetrics(candidates, request.TopN, numaID, action,
-				dynamicConfig.NumaEvictionRankingMetrics, podToEvictMap)
 		}
-	}
 
+		candidates := n.evictionHelper.getCandidates(request.ActivePods, numaID, dynamicConfig.NumaVictimMinimumUtilizationThreshold)
+		n.evictionHelper.selectTopNPodsToEvictByMetrics(candidates, request.TopN, numaID, action,
+			dynamicConfig.NumaEvictionRankingMetrics, podToEvictMap)
+	}
 	for uid := range podToEvictMap {
 		targetPods = append(targetPods, podToEvictMap[uid])
 	}
-
-	_ = n.emitter.StoreInt64(metricsNameNumberOfTargetPods, int64(len(targetPods)), metrics.MetricTypeNameRaw)
-	general.Infof("[numa-memory-pressure-eviction-plugin] GetTopEvictionPods result, targetPods: %+v", native.GetNamespacedNameListFromSlice(targetPods))
 
 	resp := &pluginapi.GetTopEvictionPodsResponse{
 		TargetPods: targetPods,
@@ -395,10 +468,10 @@ func (n *NumaMemoryPressurePlugin) GetTopEvictionPods(_ context.Context, request
 
 	// TODO: different grace time for different evictions.
 	// Currently, grace time is aligned with actionEviction in the case of mixed evictions.
-	gracePeriod := dynamicConfig.MemoryPressureEvictionConfiguration.ReclaimedGracePeriod
+	gracePeriod := dynamicConfig.ReclaimedGracePeriod
 	for _, item := range plan {
 		if item.action == actionEviction {
-			gracePeriod = dynamicConfig.MemoryPressureEvictionConfiguration.GracePeriod
+			gracePeriod = dynamicConfig.GracePeriod
 			break
 		}
 	}
@@ -408,6 +481,19 @@ func (n *NumaMemoryPressurePlugin) GetTopEvictionPods(_ context.Context, request
 			GracePeriodSeconds: gracePeriod,
 		}
 	}
+	n.Lock()
+	defer n.Unlock()
+	// Normal manager syncs are serial. Remote handlers can outlive an RPC timeout,
+	// and registration may stop/restart the plugin during selection. Only these
+	// transitions invalidate this generation; background samples do not.
+	if ctx.Err() != nil || version != n.state.generation || !n.canSelectNumaPlan() {
+		return &pluginapi.GetTopEvictionPodsResponse{}, nil
+	}
+	// Report only the finalized response. Candidate reads may have completed
+	// before a lifecycle transition invalidated this selection; do not publish
+	// that discarded result as successfully selected victims.
+	_ = n.emitter.StoreInt64(metricsNameNumberOfTargetPods, int64(len(resp.TargetPods)), metrics.MetricTypeNameRaw)
+	general.Infof("[numa-memory-pressure-eviction-plugin] GetTopEvictionPods result, targetPods: %+v", native.GetNamespacedNameListFromSlice(resp.TargetPods))
 	return resp, nil
 }
 

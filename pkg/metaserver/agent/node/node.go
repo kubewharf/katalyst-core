@@ -18,6 +18,7 @@ package node
 
 import (
 	"context"
+	"time"
 
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -34,6 +35,13 @@ type NodeFetcher interface {
 
 	// GetNode returns those latest node metadata.
 	GetNode(ctx context.Context) (*v1.Node, error)
+}
+
+// SnapshotFetcher optionally exposes the timestamp of the last successful source
+// observation. Cached fetchers must not advance it on a cache hit or a failed
+// refresh; callers can then bound stale metadata without changing GetNode users.
+type SnapshotFetcher interface {
+	GetNodeSnapshot(ctx context.Context) (*v1.Node, time.Time, error)
 }
 
 func NewRemoteNodeFetcher(baseConf *global.BaseConfiguration, nodeConf *metaserver.NodeConfiguration, client corev1.NodeInterface) NodeFetcher {
@@ -54,4 +62,12 @@ func (r *remoteNodeFetcherImpl) Run(_ context.Context) {}
 
 func (r *remoteNodeFetcherImpl) GetNode(ctx context.Context) (*v1.Node, error) {
 	return r.client.Get(ctx, r.baseConf.NodeName, metav1.GetOptions{ResourceVersion: "0"})
+}
+
+func (r *remoteNodeFetcherImpl) GetNodeSnapshot(ctx context.Context) (*v1.Node, time.Time, error) {
+	n, err := r.GetNode(ctx)
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	return n, time.Now(), nil
 }
