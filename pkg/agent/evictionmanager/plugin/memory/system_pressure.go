@@ -58,8 +58,6 @@ const (
 	EvictionScopeSystemMemory              = "SystemMemory"
 	evictionConditionMemoryPressure        = "MemoryPressure"
 	syncTolerationTurns                    = 3
-	minMemPressure                         = 1
-	minPods                                = 3
 	metricsNameSystemPressureSample        = "system_pressure_sample_count"
 	metricsNameSystemPressureSampleError   = "system_pressure_sample_error_count"
 	metricsNameSystemPressurePolicyBranch  = "system_pressure_policy_branch_count"
