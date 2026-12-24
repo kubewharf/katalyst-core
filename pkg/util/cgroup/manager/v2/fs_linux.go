@@ -458,10 +458,15 @@ func readRespressureFromLines(lines []string, t common.PressureType) (*common.Me
 		if total[0] != "total" {
 			return nil, errors.New("invalid total format")
 		}
+		totalVal, err := strconv.ParseUint(total[1], 10, 64)
+		if err != nil {
+			return nil, fmt.Errorf("invalid total value %q: %w", total[1], err)
+		}
 		return &common.MemoryPressure{
 			Avg10:  atou64(avg10[1]),
 			Avg60:  atou64(avg60[1]),
 			Avg300: atou64(avg300[1]),
+			Total:  totalVal,
 		}, nil
 
 	case MISSING:

@@ -17,6 +17,7 @@ limitations under the License.
 package client
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -38,52 +39,52 @@ var (
 	subSystemGroupsV1 = &types.SubSystemGroupsV1{
 		Memory: types.MemoryCgV1{
 			V1: struct {
-				MemoryV1Data types.MemoryCgDataV1 `json:"V1"`
-			}(struct{ MemoryV1Data types.MemoryCgDataV1 }{MemoryV1Data: types.MemoryCgDataV1{}}),
+				MemoryV1Data *types.MemoryCgDataV1 `json:"V1"`
+			}(struct{ MemoryV1Data *types.MemoryCgDataV1 }{MemoryV1Data: &types.MemoryCgDataV1{}}),
 		},
 		Blkio: types.BlkioCgV1{
 			V1: struct {
-				BlkIOData types.BlkIOCgDataV1 `json:"V1"`
-			}(struct{ BlkIOData types.BlkIOCgDataV1 }{BlkIOData: types.BlkIOCgDataV1{}}),
+				BlkIOData *types.BlkIOCgDataV1 `json:"V1"`
+			}(struct{ BlkIOData *types.BlkIOCgDataV1 }{BlkIOData: &types.BlkIOCgDataV1{}}),
 		},
 		NetCls: types.NetClsCg{
-			NetData: types.NetClsCgData{},
+			NetData: &types.NetClsCgData{},
 		},
 		Cpuset: types.CpusetCgV1{
 			V1: struct {
-				CPUSetData types.CPUSetCgDataV1 `json:"V1"`
-			}(struct{ CPUSetData types.CPUSetCgDataV1 }{CPUSetData: types.CPUSetCgDataV1{}}),
+				CPUSetData *types.CPUSetCgDataV1 `json:"V1"`
+			}(struct{ CPUSetData *types.CPUSetCgDataV1 }{CPUSetData: &types.CPUSetCgDataV1{}}),
 		},
 		Cpuacct: types.CpuacctCgV1{
 			V1: struct {
-				CPUData types.CPUCgDataV1 `json:"V1"`
-			}(struct{ CPUData types.CPUCgDataV1 }{CPUData: types.CPUCgDataV1{}}),
+				CPUData *types.CPUCgDataV1 `json:"V1"`
+			}(struct{ CPUData *types.CPUCgDataV1 }{CPUData: &types.CPUCgDataV1{}}),
 		},
 	}
 
 	subSystemGroupsV2 = &types.SubSystemGroupsV2{
 		Memory: types.MemoryCgV2{
 			V2: struct {
-				MemoryData types.MemoryCgDataV2 `json:"V2"`
-			}(struct{ MemoryData types.MemoryCgDataV2 }{MemoryData: types.MemoryCgDataV2{}}),
+				MemoryData *types.MemoryCgDataV2 `json:"V2"`
+			}(struct{ MemoryData *types.MemoryCgDataV2 }{MemoryData: &types.MemoryCgDataV2{}}),
 		},
 		Blkio: types.BlkioCgV2{
 			V2: struct {
-				BlkIOData types.BlkIOCgDataV2 `json:"V2"`
-			}(struct{ BlkIOData types.BlkIOCgDataV2 }{BlkIOData: types.BlkIOCgDataV2{}}),
+				BlkIOData *types.BlkIOCgDataV2 `json:"V2"`
+			}(struct{ BlkIOData *types.BlkIOCgDataV2 }{BlkIOData: &types.BlkIOCgDataV2{}}),
 		},
 		NetCls: types.NetClsCg{
-			NetData: types.NetClsCgData{},
+			NetData: &types.NetClsCgData{},
 		},
 		Cpuset: types.CpusetCgV2{
 			V2: struct {
-				CPUSetData types.CPUSetCgDataV2 `json:"V2"`
-			}(struct{ CPUSetData types.CPUSetCgDataV2 }{CPUSetData: types.CPUSetCgDataV2{}}),
+				CPUSetData *types.CPUSetCgDataV2 `json:"V2"`
+			}(struct{ CPUSetData *types.CPUSetCgDataV2 }{CPUSetData: &types.CPUSetCgDataV2{}}),
 		},
 		Cpuacct: types.CpuacctCgV2{
 			V2: struct {
-				CPUData types.CPUCgDataV2 `json:"V2"`
-			}(struct{ CPUData types.CPUCgDataV2 }{CPUData: types.CPUCgDataV2{}}),
+				CPUData *types.CPUCgDataV2 `json:"V2"`
+			}(struct{ CPUData *types.CPUCgDataV2 }{CPUData: &types.CPUCgDataV2{}}),
 		},
 	}
 )
@@ -91,6 +92,28 @@ var (
 func init() {
 	subSystemGroupsV1Data, _ = json.Marshal(subSystemGroupsV1)
 	subSystemGroupsV2Data, _ = json.Marshal(subSystemGroupsV2)
+}
+
+func TestGetCgroupStatsHonorsCancellation(t *testing.T) {
+	t.Parallel()
+	entered := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(entered)
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+	c := NewMalachiteClient(&pod.PodFetcherStub{}, metrics.DummyMetrics{})
+	c.SetURL(map[string]string{CgroupResource: server.URL})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := c.GetCgroupStatsWithContext(ctx, "/target")
+		done <- err
+	}()
+	<-entered
+	cancel()
+	assert.Error(t, <-done)
 }
 
 func TestGetCgroupStats(t *testing.T) {

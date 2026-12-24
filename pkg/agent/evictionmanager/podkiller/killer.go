@@ -57,6 +57,26 @@ type Killer interface {
 	Evict(ctx context.Context, pod *v1.Pod, gracePeriodSeconds int64, reason, plugin string) error
 }
 
+// ErrEvictionRejected marks a definite pre-dispatch rejection. Workers must
+// forget it rather than retrying an obsolete or protected request.
+var ErrEvictionRejected = errors.New("eviction rejected")
+
+// An error implementing EvictionOutcomeUnknown indicates a request that may
+// already have taken effect. A fixed-source worker must not replay that item.
+type evictionOutcomeUnknown interface {
+	EvictionOutcomeUnknown() bool
+}
+
+// FixedSourceKiller resolves a target through its own source before dispatch.
+// Synchronous and asynchronous PodKiller callers resolve once and pass the
+// result to Evict without rerouting. Candidate eligibility is owned by eviction manager.
+// Resolution errors must not fall back to another source or execution backend.
+// Successful resolution does not establish runtime stop or memory release.
+type FixedSourceKiller interface {
+	Killer
+	ResolveEvictionTarget(ctx context.Context, target *v1.Pod) (*v1.Pod, error)
+}
+
 // DummyKiller is a stub implementation for Killer interface.
 type DummyKiller struct{}
 

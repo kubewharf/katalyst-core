@@ -19,6 +19,10 @@ package client
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
 
 	statsapi "k8s.io/kubelet/pkg/apis/stats/v1alpha1"
 
@@ -27,31 +31,56 @@ import (
 	"github.com/kubewharf/katalyst-core/pkg/util/process"
 )
 
-const summaryApi = "http://localhost:%v/%v"
+const summaryCPUAndMemoryQueryKey = "only_cpu_and_memory"
 
 type KubeletSummaryClient struct {
-	baseConf *global.BaseConfiguration
+	baseConf   *global.BaseConfiguration
+	httpClient *http.Client
+	timeout    time.Duration
 }
 
-func NewKubeletSummaryClient(baseConf *global.BaseConfiguration) *KubeletSummaryClient {
-	return &KubeletSummaryClient{
-		baseConf: baseConf,
+func NewKubeletSummaryClient(baseConf *global.BaseConfiguration, timeout ...time.Duration) *KubeletSummaryClient {
+	httpClient := process.NewDefaultHTTPClient()
+	if len(timeout) > 0 && timeout[0] > 0 {
+		httpClient.Timeout = timeout[0]
 	}
+	return &KubeletSummaryClient{baseConf: baseConf, httpClient: httpClient, timeout: httpClient.Timeout}
 }
 
 func (c *KubeletSummaryClient) Summary(ctx context.Context) (*statsapi.Summary, error) {
+	return c.summary(ctx, false)
+}
+
+// CPUAndMemorySummary avoids filesystem, volume and log statistics.
+func (c *KubeletSummaryClient) CPUAndMemorySummary(ctx context.Context) (*statsapi.Summary, error) {
+	return c.summary(ctx, true)
+}
+
+func (c *KubeletSummaryClient) summary(ctx context.Context, onlyCPUAndMemory bool) (*statsapi.Summary, error) {
+	endpoint, err := url.Parse("/" + strings.TrimLeft(c.baseConf.KubeletSummaryEndpoint, "/"))
+	if err != nil {
+		return nil, err
+	}
+	query := endpoint.Query()
+	if onlyCPUAndMemory {
+		query.Set(summaryCPUAndMemoryQueryKey, "true")
+	} else {
+		query.Del(summaryCPUAndMemoryQueryKey)
+	}
+	endpoint.RawQuery = query.Encode()
+	ctx, cancel := context.WithTimeout(ctx, c.timeout)
+	defer cancel()
 	summary := &statsapi.Summary{}
 	if c.baseConf.KubeletSecurePortEnabled {
-		if err := native.GetAndUnmarshalForHttps(ctx, c.baseConf.KubeletSecurePort, c.baseConf.NodeAddress,
-			c.baseConf.KubeletSummaryEndpoint, c.baseConf.APIAuthTokenFile, summary); err != nil {
-			return nil, fmt.Errorf("failed to get kubelet config for summary api, error: %v", err)
+		if err := native.GetAndUnmarshalForHttpsWithTimeout(ctx, c.baseConf.KubeletSecurePort, c.baseConf.NodeAddress,
+			endpoint.String(), c.baseConf.APIAuthTokenFile, summary, c.timeout); err != nil {
+			return nil, fmt.Errorf("failed to get Summary via secure port: %w", err)
 		}
 	} else {
-		url := fmt.Sprintf(summaryApi, c.baseConf.KubeletReadOnlyPort, c.baseConf.KubeletSummaryEndpoint)
-		if err := process.GetAndUnmarshal(url, summary); err != nil {
-			return nil, fmt.Errorf("failed to get summary, error: %v", err)
+		uri := fmt.Sprintf("http://localhost:%v%s", c.baseConf.KubeletReadOnlyPort, endpoint.String())
+		if err := process.GetAndUnmarshalWithClient(ctx, c.httpClient, uri, summary); err != nil {
+			return nil, fmt.Errorf("failed to get Summary: %w", err)
 		}
 	}
-
 	return summary, nil
 }

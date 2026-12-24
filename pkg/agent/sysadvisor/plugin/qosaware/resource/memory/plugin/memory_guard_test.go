@@ -598,6 +598,14 @@ func TestMemoryGuardLimitMarginUpdatesAndAdvices(t *testing.T) {
 		require.Equal(t, strconv.FormatInt(limit*95/100, 10),
 			entry.Values[string(memoryadvisor.ControlKnobKeyMemoryHigh)])
 	}
+	conf.GetDynamicConfiguration().MemoryGuardConfiguration.Enable = false
+	require.NoError(t, mg.Reconcile(nil))
+	disabled := mg.GetAdvices()
+	require.Len(t, disabled.ExtraEntries, len(advice.ExtraEntries))
+	for _, entry := range disabled.ExtraEntries {
+		require.Equal(t, "-1", entry.Values[string(memoryadvisor.ControlKnobKeyMemoryLimitInBytes)])
+		require.Equal(t, "-1", entry.Values[string(memoryadvisor.ControlKnobKeyMemoryHigh)])
+	}
 }
 
 func TestReclaimedCoresUsedSum_Shape(t *testing.T) {

@@ -19,6 +19,8 @@ package eviction
 import (
 	"math"
 
+	"k8s.io/apimachinery/pkg/api/resource"
+
 	"github.com/kubewharf/katalyst-core/pkg/config/agent/dynamic/crd"
 	"github.com/kubewharf/katalyst-core/pkg/consts"
 	"github.com/kubewharf/katalyst-core/pkg/util/general"
@@ -67,11 +69,19 @@ var (
 type MemoryPressureEvictionConfiguration struct {
 	EnableNumaLevelEviction                       bool
 	EnableSystemLevelEviction                     bool
+	SystemEvictionPolicy                          *string
+	SystemReclaimedEvictionPolicy                 *string
+	SystemKubeletMemoryReserveOverride            *resource.Quantity
+	SystemKubeletMemoryHardThresholdOverride      *string
 	NumaVictimMinimumUtilizationThreshold         float64
 	NumaFreeBelowWatermarkTimesThreshold          int
 	NumaFreeBelowWatermarkTimesReclaimedThreshold int
 	NumaFreeConstraintFastEvictionWaitCycle       int
 	SystemFreeMemoryThresholdMinimum              int64
+	SystemWatermarkReclaimedReclaimableFactor     float64
+	SystemWatermarkFullReclaimableFactor          float64
+	EnableSystemKubeletMemoryTrend                bool
+	EnableSystemWatermarkTrend                    bool
 	SystemKswapdRateThreshold                     int
 	SystemKswapdRateExceedDurationThreshold       int
 	NumaEvictionRankingMetrics                    []string
@@ -128,6 +138,36 @@ func (c *MemoryPressureEvictionConfiguration) ApplyConfiguration(conf *crd.Dynam
 	if aqc := conf.AdminQoSConfiguration; aqc != nil && aqc.Spec.Config.EvictionConfig != nil &&
 		aqc.Spec.Config.EvictionConfig.MemoryPressureEvictionConfig != nil {
 		config := aqc.Spec.Config.EvictionConfig.MemoryPressureEvictionConfig
+		// Each refresh starts from the startup configuration. An absent field
+		// leaves that value intact, while an explicit false disables the trend.
+		if config.EnableSystemKubeletMemoryTrend != nil {
+			c.EnableSystemKubeletMemoryTrend = *config.EnableSystemKubeletMemoryTrend
+		}
+		if config.EnableSystemWatermarkTrend != nil {
+			c.EnableSystemWatermarkTrend = *config.EnableSystemWatermarkTrend
+		}
+		if config.SystemWatermarkReclaimedReclaimableFactor != nil {
+			c.SystemWatermarkReclaimedReclaimableFactor = *config.SystemWatermarkReclaimedReclaimableFactor
+		}
+		if config.SystemWatermarkFullReclaimableFactor != nil {
+			c.SystemWatermarkFullReclaimableFactor = *config.SystemWatermarkFullReclaimableFactor
+		}
+		if config.SystemKubeletMemoryHardThresholdOverride != nil {
+			value := *config.SystemKubeletMemoryHardThresholdOverride
+			c.SystemKubeletMemoryHardThresholdOverride = &value
+		}
+		if config.SystemKubeletMemoryReserveOverride != nil {
+			value := config.SystemKubeletMemoryReserveOverride.DeepCopy()
+			c.SystemKubeletMemoryReserveOverride = &value
+		}
+		if config.SystemEvictionPolicy != nil {
+			value := *config.SystemEvictionPolicy
+			c.SystemEvictionPolicy = &value
+		}
+		if config.SystemReclaimedEvictionPolicy != nil {
+			value := *config.SystemReclaimedEvictionPolicy
+			c.SystemReclaimedEvictionPolicy = &value
+		}
 		if config.EnableNumaLevelEviction != nil {
 			c.EnableNumaLevelEviction = *(config.EnableNumaLevelEviction)
 		}

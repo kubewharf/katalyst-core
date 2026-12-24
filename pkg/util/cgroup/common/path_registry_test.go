@@ -133,6 +133,60 @@ func relativeHandlerRegistrationIDsByName(name string) []uint64 {
 	return ids
 }
 
+func TestSourceBoundCgroupPathHandlersRunBeforeRuntimeFallback(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		skip bool
+		err  error
+	}{
+		{name: "owned"},
+		{name: "owned path missing", err: os.ErrNotExist},
+		{name: "owned path unreadable", err: os.ErrPermission},
+		{name: "source lookup failed while skipped", skip: true, err: os.ErrPermission},
+		{name: "ordinary container", skip: true},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			absCalls, relCalls := 0, 0
+			abs := []AbsoluteCgroupPathHandler{
+				{Name: "host runtime", Handler: func(_, _, _ string) (string, bool, error) { absCalls++; return "host", false, nil }},
+				{Name: "sandbox", SourceBound: true, Handler: func(_, _, _ string) (string, bool, error) { return "sandbox", tc.skip, tc.err }},
+			}
+			rel := []RelativeCgroupPathHandler{
+				{Name: "host runtime", Handler: func(_, _ string) (string, bool, error) { relCalls++; return "host", false, nil }},
+				{Name: "sandbox", SourceBound: true, Handler: func(_, _ string) (string, bool, error) { return "sandbox", tc.skip, tc.err }},
+			}
+			ap, ae := resolveContainerAbsCgroupPath(abs, "cpu", "pod", "container")
+			rp, re := resolveContainerRelativeCgroupPath(rel, "pod", "container")
+			if !(tc.skip && tc.err == nil) && (absCalls != 0 || relCalls != 0) {
+				t.Fatalf("owned source probed fallback: absolute=%d relative=%d", absCalls, relCalls)
+			}
+			if tc.skip && tc.err == nil {
+				require.Equal(t, "host", ap)
+				require.Equal(t, "host", rp)
+				require.Equal(t, 1, absCalls)
+				require.Equal(t, 1, relCalls)
+			} else {
+				require.Zero(t, absCalls)
+				require.Zero(t, relCalls)
+				if tc.err == nil {
+					require.Equal(t, "sandbox", ap)
+					require.Equal(t, "sandbox", rp)
+				}
+			}
+			if tc.err != nil {
+				require.ErrorIs(t, ae, tc.err)
+				require.ErrorIs(t, re, tc.err)
+			} else {
+				require.NoError(t, ae)
+				require.NoError(t, re)
+			}
+		})
+	}
+}
+
 // handlerAggregationOutcome models what one registered handler returns for a
 // synthetic lookup: skip mirrors a runtime detector deciding the container is
 // out of its runtime's scope, err is what it returns when it did not skip.

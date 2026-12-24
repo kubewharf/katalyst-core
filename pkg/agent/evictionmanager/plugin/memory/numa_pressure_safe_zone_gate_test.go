@@ -36,6 +36,7 @@ import (
 	"github.com/kubewharf/katalyst-core/pkg/config/agent/dynamic/adminqos/eviction"
 	"github.com/kubewharf/katalyst-core/pkg/consts"
 	"github.com/kubewharf/katalyst-core/pkg/metaserver/agent/metric"
+	corepod "github.com/kubewharf/katalyst-core/pkg/metaserver/agent/pod"
 	"github.com/kubewharf/katalyst-core/pkg/metrics"
 	utilMetric "github.com/kubewharf/katalyst-core/pkg/util/metric"
 )
@@ -598,6 +599,46 @@ func TestNumaMemoryPressurePlugin_SafeZoneGateHonorsCallerSnapshot(t *testing.T)
 	skip, reason := plugin.decideReclaimedMemorySafeZoneGate(safeZoneGateTestNumaID, safeZoneGateSafeSnap, pods, snapshot)
 	assert.True(t, skip, "gate must honor the caller-supplied snapshot, not the closed live config")
 	assert.Equal(t, "low_reclaimed_usage", reason)
+}
+
+func TestNumaMemoryPressurePluginSafeZoneUsesActivePods(t *testing.T) {
+	t.Parallel()
+	plugin, err := makeNumaPressureEvictionPlugin(makeConf())
+	require.NoError(t, err)
+	fetcher := plugin.metaServer.MetricsFetcher.(*metric.FakeMetricsFetcher)
+	dc := plugin.dynamicConfig.GetDynamicConfiguration().MemoryPressureEvictionConfiguration
+	dc.EnableReclaimedMemorySafeZoneGate = true
+	dc.ReclaimedMemoryUsageRatioThreshold = safeZoneGateTestRatioThr
+	setSafeZoneGateNumaTotal(t, fetcher, 0, safeZoneGateTestNumaTotal)
+	large := makeSafeZoneGateReclaimedPod("large", "large", map[int]float64{0: 25 << 30}, fetcher)
+	small := makeSafeZoneGateReclaimedPod("small", "small", map[int]float64{0: 1 << 30}, fetcher)
+	inventory := &safeZoneInventoryFetcher{}
+	plugin.metaServer.PodFetcher = inventory
+	plugin.isUnderNumaPressure = true
+	plugin.numaActionMap = map[int]int{0: actionReclaimedEviction}
+	plugin.numaWatermarkSnapshotMap = map[int]*numaWatermarkSnapshot{0: safeZoneGateSafeSnap}
+	for _, test := range []struct {
+		pods      []*v1.Pod
+		wantEvict bool
+	}{
+		{[]*v1.Pod{small}, false},
+		{[]*v1.Pod{small, large}, true},
+	} {
+		resp, err := plugin.GetTopEvictionPods(context.Background(), &pluginapi.GetTopEvictionPodsRequest{ActivePods: test.pods, TopN: 1})
+		require.NoError(t, err)
+		require.Equal(t, test.wantEvict, len(resp.TargetPods) > 0)
+		require.Zero(t, inventory.calls)
+	}
+}
+
+type safeZoneInventoryFetcher struct {
+	corepod.PodFetcherStub
+	calls int
+}
+
+func (f *safeZoneInventoryFetcher) GetPodList(context.Context, func(*v1.Pod) bool) ([]*v1.Pod, error) {
+	f.calls++
+	return nil, fmt.Errorf("unexpected inventory read")
 }
 
 func TestNumaMemoryPressurePlugin_GetTopEvictionPods_SafeZoneGate(t *testing.T) {

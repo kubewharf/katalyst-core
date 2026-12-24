@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -68,6 +69,7 @@ func NewMalachiteMetricsProvisioner(baseConf *global.BaseConfiguration, _ *metas
 ) types.MetricsProvisioner {
 	return &MalachiteMetricsProvisioner{
 		malachiteClient:    client.NewMalachiteClient(fetcher, emitter),
+		podFetcher:         fetcher,
 		metricStore:        metricStore,
 		emitter:            emitter,
 		baseConf:           baseConf,
@@ -81,6 +83,8 @@ func NewMalachiteMetricsProvisioner(baseConf *global.BaseConfiguration, _ *metas
 type MalachiteMetricsProvisioner struct {
 	metricStore     *utilmetric.MetricStore
 	malachiteClient *client.MalachiteClient
+	podFetcher      pod.PodFetcher
+	cgroupStatFn    func(string) (os.FileInfo, error)
 	baseConf        *global.BaseConfiguration
 	emitter         metrics.MetricEmitter
 	machineInfo     *machine.KatalystMachineInfo
@@ -135,7 +139,11 @@ func (m *MalachiteMetricsProvisioner) sample(ctx context.Context) {
 	if err := m.updateSystemStats(); err != nil {
 		errList = append(errList, err)
 	}
-	// Update pod data
+	// Refresh whole-Pod targets before routing container collection. Failed
+	// whole-Pod reads remain source-bound and never fall back to containers.
+	if err := m.updatePodMetrics(ctx); err != nil {
+		errList = append(errList, err)
+	}
 	if err := m.updatePodsCgroupData(ctx); err != nil {
 		errList = append(errList, err)
 	}
@@ -279,15 +287,16 @@ func (m *MalachiteMetricsProvisioner) updateCgroupData() error {
 
 // Get raw cgroup data by malachite sdk and set container metrics to metricStore, GC not existed pod metrics
 func (m *MalachiteMetricsProvisioner) updatePodsCgroupData(ctx context.Context) error {
-	podsContainersStats, err := m.malachiteClient.GetAllPodContainersStats(ctx)
+	result, err := m.malachiteClient.GetAllPodContainersStats(ctx)
 	if err != nil {
-		klog.Errorf("[malachite] GetAllPodsContainersStats failed, error %v", err)
+		general.Errorf("[malachite] GetAllPodContainersStats failed: %v", err)
 		_ = m.emitter.StoreInt64(metricsNameMalachiteGetPodStatusFailed, 1, metrics.MetricTypeNameCount)
 	}
+	if result.PodUIDSet == nil {
+		return err
+	}
 
-	podUIDSet := make(map[string]bool)
-	for podUID, containerStats := range podsContainersStats {
-		podUIDSet[podUID] = true
+	for podUID, containerStats := range result.Stats {
 		for containerName, cgStats := range containerStats {
 			m.processContainerCPUData(podUID, containerName, cgStats)
 			m.processContainerMemoryData(podUID, containerName, cgStats)
@@ -297,8 +306,9 @@ func (m *MalachiteMetricsProvisioner) updatePodsCgroupData(ctx context.Context) 
 			m.processContainerPerNumaMemoryData(podUID, containerName, cgStats)
 		}
 	}
-	m.metricStore.GCPodsMetric(podUIDSet)
-	return err
+	m.metricStore.GCPodsMetric(result.PodUIDSet)
+	// Individual sample failures are logged above, not treated as readiness failures.
+	return nil
 }
 
 func (m *MalachiteMetricsProvisioner) processSystemInfoData(systemInfoData *malachitetypes.SystemInfoData) {
@@ -883,157 +893,165 @@ func (m *MalachiteMetricsProvisioner) processSystemNUMAComputeData(systemCompute
 }
 
 func (m *MalachiteMetricsProvisioner) processCgroupCPUData(cgroupPath string, cgStats *malachitetypes.MalachiteCgroupInfo) {
+	processor := cgroupMetricProcessor{writer: m.metricStore}
+	processor.processCgroupCPUScalarData(cgroupPath, cgStats)
+	m.processCgroupPerNumaCPUData(cgroupPath, cgStats)
+}
+
+func (m *cgroupMetricProcessor) processCgroupCPUScalarData(cgroupPath string, cgStats *malachitetypes.MalachiteCgroupInfo) {
 	if cgStats == nil {
 		return
 	}
 
-	if cgStats.CgroupType == "V1" && cgStats.V1 != nil {
+	if cgStats.CgroupType == "V1" && cgStats.V1 != nil && cgStats.V1.Cpu != nil {
 		cpu := cgStats.V1.Cpu
 		updateTime := time.Unix(cgStats.V1.Cpu.UpdateTime, 0)
 
 		// todo it's kind of confusing but the `cpu-usage-ratio` in `cgroup-level` actually represents `actual cores`,
 		//  we will always rename metric in local store to eliminate `ratio` to avoid ambiguity.
-		m.metricStore.SetCgroupMetric(cgroupPath, consts.MetricCPULimitCgroup, utilmetric.MetricData{Value: float64(cpu.CfsQuotaUs) / float64(cpu.CfsPeriodUs), Time: &updateTime})
-		m.metricStore.SetCgroupMetric(cgroupPath, consts.MetricCPUUsageCgroup, utilmetric.MetricData{Value: cpu.CPUUsageRatio, Time: &updateTime})
-		m.metricStore.SetCgroupMetric(cgroupPath, consts.MetricCPUUsageUserCgroup, utilmetric.MetricData{Value: cpu.CPUUserUsageRatio, Time: &updateTime})
-		m.metricStore.SetCgroupMetric(cgroupPath, consts.MetricCPUUsageSysCgroup, utilmetric.MetricData{Value: cpu.CPUSysUsageRatio, Time: &updateTime})
+		m.writer.SetCgroupMetric(cgroupPath, consts.MetricCPULimitCgroup, utilmetric.MetricData{Value: float64(cpu.CfsQuotaUs) / float64(cpu.CfsPeriodUs), Time: &updateTime})
+		m.writer.SetCgroupMetric(cgroupPath, consts.MetricCPUUsageCgroup, utilmetric.MetricData{Value: cpu.CPUUsageRatio, Time: &updateTime})
+		m.writer.SetCgroupMetric(cgroupPath, consts.MetricCPUUsageUserCgroup, utilmetric.MetricData{Value: cpu.CPUUserUsageRatio, Time: &updateTime})
+		m.writer.SetCgroupMetric(cgroupPath, consts.MetricCPUUsageSysCgroup, utilmetric.MetricData{Value: cpu.CPUSysUsageRatio, Time: &updateTime})
 
-		m.metricStore.SetCgroupMetric(cgroupPath, consts.MetricCPUShareCgroup, utilmetric.MetricData{Value: float64(cpu.CPUShares), Time: &updateTime})
-		m.metricStore.SetCgroupMetric(cgroupPath, consts.MetricCPUQuotaCgroup, utilmetric.MetricData{Value: float64(cpu.CfsQuotaUs), Time: &updateTime})
-		m.metricStore.SetCgroupMetric(cgroupPath, consts.MetricCPUPeriodCgroup, utilmetric.MetricData{Value: float64(cpu.CfsPeriodUs), Time: &updateTime})
-		m.metricStore.SetCgroupMetric(cgroupPath, consts.MetricCPUNrThrottledCgroup, utilmetric.MetricData{Value: float64(cpu.CPUNrThrottled), Time: &updateTime})
-		m.metricStore.SetCgroupMetric(cgroupPath, consts.MetricCPUThrottledPeriodCgroup, utilmetric.MetricData{Value: float64(cpu.CPUNrPeriods), Time: &updateTime})
-		m.metricStore.SetCgroupMetric(cgroupPath, consts.MetricCPUThrottledTimeCgroup, utilmetric.MetricData{Value: float64(cpu.CPUThrottledTime / 1000), Time: &updateTime})
+		m.writer.SetCgroupMetric(cgroupPath, consts.MetricCPUShareCgroup, utilmetric.MetricData{Value: float64(cpu.CPUShares), Time: &updateTime})
+		m.writer.SetCgroupMetric(cgroupPath, consts.MetricCPUQuotaCgroup, utilmetric.MetricData{Value: float64(cpu.CfsQuotaUs), Time: &updateTime})
+		m.writer.SetCgroupMetric(cgroupPath, consts.MetricCPUPeriodCgroup, utilmetric.MetricData{Value: float64(cpu.CfsPeriodUs), Time: &updateTime})
+		m.writer.SetCgroupMetric(cgroupPath, consts.MetricCPUNrThrottledCgroup, utilmetric.MetricData{Value: float64(cpu.CPUNrThrottled), Time: &updateTime})
+		m.writer.SetCgroupMetric(cgroupPath, consts.MetricCPUThrottledPeriodCgroup, utilmetric.MetricData{Value: float64(cpu.CPUNrPeriods), Time: &updateTime})
+		m.writer.SetCgroupMetric(cgroupPath, consts.MetricCPUThrottledTimeCgroup, utilmetric.MetricData{Value: float64(cpu.CPUThrottledTime / 1000), Time: &updateTime})
 
-		m.metricStore.SetCgroupMetric(cgroupPath, consts.MetricCPUNrRunnableCgroup, utilmetric.MetricData{Value: float64(cpu.TaskNrRunning), Time: &updateTime})
-		m.metricStore.SetCgroupMetric(cgroupPath, consts.MetricCPUNrUninterruptibleCgroup, utilmetric.MetricData{Value: float64(cpu.TaskNrUninterruptible), Time: &updateTime})
-		m.metricStore.SetCgroupMetric(cgroupPath, consts.MetricCPUNrIOWaitCgroup, utilmetric.MetricData{Value: float64(cpu.TaskNrIoWait), Time: &updateTime})
+		m.writer.SetCgroupMetric(cgroupPath, consts.MetricCPUNrRunnableCgroup, utilmetric.MetricData{Value: float64(cpu.TaskNrRunning), Time: &updateTime})
+		m.writer.SetCgroupMetric(cgroupPath, consts.MetricCPUNrUninterruptibleCgroup, utilmetric.MetricData{Value: float64(cpu.TaskNrUninterruptible), Time: &updateTime})
+		m.writer.SetCgroupMetric(cgroupPath, consts.MetricCPUNrIOWaitCgroup, utilmetric.MetricData{Value: float64(cpu.TaskNrIoWait), Time: &updateTime})
 
-		m.metricStore.SetCgroupMetric(cgroupPath, consts.MetricLoad1MinCgroup, utilmetric.MetricData{Value: cpu.Load.One, Time: &updateTime})
-		m.metricStore.SetCgroupMetric(cgroupPath, consts.MetricLoad5MinCgroup, utilmetric.MetricData{Value: cpu.Load.Five, Time: &updateTime})
-		m.metricStore.SetCgroupMetric(cgroupPath, consts.MetricLoad15MinCgroup, utilmetric.MetricData{Value: cpu.Load.Fifteen, Time: &updateTime})
-
-		if m.cpuToNumaMap == nil {
-			return
-		}
-		numaCPUUsage := make(map[int]uint64)
-		for cpuID, usage := range cpu.PercpuUsage {
-			numaID := m.cpuToNumaMap[cpuID]
-			numaCPUUsage[numaID] += usage
-		}
-		for numaID, usage := range numaCPUUsage {
-			numaCPUUsageOld, err := m.metricStore.GetCgroupNumaMetric(cgroupPath, numaID, consts.MetricsCPUUsageCountNUMAContainer)
-			if err == nil && numaCPUUsageOld.Time.Before(updateTime) {
-				rate := (float64(usage) - numaCPUUsageOld.Value) / updateTime.Sub(*numaCPUUsageOld.Time).Seconds() / 1000000000
-				m.metricStore.SetCgroupNumaMetric(cgroupPath, numaID, consts.MetricsCPUUsageNUMAContainer, utilmetric.MetricData{Value: rate, Time: &updateTime})
-			}
-
-			m.metricStore.SetCgroupNumaMetric(cgroupPath, numaID, consts.MetricsCPUUsageCountNUMAContainer,
-				utilmetric.MetricData{Value: float64(usage), Time: &updateTime})
-		}
-
-	} else if cgStats.CgroupType == "V2" && cgStats.V2 != nil {
+		m.writer.SetCgroupMetric(cgroupPath, consts.MetricLoad1MinCgroup, utilmetric.MetricData{Value: cpu.Load.One, Time: &updateTime})
+		m.writer.SetCgroupMetric(cgroupPath, consts.MetricLoad5MinCgroup, utilmetric.MetricData{Value: cpu.Load.Five, Time: &updateTime})
+		m.writer.SetCgroupMetric(cgroupPath, consts.MetricLoad15MinCgroup, utilmetric.MetricData{Value: cpu.Load.Fifteen, Time: &updateTime})
+	} else if cgStats.CgroupType == "V2" && cgStats.V2 != nil && cgStats.V2.Cpu != nil {
 		cpu := cgStats.V2.Cpu
 		updateTime := time.Unix(cgStats.V2.Cpu.UpdateTime, 0)
 
 		// todo it's kind of confusing but the `cpu-usage-ratio` in `cgroup-level` actually represents `actual cores`,
 		//  we will always rename metric in local store to eliminate `ratio` to avoid ambiguity.
-		m.metricStore.SetCgroupMetric(cgroupPath, consts.MetricCPUUsageCgroup, utilmetric.MetricData{Value: cpu.CPUUsageRatio, Time: &updateTime})
-		m.metricStore.SetCgroupMetric(cgroupPath, consts.MetricCPUUsageUserCgroup, utilmetric.MetricData{Value: cpu.CPUUserUsageRatio, Time: &updateTime})
-		m.metricStore.SetCgroupMetric(cgroupPath, consts.MetricCPUUsageSysCgroup, utilmetric.MetricData{Value: cpu.CPUSysUsageRatio, Time: &updateTime})
+		m.writer.SetCgroupMetric(cgroupPath, consts.MetricCPUUsageCgroup, utilmetric.MetricData{Value: cpu.CPUUsageRatio, Time: &updateTime})
+		m.writer.SetCgroupMetric(cgroupPath, consts.MetricCPUUsageUserCgroup, utilmetric.MetricData{Value: cpu.CPUUserUsageRatio, Time: &updateTime})
+		m.writer.SetCgroupMetric(cgroupPath, consts.MetricCPUUsageSysCgroup, utilmetric.MetricData{Value: cpu.CPUSysUsageRatio, Time: &updateTime})
 
-		m.metricStore.SetCgroupMetric(cgroupPath, consts.MetricCPUNrRunnableCgroup, utilmetric.MetricData{Value: float64(cpu.TaskNrRunning), Time: &updateTime})
-		m.metricStore.SetCgroupMetric(cgroupPath, consts.MetricCPUNrUninterruptibleCgroup, utilmetric.MetricData{Value: float64(cpu.TaskNrUninterruptible), Time: &updateTime})
-		m.metricStore.SetCgroupMetric(cgroupPath, consts.MetricCPUNrIOWaitCgroup, utilmetric.MetricData{Value: float64(cpu.TaskNrIoWait), Time: &updateTime})
+		m.writer.SetCgroupMetric(cgroupPath, consts.MetricCPUNrRunnableCgroup, utilmetric.MetricData{Value: float64(cpu.TaskNrRunning), Time: &updateTime})
+		m.writer.SetCgroupMetric(cgroupPath, consts.MetricCPUNrUninterruptibleCgroup, utilmetric.MetricData{Value: float64(cpu.TaskNrUninterruptible), Time: &updateTime})
+		m.writer.SetCgroupMetric(cgroupPath, consts.MetricCPUNrIOWaitCgroup, utilmetric.MetricData{Value: float64(cpu.TaskNrIoWait), Time: &updateTime})
 
-		m.metricStore.SetCgroupMetric(cgroupPath, consts.MetricLoad1MinCgroup, utilmetric.MetricData{Value: cpu.Load.One, Time: &updateTime})
-		m.metricStore.SetCgroupMetric(cgroupPath, consts.MetricLoad5MinCgroup, utilmetric.MetricData{Value: cpu.Load.Five, Time: &updateTime})
-		m.metricStore.SetCgroupMetric(cgroupPath, consts.MetricLoad15MinCgroup, utilmetric.MetricData{Value: cpu.Load.Fifteen, Time: &updateTime})
+		m.writer.SetCgroupMetric(cgroupPath, consts.MetricLoad1MinCgroup, utilmetric.MetricData{Value: cpu.Load.One, Time: &updateTime})
+		m.writer.SetCgroupMetric(cgroupPath, consts.MetricLoad5MinCgroup, utilmetric.MetricData{Value: cpu.Load.Five, Time: &updateTime})
+		m.writer.SetCgroupMetric(cgroupPath, consts.MetricLoad15MinCgroup, utilmetric.MetricData{Value: cpu.Load.Fifteen, Time: &updateTime})
 
 		quota := float64(cpu.Max)
 		if cpu.Max == math.MaxUint64 {
 			quota = -1
 		}
-		m.metricStore.SetCgroupMetric(cgroupPath, consts.MetricCPUQuotaCgroup, utilmetric.MetricData{Value: quota, Time: &updateTime})
-		m.metricStore.SetCgroupMetric(cgroupPath, consts.MetricCPUPeriodCgroup, utilmetric.MetricData{Value: float64(cpu.MaxPeriod), Time: &updateTime})
+		m.writer.SetCgroupMetric(cgroupPath, consts.MetricCPUQuotaCgroup, utilmetric.MetricData{Value: quota, Time: &updateTime})
+		m.writer.SetCgroupMetric(cgroupPath, consts.MetricCPUPeriodCgroup, utilmetric.MetricData{Value: float64(cpu.MaxPeriod), Time: &updateTime})
+	}
+}
 
-		if m.cpuToNumaMap == nil {
-			return
+// NUMA CPU rates use the static cgroup store's previous counters. Whole-workload
+// samples call only the scalar processor and cannot consume this path-only history.
+func (m *MalachiteMetricsProvisioner) processCgroupPerNumaCPUData(cgroupPath string, cgStats *malachitetypes.MalachiteCgroupInfo) {
+	if cgStats == nil || m.cpuToNumaMap == nil {
+		return
+	}
+	var (
+		perCPUUsage []uint64
+		updateTime  time.Time
+	)
+	if cgStats.CgroupType == "V1" && cgStats.V1 != nil && cgStats.V1.Cpu != nil {
+		perCPUUsage = cgStats.V1.Cpu.PercpuUsage
+		updateTime = time.Unix(cgStats.V1.Cpu.UpdateTime, 0)
+	} else if cgStats.CgroupType == "V2" && cgStats.V2 != nil && cgStats.V2.Cpu != nil {
+		perCPUUsage = cgStats.V2.Cpu.PercpuUsage
+		updateTime = time.Unix(cgStats.V2.Cpu.UpdateTime, 0)
+	} else {
+		return
+	}
+	numaCPUUsage := make(map[int]uint64)
+	for cpuID, usage := range perCPUUsage {
+		numaID := m.cpuToNumaMap[cpuID]
+		numaCPUUsage[numaID] += usage
+	}
+	for numaID, usage := range numaCPUUsage {
+		numaCPUUsageOld, err := m.metricStore.GetCgroupNumaMetric(cgroupPath, numaID, consts.MetricsCPUUsageCountNUMAContainer)
+		if err == nil && numaCPUUsageOld.Time.Before(updateTime) {
+			rate := (float64(usage) - numaCPUUsageOld.Value) / updateTime.Sub(*numaCPUUsageOld.Time).Seconds() / 1000000000
+			m.metricStore.SetCgroupNumaMetric(cgroupPath, numaID, consts.MetricsCPUUsageNUMAContainer, utilmetric.MetricData{Value: rate, Time: &updateTime})
 		}
-		numaCPUUsage := make(map[int]uint64)
-		for cpuID, usage := range cpu.PercpuUsage {
-			numaID := m.cpuToNumaMap[cpuID]
-			numaCPUUsage[numaID] += usage
-		}
-		for numaID, usage := range numaCPUUsage {
-			numaCPUUsageOld, err := m.metricStore.GetCgroupNumaMetric(cgroupPath, numaID, consts.MetricsCPUUsageCountNUMAContainer)
-			if err == nil && numaCPUUsageOld.Time.Before(updateTime) {
-				rate := (float64(usage) - numaCPUUsageOld.Value) / updateTime.Sub(*numaCPUUsageOld.Time).Seconds() / 1000000000
-				m.metricStore.SetCgroupNumaMetric(cgroupPath, numaID, consts.MetricsCPUUsageNUMAContainer, utilmetric.MetricData{Value: rate, Time: &updateTime})
-			}
 
-			m.metricStore.SetCgroupNumaMetric(cgroupPath, numaID, consts.MetricsCPUUsageCountNUMAContainer,
-				utilmetric.MetricData{Value: float64(usage), Time: &updateTime})
-		}
+		m.metricStore.SetCgroupNumaMetric(cgroupPath, numaID, consts.MetricsCPUUsageCountNUMAContainer,
+			utilmetric.MetricData{Value: float64(usage), Time: &updateTime})
 	}
 }
 
 func (m *MalachiteMetricsProvisioner) processCgroupMemoryData(cgroupPath string, cgStats *malachitetypes.MalachiteCgroupInfo) {
+	processor := cgroupMetricProcessor{writer: m.metricStore}
+	processor.processCgroupMemoryData(cgroupPath, cgStats)
+}
+
+func (m *cgroupMetricProcessor) processCgroupMemoryData(cgroupPath string, cgStats *malachitetypes.MalachiteCgroupInfo) {
 	if cgStats == nil {
 		return
 	}
 
-	if cgStats.CgroupType == "V1" && cgStats.V1 != nil {
+	if cgStats.CgroupType == "V1" && cgStats.V1 != nil && cgStats.V1.Memory != nil {
 		mem := cgStats.V1.Memory
 		updateTime := time.Unix(cgStats.V1.Memory.UpdateTime, 0)
 
-		m.metricStore.SetCgroupMetric(cgroupPath, consts.MetricMemSwapCgroup, utilmetric.MetricData{Time: &updateTime, Value: float64(mem.TotalSwap)})
-		m.metricStore.SetCgroupMetric(cgroupPath, consts.MetricMemLimitCgroup, utilmetric.MetricData{Time: &updateTime, Value: float64(mem.MemoryLimitInBytes)})
-		m.metricStore.SetCgroupMetric(cgroupPath, consts.MetricMemUsageCgroup, utilmetric.MetricData{Time: &updateTime, Value: float64(mem.MemoryUsageInBytes)})
-		m.metricStore.SetCgroupMetric(cgroupPath, consts.MetricMemUsageUserCgroup, utilmetric.MetricData{Time: &updateTime, Value: float64(mem.MemoryLimitInBytes - mem.KernMemoryUsageInBytes)})
-		m.metricStore.SetCgroupMetric(cgroupPath, consts.MetricMemUsageSysCgroup, utilmetric.MetricData{Time: &updateTime, Value: float64(mem.KernMemoryUsageInBytes)})
-		m.metricStore.SetCgroupMetric(cgroupPath, consts.MetricMemRssCgroup, utilmetric.MetricData{Time: &updateTime, Value: float64(mem.TotalRss)})
-		m.metricStore.SetCgroupMetric(cgroupPath, consts.MetricMemCacheCgroup, utilmetric.MetricData{Time: &updateTime, Value: float64(mem.TotalCache)})
-		m.metricStore.SetCgroupMetric(cgroupPath, consts.MetricMemShmemCgroup, utilmetric.MetricData{Time: &updateTime, Value: float64(mem.TotalShmem)})
+		m.writer.SetCgroupMetric(cgroupPath, consts.MetricMemSwapCgroup, utilmetric.MetricData{Time: &updateTime, Value: float64(mem.TotalSwap)})
+		m.writer.SetCgroupMetric(cgroupPath, consts.MetricMemLimitCgroup, utilmetric.MetricData{Time: &updateTime, Value: float64(mem.MemoryLimitInBytes)})
+		m.writer.SetCgroupMetric(cgroupPath, consts.MetricMemUsageCgroup, utilmetric.MetricData{Time: &updateTime, Value: float64(mem.MemoryUsageInBytes)})
+		m.writer.SetCgroupMetric(cgroupPath, consts.MetricMemUsageUserCgroup, utilmetric.MetricData{Time: &updateTime, Value: float64(mem.MemoryLimitInBytes - mem.KernMemoryUsageInBytes)})
+		m.writer.SetCgroupMetric(cgroupPath, consts.MetricMemUsageSysCgroup, utilmetric.MetricData{Time: &updateTime, Value: float64(mem.KernMemoryUsageInBytes)})
+		m.writer.SetCgroupMetric(cgroupPath, consts.MetricMemRssCgroup, utilmetric.MetricData{Time: &updateTime, Value: float64(mem.TotalRss)})
+		m.writer.SetCgroupMetric(cgroupPath, consts.MetricMemCacheCgroup, utilmetric.MetricData{Time: &updateTime, Value: float64(mem.TotalCache)})
+		m.writer.SetCgroupMetric(cgroupPath, consts.MetricMemShmemCgroup, utilmetric.MetricData{Time: &updateTime, Value: float64(mem.TotalShmem)})
 
-		m.metricStore.SetCgroupMetric(cgroupPath, consts.MetricMemDirtyCgroup, utilmetric.MetricData{Time: &updateTime, Value: float64(mem.TotalDirty)})
-		m.metricStore.SetCgroupMetric(cgroupPath, consts.MetricMemWritebackCgroup, utilmetric.MetricData{Time: &updateTime, Value: float64(mem.TotalWriteback)})
-		m.metricStore.SetCgroupMetric(cgroupPath, consts.MetricMemPgfaultCgroup, utilmetric.MetricData{Time: &updateTime, Value: float64(mem.TotalPgfault)})
-		m.metricStore.SetCgroupMetric(cgroupPath, consts.MetricMemPgmajfaultCgroup, utilmetric.MetricData{Time: &updateTime, Value: float64(mem.TotalPgmajfault)})
-		m.metricStore.SetCgroupMetric(cgroupPath, consts.MetricMemAllocstallCgroup, utilmetric.MetricData{Time: &updateTime, Value: float64(mem.TotalAllocstall)})
-		m.metricStore.SetCgroupMetric(cgroupPath, consts.MetricMemKswapdstealCgroup, utilmetric.MetricData{Time: &updateTime, Value: float64(mem.KswapdSteal)})
-		m.metricStore.SetCgroupMetric(cgroupPath, consts.MetricMemActiveAnonCgroup, utilmetric.MetricData{Value: float64(mem.TotalActiveAnon), Time: &updateTime})
-		m.metricStore.SetCgroupMetric(cgroupPath, consts.MetricMemInactiveAnonCgroup, utilmetric.MetricData{Value: float64(mem.TotalInactiveAnon), Time: &updateTime})
-		m.metricStore.SetCgroupMetric(cgroupPath, consts.MetricMemActiveFileCgroup, utilmetric.MetricData{Value: float64(mem.TotalActiveFile), Time: &updateTime})
-		m.metricStore.SetCgroupMetric(cgroupPath, consts.MetricMemInactiveFileCgroup, utilmetric.MetricData{Value: float64(mem.TotalInactiveFile), Time: &updateTime})
+		m.writer.SetCgroupMetric(cgroupPath, consts.MetricMemDirtyCgroup, utilmetric.MetricData{Time: &updateTime, Value: float64(mem.TotalDirty)})
+		m.writer.SetCgroupMetric(cgroupPath, consts.MetricMemWritebackCgroup, utilmetric.MetricData{Time: &updateTime, Value: float64(mem.TotalWriteback)})
+		m.writer.SetCgroupMetric(cgroupPath, consts.MetricMemPgfaultCgroup, utilmetric.MetricData{Time: &updateTime, Value: float64(mem.TotalPgfault)})
+		m.writer.SetCgroupMetric(cgroupPath, consts.MetricMemPgmajfaultCgroup, utilmetric.MetricData{Time: &updateTime, Value: float64(mem.TotalPgmajfault)})
+		m.writer.SetCgroupMetric(cgroupPath, consts.MetricMemAllocstallCgroup, utilmetric.MetricData{Time: &updateTime, Value: float64(mem.TotalAllocstall)})
+		m.writer.SetCgroupMetric(cgroupPath, consts.MetricMemKswapdstealCgroup, utilmetric.MetricData{Time: &updateTime, Value: float64(mem.KswapdSteal)})
+		m.writer.SetCgroupMetric(cgroupPath, consts.MetricMemActiveAnonCgroup, utilmetric.MetricData{Value: float64(mem.TotalActiveAnon), Time: &updateTime})
+		m.writer.SetCgroupMetric(cgroupPath, consts.MetricMemInactiveAnonCgroup, utilmetric.MetricData{Value: float64(mem.TotalInactiveAnon), Time: &updateTime})
+		m.writer.SetCgroupMetric(cgroupPath, consts.MetricMemActiveFileCgroup, utilmetric.MetricData{Value: float64(mem.TotalActiveFile), Time: &updateTime})
+		m.writer.SetCgroupMetric(cgroupPath, consts.MetricMemInactiveFileCgroup, utilmetric.MetricData{Value: float64(mem.TotalInactiveFile), Time: &updateTime})
 
-		m.metricStore.SetCgroupMetric(cgroupPath, consts.MetricMemOomCgroup, utilmetric.MetricData{Time: &updateTime, Value: float64(mem.BpfMemStat.OomCnt)})
-		// m.metricStore.SetCgroupMetric(cgroupPath, consts.MetricMemScaleFactorCgroup, utilmetric.MetricData{Time: &updateTime, Value: general.UIntPointerToFloat64(mem.WatermarkScaleFactor)})
-	} else if cgStats.CgroupType == "V2" && cgStats.V2 != nil {
+		m.writer.SetCgroupMetric(cgroupPath, consts.MetricMemOomCgroup, utilmetric.MetricData{Time: &updateTime, Value: float64(mem.BpfMemStat.OomCnt)})
+		// m.writer.SetCgroupMetric(cgroupPath, consts.MetricMemScaleFactorCgroup, utilmetric.MetricData{Time: &updateTime, Value: general.UIntPointerToFloat64(mem.WatermarkScaleFactor)})
+	} else if cgStats.CgroupType == "V2" && cgStats.V2 != nil && cgStats.V2.Memory != nil {
 		mem := cgStats.V2.Memory
 		updateTime := time.Unix(cgStats.V2.Memory.UpdateTime, 0)
-		m.metricStore.SetCgroupMetric(cgroupPath, consts.MetricMemSwapCgroup, utilmetric.MetricData{Time: &updateTime, Value: float64(mem.SwapCurrent)})
-		m.metricStore.SetCgroupMetric(cgroupPath, consts.MetricMemLimitCgroup, utilmetric.MetricData{Value: float64(mem.Max), Time: &updateTime})
-		m.metricStore.SetCgroupMetric(cgroupPath, consts.MetricMemUsageCgroup, utilmetric.MetricData{Value: float64(mem.MemoryUsageInBytes), Time: &updateTime})
-		m.metricStore.SetCgroupMetric(cgroupPath, consts.MetricMemRssCgroup, utilmetric.MetricData{Value: float64(mem.MemStats.Anon), Time: &updateTime})
-		m.metricStore.SetCgroupMetric(cgroupPath, consts.MetricMemCacheCgroup, utilmetric.MetricData{Value: float64(mem.MemStats.File), Time: &updateTime})
+		m.writer.SetCgroupMetric(cgroupPath, consts.MetricMemSwapCgroup, utilmetric.MetricData{Time: &updateTime, Value: float64(mem.SwapCurrent)})
+		m.writer.SetCgroupMetric(cgroupPath, consts.MetricMemLimitCgroup, utilmetric.MetricData{Value: float64(mem.Max), Time: &updateTime})
+		m.writer.SetCgroupMetric(cgroupPath, consts.MetricMemUsageCgroup, utilmetric.MetricData{Value: float64(mem.MemoryUsageInBytes), Time: &updateTime})
+		m.writer.SetCgroupMetric(cgroupPath, consts.MetricMemRssCgroup, utilmetric.MetricData{Value: float64(mem.MemStats.Anon), Time: &updateTime})
+		m.writer.SetCgroupMetric(cgroupPath, consts.MetricMemCacheCgroup, utilmetric.MetricData{Value: float64(mem.MemStats.File), Time: &updateTime})
 
-		m.metricStore.SetCgroupMetric(cgroupPath, consts.MetricMemShmemCgroup, utilmetric.MetricData{Value: float64(mem.MemStats.Shmem), Time: &updateTime})
-		m.metricStore.SetCgroupMetric(cgroupPath, consts.MetricMemPgfaultCgroup, utilmetric.MetricData{Value: float64(mem.MemStats.Pgfault), Time: &updateTime})
-		m.metricStore.SetCgroupMetric(cgroupPath, consts.MetricMemPgmajfaultCgroup, utilmetric.MetricData{Value: float64(mem.MemStats.Pgmajfault), Time: &updateTime})
+		m.writer.SetCgroupMetric(cgroupPath, consts.MetricMemShmemCgroup, utilmetric.MetricData{Value: float64(mem.MemStats.Shmem), Time: &updateTime})
+		m.writer.SetCgroupMetric(cgroupPath, consts.MetricMemPgfaultCgroup, utilmetric.MetricData{Value: float64(mem.MemStats.Pgfault), Time: &updateTime})
+		m.writer.SetCgroupMetric(cgroupPath, consts.MetricMemPgmajfaultCgroup, utilmetric.MetricData{Value: float64(mem.MemStats.Pgmajfault), Time: &updateTime})
 
-		m.metricStore.SetCgroupMetric(cgroupPath, consts.MetricMemOomCgroup, utilmetric.MetricData{Value: float64(mem.BpfMemStat.OomCnt), Time: &updateTime})
-		// m.metricStore.SetCgroupMetric(cgroupPath, consts.MetricMemScaleFactorCgroup, utilmetric.MetricData{Value: general.UInt64PointerToFloat64(mem.WatermarkScaleFactor), Time: &updateTime})
-		m.metricStore.SetCgroupMetric(cgroupPath, consts.MetricMemPgstealCgroup, utilmetric.MetricData{Value: float64(mem.MemStats.Pgsteal), Time: &updateTime})
-		m.metricStore.SetCgroupMetric(cgroupPath, consts.MetricMemPgscanCgroup, utilmetric.MetricData{Value: float64(mem.MemStats.Pgscan), Time: &updateTime})
-		m.metricStore.SetCgroupMetric(cgroupPath, consts.MetricMemWorkingsetRefaultCgroup, utilmetric.MetricData{Value: float64(mem.MemStats.WorkingsetRefault), Time: &updateTime})
-		m.metricStore.SetCgroupMetric(cgroupPath, consts.MetricMemWorkingsetActivateCgroup, utilmetric.MetricData{Value: float64(mem.MemStats.WorkingsetActivate), Time: &updateTime})
-		m.metricStore.SetCgroupMetric(cgroupPath, consts.MetricMemPsiAvg60Cgroup, utilmetric.MetricData{Value: mem.MemPressure.Some.Avg60, Time: &updateTime})
-		m.metricStore.SetCgroupMetric(cgroupPath, consts.MetricMemActiveAnonCgroup, utilmetric.MetricData{Value: float64(mem.MemStats.ActiveAnon), Time: &updateTime})
-		m.metricStore.SetCgroupMetric(cgroupPath, consts.MetricMemInactiveAnonCgroup, utilmetric.MetricData{Value: float64(mem.MemStats.InactiveAnon), Time: &updateTime})
-		m.metricStore.SetCgroupMetric(cgroupPath, consts.MetricMemActiveFileCgroup, utilmetric.MetricData{Value: float64(mem.MemStats.ActiveFile), Time: &updateTime})
-		m.metricStore.SetCgroupMetric(cgroupPath, consts.MetricMemInactiveFileCgroup, utilmetric.MetricData{Value: float64(mem.MemStats.InactiveFile), Time: &updateTime})
-		m.metricStore.SetCgroupMetric(cgroupPath, consts.MetricMemMappedCgroup, utilmetric.MetricData{Value: float64(mem.MemStats.FileMapped), Time: &updateTime})
+		m.writer.SetCgroupMetric(cgroupPath, consts.MetricMemOomCgroup, utilmetric.MetricData{Value: float64(mem.BpfMemStat.OomCnt), Time: &updateTime})
+		// m.writer.SetCgroupMetric(cgroupPath, consts.MetricMemScaleFactorCgroup, utilmetric.MetricData{Value: general.UInt64PointerToFloat64(mem.WatermarkScaleFactor), Time: &updateTime})
+		m.writer.SetCgroupMetric(cgroupPath, consts.MetricMemPgstealCgroup, utilmetric.MetricData{Value: float64(mem.MemStats.Pgsteal), Time: &updateTime})
+		m.writer.SetCgroupMetric(cgroupPath, consts.MetricMemPgscanCgroup, utilmetric.MetricData{Value: float64(mem.MemStats.Pgscan), Time: &updateTime})
+		m.writer.SetCgroupMetric(cgroupPath, consts.MetricMemWorkingsetRefaultCgroup, utilmetric.MetricData{Value: float64(mem.MemStats.WorkingsetRefault), Time: &updateTime})
+		m.writer.SetCgroupMetric(cgroupPath, consts.MetricMemWorkingsetActivateCgroup, utilmetric.MetricData{Value: float64(mem.MemStats.WorkingsetActivate), Time: &updateTime})
+		m.writer.SetCgroupMetric(cgroupPath, consts.MetricMemPsiAvg60Cgroup, utilmetric.MetricData{Value: mem.MemPressure.Some.Avg60, Time: &updateTime})
+		m.writer.SetCgroupMetric(cgroupPath, consts.MetricMemActiveAnonCgroup, utilmetric.MetricData{Value: float64(mem.MemStats.ActiveAnon), Time: &updateTime})
+		m.writer.SetCgroupMetric(cgroupPath, consts.MetricMemInactiveAnonCgroup, utilmetric.MetricData{Value: float64(mem.MemStats.InactiveAnon), Time: &updateTime})
+		m.writer.SetCgroupMetric(cgroupPath, consts.MetricMemActiveFileCgroup, utilmetric.MetricData{Value: float64(mem.MemStats.ActiveFile), Time: &updateTime})
+		m.writer.SetCgroupMetric(cgroupPath, consts.MetricMemInactiveFileCgroup, utilmetric.MetricData{Value: float64(mem.MemStats.InactiveFile), Time: &updateTime})
+		m.writer.SetCgroupMetric(cgroupPath, consts.MetricMemMappedCgroup, utilmetric.MetricData{Value: float64(mem.MemStats.FileMapped), Time: &updateTime})
 	}
 }
 
@@ -1042,7 +1060,7 @@ func (m *MalachiteMetricsProvisioner) processCgroupBlkIOData(cgroupPath string, 
 		return
 	}
 
-	if cgStats.CgroupType == "V1" && cgStats.V1 != nil {
+	if cgStats.CgroupType == "V1" && cgStats.V1 != nil && cgStats.V1.Blkio != nil {
 		updateTime := time.Unix(cgStats.V1.Blkio.UpdateTime, 0)
 
 		io := cgStats.V1.Blkio
@@ -1050,7 +1068,7 @@ func (m *MalachiteMetricsProvisioner) processCgroupBlkIOData(cgroupPath string, 
 		m.metricStore.SetCgroupMetric(cgroupPath, consts.MetricBlkioWriteIopsCgroup, utilmetric.MetricData{Time: &updateTime, Value: float64(io.BpfFsData.FsWrite - io.OldBpfFsData.FsWrite)})
 		m.metricStore.SetCgroupMetric(cgroupPath, consts.MetricBlkioReadBpsCgroup, utilmetric.MetricData{Time: &updateTime, Value: float64(io.BpfFsData.FsReadBytes - io.OldBpfFsData.FsReadBytes)})
 		m.metricStore.SetCgroupMetric(cgroupPath, consts.MetricBlkioWriteBpsCgroup, utilmetric.MetricData{Time: &updateTime, Value: float64(io.BpfFsData.FsWriteBytes - io.OldBpfFsData.FsWriteBytes)})
-	} else if cgStats.CgroupType == "V2" && cgStats.V2 != nil {
+	} else if cgStats.CgroupType == "V2" && cgStats.V2 != nil && cgStats.V2.Blkio != nil {
 		io := cgStats.V2.Blkio
 		updateTime := time.Unix(cgStats.V2.Blkio.UpdateTime, 0)
 
@@ -1065,19 +1083,16 @@ func (m *MalachiteMetricsProvisioner) processCgroupNetData(cgroupPath string, cg
 	if cgStats == nil {
 		return
 	}
-	updateTime := time.Now()
-
 	var net *malachitetypes.NetClsCgData
 	if cgStats.CgroupType == "V1" && cgStats.V1 != nil {
 		net = cgStats.V1.NetCls
-		updateTime = time.Unix(cgStats.V1.NetCls.UpdateTime, 0)
 	} else if cgStats.CgroupType == "V2" && cgStats.V2 != nil {
 		net = cgStats.V2.NetCls
-		updateTime = time.Unix(cgStats.V2.NetCls.UpdateTime, 0)
 	}
 	if net == nil {
 		return
 	}
+	updateTime := time.Unix(net.UpdateTime, 0)
 	m.metricStore.SetCgroupMetric(cgroupPath, consts.MetricNetTcpSendByteCgroup, utilmetric.MetricData{Time: &updateTime, Value: float64(net.BpfNetData.NetTCPTxBytes - net.OldBpfNetData.NetTCPTxBytes)})
 	m.metricStore.SetCgroupMetric(cgroupPath, consts.MetricNetTcpSendPpsCgroup, utilmetric.MetricData{Time: &updateTime, Value: float64(net.BpfNetData.NetTCPTx - net.OldBpfNetData.NetTCPTx)})
 	m.metricStore.SetCgroupMetric(cgroupPath, consts.MetricNetTcpRecvByteCgroup, utilmetric.MetricData{Time: &updateTime, Value: float64(net.BpfNetData.NetTCPRxBytes - net.OldBpfNetData.NetTCPRxBytes)})
@@ -1085,11 +1100,16 @@ func (m *MalachiteMetricsProvisioner) processCgroupNetData(cgroupPath string, cg
 }
 
 func (m *MalachiteMetricsProvisioner) processCgroupPerNumaMemoryData(cgroupPath string, cgStats *malachitetypes.MalachiteCgroupInfo) {
+	processor := cgroupMetricProcessor{writer: m.metricStore}
+	processor.processCgroupPerNumaMemoryData(cgroupPath, cgStats)
+}
+
+func (m *cgroupMetricProcessor) processCgroupPerNumaMemoryData(cgroupPath string, cgStats *malachitetypes.MalachiteCgroupInfo) {
 	if cgStats == nil {
 		return
 	}
 
-	if cgStats.CgroupType == "V1" && cgStats.V1 != nil {
+	if cgStats.CgroupType == "V1" && cgStats.V1 != nil && cgStats.V1.Memory != nil {
 		numaStats := cgStats.V1.Memory.NumaStats
 		updateTime := time.Unix(cgStats.V1.Memory.UpdateTime, 0)
 
@@ -1100,11 +1120,11 @@ func (m *MalachiteMetricsProvisioner) processCgroupPerNumaMemoryData(cgroupPath 
 				klog.ErrorS(err, "failed to parse numa", "str", numaIDStr)
 				continue
 			}
-			m.metricStore.SetCgroupNumaMetric(cgroupPath, numaID, consts.MetricsMemTotalPerNumaCgroup, utilmetric.MetricData{Time: &updateTime, Value: float64(data.HierarchicalTotal << pageShift)})
-			m.metricStore.SetCgroupNumaMetric(cgroupPath, numaID, consts.MetricsMemFilePerNumaCgroup, utilmetric.MetricData{Time: &updateTime, Value: float64(data.HierarchicalFile << pageShift)})
-			m.metricStore.SetCgroupNumaMetric(cgroupPath, numaID, consts.MetricsMemAnonPerNumaCgroup, utilmetric.MetricData{Time: &updateTime, Value: float64(data.HierarchicalAnon << pageShift)})
+			m.writer.SetCgroupNumaMetric(cgroupPath, numaID, consts.MetricsMemTotalPerNumaCgroup, utilmetric.MetricData{Time: &updateTime, Value: float64(data.HierarchicalTotal << pageShift)})
+			m.writer.SetCgroupNumaMetric(cgroupPath, numaID, consts.MetricsMemFilePerNumaCgroup, utilmetric.MetricData{Time: &updateTime, Value: float64(data.HierarchicalFile << pageShift)})
+			m.writer.SetCgroupNumaMetric(cgroupPath, numaID, consts.MetricsMemAnonPerNumaCgroup, utilmetric.MetricData{Time: &updateTime, Value: float64(data.HierarchicalAnon << pageShift)})
 		}
-	} else if cgStats.CgroupType == "V2" && cgStats.V2 != nil {
+	} else if cgStats.CgroupType == "V2" && cgStats.V2 != nil && cgStats.V2.Memory != nil {
 		numaStats := cgStats.V2.Memory.MemNumaStats
 		updateTime := time.Unix(cgStats.V2.Memory.UpdateTime, 0)
 
@@ -1116,9 +1136,9 @@ func (m *MalachiteMetricsProvisioner) processCgroupPerNumaMemoryData(cgroupPath 
 				continue
 			}
 			total := data.Anon + data.File + data.Unevictable
-			m.metricStore.SetCgroupNumaMetric(cgroupPath, numaID, consts.MetricsMemTotalPerNumaCgroup, utilmetric.MetricData{Time: &updateTime, Value: float64(total)})
-			m.metricStore.SetCgroupNumaMetric(cgroupPath, numaID, consts.MetricsMemFilePerNumaCgroup, utilmetric.MetricData{Time: &updateTime, Value: float64(data.File)})
-			m.metricStore.SetCgroupNumaMetric(cgroupPath, numaID, consts.MetricsMemAnonPerNumaCgroup, utilmetric.MetricData{Time: &updateTime, Value: float64(data.Anon)})
+			m.writer.SetCgroupNumaMetric(cgroupPath, numaID, consts.MetricsMemTotalPerNumaCgroup, utilmetric.MetricData{Time: &updateTime, Value: float64(total)})
+			m.writer.SetCgroupNumaMetric(cgroupPath, numaID, consts.MetricsMemFilePerNumaCgroup, utilmetric.MetricData{Time: &updateTime, Value: float64(data.File)})
+			m.writer.SetCgroupNumaMetric(cgroupPath, numaID, consts.MetricsMemAnonPerNumaCgroup, utilmetric.MetricData{Time: &updateTime, Value: float64(data.Anon)})
 		}
 	}
 }
@@ -1133,10 +1153,9 @@ func (m *MalachiteMetricsProvisioner) processContainerCPUData(podUID, containerN
 		cyclesOld, _            = m.metricStore.GetContainerMetric(podUID, containerName, consts.MetricCPUCyclesContainer)
 		instructionsOld, _      = m.metricStore.GetContainerMetric(podUID, containerName, consts.MetricCPUInstructionsContainer)
 	)
-	m.processContainerMemBandwidth(podUID, containerName, cgStats, metricLastUpdateTime.Value)
-	m.processContainerCPURelevantRate(podUID, containerName, cgStats, metricLastUpdateTime.Value)
-
-	if cgStats.CgroupType == "V1" && cgStats.V1 != nil {
+	if cgStats.CgroupType == "V1" && cgStats.V1 != nil && cgStats.V1.Cpu != nil {
+		m.processContainerMemBandwidth(podUID, containerName, cgStats, metricLastUpdateTime.Value)
+		m.processContainerCPURelevantRate(podUID, containerName, cgStats, metricLastUpdateTime.Value)
 		cpu := cgStats.V1.Cpu
 		updateTime := time.Unix(cgStats.V1.Cpu.UpdateTime, 0)
 
@@ -1238,7 +1257,9 @@ func (m *MalachiteMetricsProvisioner) processContainerCPUData(podUID, containerN
 			m.metricStore.SetContainerNumaMetric(podUID, containerName, numaID, consts.MetricsCPUUsageCountNUMAContainer,
 				utilmetric.MetricData{Value: float64(usage), Time: &updateTime})
 		}
-	} else if cgStats.CgroupType == "V2" && cgStats.V2 != nil {
+	} else if cgStats.CgroupType == "V2" && cgStats.V2 != nil && cgStats.V2.Cpu != nil {
+		m.processContainerMemBandwidth(podUID, containerName, cgStats, metricLastUpdateTime.Value)
+		m.processContainerCPURelevantRate(podUID, containerName, cgStats, metricLastUpdateTime.Value)
 		cpu := cgStats.V2.Cpu
 		updateTime := time.Unix(cgStats.V2.Cpu.UpdateTime, 0)
 		// todo it's kind of confusing but the `cpu-usage-ratio` in `cgroup-level` actually represents `actual cores`,
@@ -1357,9 +1378,8 @@ func (m *MalachiteMetricsProvisioner) processContainerMemoryData(podUID, contain
 
 	lastUpdateTimeMetric, _ := m.metricStore.GetContainerMetric(podUID, containerName, consts.MetricMemUpdateTimeContainer)
 
-	m.processContainerMemRelevantRate(podUID, containerName, cgStats, lastUpdateTimeMetric.Value)
-
-	if cgStats.CgroupType == "V1" && cgStats.V1 != nil {
+	if cgStats.CgroupType == "V1" && cgStats.V1 != nil && cgStats.V1.Memory != nil {
+		m.processContainerMemRelevantRate(podUID, containerName, cgStats, lastUpdateTimeMetric.Value)
 		mem := cgStats.V1.Memory
 		updateTime := time.Unix(cgStats.V1.Memory.UpdateTime, 0)
 
@@ -1406,7 +1426,8 @@ func (m *MalachiteMetricsProvisioner) processContainerMemoryData(podUID, contain
 			utilmetric.MetricData{Value: float64(mem.TotalInactiveAnon), Time: &updateTime})
 		m.metricStore.SetContainerMetric(podUID, containerName, consts.MetricMemInactiveFileContainer,
 			utilmetric.MetricData{Value: float64(mem.TotalInactiveFile), Time: &updateTime})
-	} else if cgStats.CgroupType == "V2" && cgStats.V2 != nil {
+	} else if cgStats.CgroupType == "V2" && cgStats.V2 != nil && cgStats.V2.Memory != nil {
+		m.processContainerMemRelevantRate(podUID, containerName, cgStats, lastUpdateTimeMetric.Value)
 		mem := cgStats.V2.Memory
 		updateTime := time.Unix(cgStats.V2.Memory.UpdateTime, 0)
 
@@ -1490,7 +1511,7 @@ func (m *MalachiteMetricsProvisioner) processContainerBlkIOData(podUID, containe
 	lastUpdateTime, _ := m.metricStore.GetContainerMetric(podUID, containerName, consts.MetricBlkioUpdateTimeContainer)
 	lastBpfFsData, _ := m.metricStore.GetContainerByStringIndex(podUID, containerName, consts.MetricBpfFsDataContainer).(malachitetypes.BpfFsData)
 
-	if cgStats.CgroupType == "V1" && cgStats.V1 != nil {
+	if cgStats.CgroupType == "V1" && cgStats.V1 != nil && cgStats.V1.Blkio != nil {
 		io := cgStats.V1.Blkio
 		updateTime := time.Unix(io.UpdateTime, 0)
 		updateTimestampInSec := updateTime.Unix()
@@ -1519,7 +1540,7 @@ func (m *MalachiteMetricsProvisioner) processContainerBlkIOData(podUID, containe
 
 		m.metricStore.SetContainerMetric(podUID, containerName, consts.MetricBlkioUpdateTimeContainer,
 			utilmetric.MetricData{Value: float64(updateTimestampInSec), Time: &updateTime})
-	} else if cgStats.CgroupType == "V2" && cgStats.V2 != nil {
+	} else if cgStats.CgroupType == "V2" && cgStats.V2 != nil && cgStats.V2.Blkio != nil {
 		io := cgStats.V2.Blkio
 		updateTime := time.Unix(io.UpdateTime, 0)
 		updateTimestampInSec := updateTime.Unix()
@@ -1551,19 +1572,16 @@ func (m *MalachiteMetricsProvisioner) processContainerNetData(podUID, containerN
 	if cgStats == nil {
 		return
 	}
-
 	var net *malachitetypes.NetClsCgData
-	var updateTime time.Time
 	if cgStats.CgroupType == "V1" && cgStats.V1 != nil {
 		net = cgStats.V1.NetCls
-		updateTime = time.Unix(cgStats.V1.NetCls.UpdateTime, 0)
 	} else if cgStats.CgroupType == "V2" && cgStats.V2 != nil {
 		net = cgStats.V2.NetCls
-		updateTime = time.Unix(cgStats.V2.NetCls.UpdateTime, 0)
 	}
 	if net == nil {
 		return
 	}
+	updateTime := time.Unix(net.UpdateTime, 0)
 
 	lastUpdateTimeMetric, _ := m.metricStore.GetContainerMetric(podUID, containerName, consts.MetricNetworkUpdateTimeContainer)
 	m.processContainerNetRelevantRate(podUID, containerName, cgStats, lastUpdateTimeMetric.Value)
@@ -1601,7 +1619,7 @@ func (m *MalachiteMetricsProvisioner) processContainerPerNumaMemoryData(podUID, 
 		return
 	}
 
-	if cgStats.CgroupType == "V1" && cgStats.V1 != nil {
+	if cgStats.CgroupType == "V1" && cgStats.V1 != nil && cgStats.V1.Memory != nil {
 		numaStats := cgStats.V1.Memory.NumaStats
 		updateTime := time.Unix(cgStats.V1.Memory.UpdateTime, 0)
 
@@ -1619,7 +1637,7 @@ func (m *MalachiteMetricsProvisioner) processContainerPerNumaMemoryData(podUID, 
 			m.metricStore.SetContainerNumaMetric(podUID, containerName, numaID, consts.MetricsMemAnonPerNumaContainer,
 				utilmetric.MetricData{Value: float64(data.Anon << pageShift), Time: &updateTime})
 		}
-	} else if cgStats.CgroupType == "V2" && cgStats.V2 != nil {
+	} else if cgStats.CgroupType == "V2" && cgStats.V2 != nil && cgStats.V2.Memory != nil {
 		numaStats := cgStats.V2.Memory.MemNumaStats
 		updateTime := time.Unix(cgStats.V2.Memory.UpdateTime, 0)
 

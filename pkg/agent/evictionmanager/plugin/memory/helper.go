@@ -43,10 +43,7 @@ const (
 )
 
 // control-related variables
-const (
-	kswapdStealPreviousCycleMissing = -1
-	nonExistNumaID                  = -1
-)
+const nonExistNumaID = -1
 
 const (
 	metricsNameFetchMetricError   = "fetch_metric_error_count"
@@ -119,9 +116,16 @@ func (e *EvictionHelper) selectTopNPodsToEvictByMetrics(activePods []*v1.Pod, to
 ) {
 	filteredPods := e.filterPods(activePods, action)
 	if filteredPods != nil {
+		// Materialize each numeric key once. A sort comparator must not read a
+		// changing MetricStore or resolve the same mapping O(n log n) times.
+		metricStartedAt := time.Now()
+		values := e.collectRankingMetricValues(filteredPods, rankingMetrics, numaID)
+		recordMemorySelectionStage(e.emitter, "metric_collect", "completed", metricStartedAt)
+		sortStartedAt := time.Now()
 		topNPods := native.NewPodSourceList(filteredPods).
-			Sort(e.getEvictionCmpFuncs(rankingMetrics, numaID)...).
+			Sort(e.getEvictionCmpFuncsWithValues(rankingMetrics, numaID, values)...).
 			TopN(topN)
+		recordMemorySelectionStage(e.emitter, "sort", "completed", sortStartedAt)
 		for _, pod := range topNPods {
 			podToEvictMap[string(pod.UID)] = pod
 		}
@@ -139,56 +143,97 @@ func (e *EvictionHelper) filterPods(pods []*v1.Pod, action int) []*v1.Pod {
 	}
 }
 
-// getEvictionCmpFuncs returns a comparison function list to judge the eviction order of different pods
+type rankingMetricValue struct {
+	value float64
+	err   error
+}
+
+// podRankingCmpFunc is the single classification point for metadata keys.
+// A nil comparator means the key is supplied by MetricsFetcher and must be
+// materialized before sorting, including newly added numeric metrics.
+func (e *EvictionHelper) podRankingCmpFunc(metric string) general.CmpFunc {
+	switch metric {
+	case evictionconfig.FakeMetricQoSLevel:
+		return func(s1, s2 interface{}) int {
+			p1, p2 := s1.(*v1.Pod), s2.(*v1.Pod)
+			isReclaimedPod1, err1 := e.reclaimedPodFilter(p1)
+			if err1 != nil {
+				general.Errorf(errMsgCheckReclaimedPodFailed, p1.Namespace, p1.Name, err1)
+			}
+			isReclaimedPod2, err2 := e.reclaimedPodFilter(p2)
+			if err2 != nil {
+				general.Errorf(errMsgCheckReclaimedPodFailed, p2.Namespace, p2.Name, err2)
+			}
+			if err1 != nil || err2 != nil {
+				return general.CmpError(err1, err2)
+			}
+			return general.CmpBool(isReclaimedPod1, isReclaimedPod2)
+		}
+	case evictionconfig.FakeMetricNativeQoS:
+		return native.PodNativeQoSCmpFunc
+	case evictionconfig.FakeMetricPriority:
+		return general.ReverseCmpFunc(native.PodPriorityCmpFunc)
+	case evictionconfig.FakeMetricSaleMode:
+		return native.NewPodSaleModeCmpFunc(e.podSaleModeAnnotationKey())
+	default:
+		return nil
+	}
+}
+
+func (e *EvictionHelper) collectRankingMetricValues(pods []*v1.Pod, rankingMetrics []string, numaID int) map[string]map[string]rankingMetricValue {
+	values := make(map[string]map[string]rankingMetricValue, len(rankingMetrics))
+	for _, metric := range rankingMetrics {
+		if e.podRankingCmpFunc(metric) != nil || values[metric] != nil {
+			continue
+		}
+		values[metric] = make(map[string]rankingMetricValue, len(pods))
+		for _, p := range pods {
+			v, err := helper.GetPodMetric(e.metaServer.MetricsFetcher, e.emitter, p, metric, numaID)
+			values[metric][string(p.UID)] = rankingMetricValue{value: v, err: err}
+		}
+	}
+	return values
+}
+
+// getEvictionCmpFuncs returns comparators in the configured metric order.
+
 func (e *EvictionHelper) getEvictionCmpFuncs(rankingMetrics []string, numaID int) []general.CmpFunc {
+	return e.getEvictionCmpFuncsWithValues(rankingMetrics, numaID, nil)
+}
+
+func (e *EvictionHelper) getEvictionCmpFuncsWithValues(rankingMetrics []string, numaID int, values map[string]map[string]rankingMetricValue) []general.CmpFunc {
 	cmpFuncs := make([]general.CmpFunc, 0, len(rankingMetrics))
 
 	for _, m := range rankingMetrics {
+		if cmp := e.podRankingCmpFunc(m); cmp != nil {
+			cmpFuncs = append(cmpFuncs, cmp)
+			continue
+		}
 		currentMetric := m
 		cmpFuncs = append(cmpFuncs, func(s1, s2 interface{}) int {
 			p1, p2 := s1.(*v1.Pod), s2.(*v1.Pod)
-			switch currentMetric {
-			case evictionconfig.FakeMetricQoSLevel:
-				isReclaimedPod1, err1 := e.reclaimedPodFilter(p1)
-				if err1 != nil {
-					general.Errorf(errMsgCheckReclaimedPodFailed, p1.Namespace, p1.Name, err1)
-				}
-
-				isReclaimedPod2, err2 := e.reclaimedPodFilter(p2)
-				if err2 != nil {
-					general.Errorf(errMsgCheckReclaimedPodFailed, p2.Namespace, p2.Name, err2)
-				}
-
-				if err1 != nil || err2 != nil {
-					// prioritize evicting the pod for which no error is returned
-					return general.CmpError(err1, err2)
-				}
-
-				// prioritize evicting the pod whose QoS level is reclaimed_cores
-				return general.CmpBool(isReclaimedPod1, isReclaimedPod2)
-			case evictionconfig.FakeMetricPriority:
-				// prioritize evicting the pod whose priority is lower
-				return general.ReverseCmpFunc(native.PodPriorityCmpFunc)(p1, p2)
-			case evictionconfig.FakeMetricSaleMode:
-				// prioritize evicting the pod whose sale mode has lower eviction rank
-				return native.NewPodSaleModeCmpFunc(e.podSaleModeAnnotationKey())(p1, p2)
-			default:
-				p1Metric, p1Err := helper.GetPodMetric(e.metaServer.MetricsFetcher, e.emitter, p1, currentMetric, numaID)
-				p2Metric, p2Err := helper.GetPodMetric(e.metaServer.MetricsFetcher, e.emitter, p2, currentMetric, numaID)
-				p1Found := p1Err == nil
-				p2Found := p2Err == nil
-				if !p1Found || !p2Found {
-					_ = e.emitter.StoreInt64(metricsNameFetchMetricError, 1, metrics.MetricTypeNameCount,
-						metrics.ConvertMapToTags(map[string]string{
-							metricsTagKeyNumaID: strconv.Itoa(numaID),
-						})...)
-					// prioritize evicting the pod for which no stats were found
-					return general.CmpBool(!p1Found, !p2Found)
-				}
-
-				// prioritize evicting the pod whose metric value is greater
-				return general.CmpFloat64(p1Metric, p2Metric)
+			var p1Metric, p2Metric float64
+			var p1Err, p2Err error
+			if samples := values[currentMetric]; samples != nil {
+				p1Value, p2Value := samples[string(p1.UID)], samples[string(p2.UID)]
+				p1Metric, p1Err, p2Metric, p2Err = p1Value.value, p1Value.err, p2Value.value, p2Value.err
+			} else {
+				p1Metric, p1Err = helper.GetPodMetric(e.metaServer.MetricsFetcher, e.emitter, p1, currentMetric, numaID)
+				p2Metric, p2Err = helper.GetPodMetric(e.metaServer.MetricsFetcher, e.emitter, p2, currentMetric, numaID)
 			}
+			p1Found := p1Err == nil
+			p2Found := p2Err == nil
+			if !p1Found || !p2Found {
+				_ = e.emitter.StoreInt64(metricsNameFetchMetricError, 1, metrics.MetricTypeNameCount,
+					metrics.ConvertMapToTags(map[string]string{
+						metricsTagKeyNumaID: strconv.Itoa(numaID),
+					})...)
+				// prioritize evicting the pod for which no stats were found
+				return general.CmpBool(!p1Found, !p2Found)
+			}
+
+			// prioritize evicting the pod whose metric value is greater
+			return general.CmpFloat64(p1Metric, p2Metric)
 		})
 	}
 

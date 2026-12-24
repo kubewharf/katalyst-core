@@ -271,6 +271,7 @@ type MetricsFetcherImpl struct {
 	checkMetricDataExpire  CheckMetricDataExpireFunc
 
 	defaultInterval time.Duration
+	podFetcher      pod.PodFetcher
 	provisioners    map[string]types.MetricsProvisioner
 	intervals       map[string]time.Duration
 }
@@ -291,7 +292,7 @@ func NewMetricsFetcher(baseConf *global.BaseConfiguration,
 	for _, name := range metricConf.MetricProvisions {
 		if f, ok := registeredProvisioners[name]; ok {
 			intervals[name] = metricConf.DefaultInterval
-			if interval, exist := metricConf.ProvisionerIntervals[name]; exist {
+			if interval, exists := metricConf.ProvisionerIntervals[name]; exists {
 				intervals[name] = interval
 			}
 			provisioners[name] = f(baseConf, metricConf, emitter, podFetcher, metricStore, machineInfo)
@@ -305,6 +306,7 @@ func NewMetricsFetcher(baseConf *global.BaseConfiguration,
 		checkMetricDataExpire:  checkMetricDataExpireFunc(metricConf.MetricInsurancePeriod),
 
 		defaultInterval: metricConf.DefaultInterval,
+		podFetcher:      podFetcher,
 		provisioners:    provisioners,
 		intervals:       intervals,
 	}

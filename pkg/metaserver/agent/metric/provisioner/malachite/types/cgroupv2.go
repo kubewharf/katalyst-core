@@ -37,25 +37,25 @@ type SubSystemGroupsV2 struct {
 
 type BlkioCgV2 struct {
 	V2 struct {
-		BlkIOData BlkIOCgDataV2 `json:"V2"`
+		BlkIOData *BlkIOCgDataV2 `json:"V2"`
 	} `json:"BlkIO"`
 }
 
 type CpuacctCgV2 struct {
 	V2 struct {
-		CPUData CPUCgDataV2 `json:"V2"`
+		CPUData *CPUCgDataV2 `json:"V2"`
 	} `json:"Cpu"`
 }
 
 type CpusetCgV2 struct {
 	V2 struct {
-		CPUSetData CPUSetCgDataV2 `json:"V2"`
+		CPUSetData *CPUSetCgDataV2 `json:"V2"`
 	} `json:"CpuSet"`
 }
 
 type MemoryCgV2 struct {
 	V2 struct {
-		MemoryData MemoryCgDataV2 `json:"V2"`
+		MemoryData *MemoryCgDataV2 `json:"V2"`
 	} `json:"Memory"`
 }
 
