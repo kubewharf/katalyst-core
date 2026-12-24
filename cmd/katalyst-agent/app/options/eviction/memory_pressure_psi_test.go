@@ -103,6 +103,39 @@ func TestHostMemoryPSIOptionsAreIndependent(t *testing.T) {
 	o.HostMemoryPSI.MinFullStallFraction = 1.01
 	require.ErrorContains(t, o.ApplyTo(c), "invalid host memory PSI bounds")
 	require.Equal(t, .03, c.HostMemoryPSI.MinFullStallFraction)
+	o = NewMemoryPressureEvictionOptions()
+	require.Equal(t, int64(64<<30), o.HostMemoryPSI.LowAvailableMaxBytes)
+	require.Equal(t, .05, o.HostMemoryPSI.LowAvailableCapacityFraction)
+	require.True(t, o.HostMemoryPSI.RequireDirectReclaim)
+	o.HostMemoryPSI.LowAvailableMaxBytes = 0
+	require.ErrorContains(t, o.ApplyTo(c), "invalid host memory PSI bounds")
+}
+
+func TestWorkloadMemoryPSIDefaultsAndValidation(t *testing.T) {
+	t.Parallel()
+	o := NewMemoryPressureEvictionOptions()
+	c := eviction.NewMemoryPressureEvictionPluginConfiguration()
+	require.NoError(t, o.ApplyTo(c))
+	require.Equal(t, eviction.DefaultWorkloadMemoryPSIConfiguration(), c.WorkloadMemoryPSI)
+	original := c.WorkloadMemoryPSI
+	for _, mutate := range []func(*eviction.WorkloadMemoryPSIConfiguration){
+		func(w *eviction.WorkloadMemoryPSIConfiguration) { w.RootLowAvailableMaxBytes = 0 },
+		func(w *eviction.WorkloadMemoryPSIConfiguration) { w.RootLowAvailableCapacityFraction = 1.1 },
+		func(w *eviction.WorkloadMemoryPSIConfiguration) { w.HostLowAvailableMaxBytes = -1 },
+		func(w *eviction.WorkloadMemoryPSIConfiguration) { w.HostLowAvailableCapacityFraction = math.NaN() },
+		func(w *eviction.WorkloadMemoryPSIConfiguration) { w.MinPods = 0 },
+		func(w *eviction.WorkloadMemoryPSIConfiguration) { w.MinPods = 12; w.MaxRequiredPods = 10 },
+		func(w *eviction.WorkloadMemoryPSIConfiguration) { w.MinPressuredRatio = 0 },
+		func(w *eviction.WorkloadMemoryPSIConfiguration) { w.LeafMinSomeStallFraction = 1.5 },
+		func(w *eviction.WorkloadMemoryPSIConfiguration) { w.LeafMinFullStallFraction = 0 },
+		func(w *eviction.WorkloadMemoryPSIConfiguration) { w.LeafSelfLimitUsageFraction = 0 },
+		func(w *eviction.WorkloadMemoryPSIConfiguration) { w.MaxLeafErrorFraction = 1.2 },
+	} {
+		o.WorkloadMemoryPSI = original
+		mutate(&o.WorkloadMemoryPSI)
+		require.ErrorContains(t, o.ApplyTo(c), "invalid workload memory PSI bounds")
+		require.Equal(t, original, c.WorkloadMemoryPSI)
+	}
 }
 
 func TestMemoryPSIWorkloadPathsApplyTo(t *testing.T) {

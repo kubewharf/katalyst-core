@@ -29,6 +29,7 @@ func hostPSITestConfig() staticconfig.HostMemoryPSIConfiguration {
 	return staticconfig.HostMemoryPSIConfiguration{
 		MaxAge: 15 * time.Second, MaxGap: 15 * time.Second, Window: 30 * time.Second,
 		LowFreeMaxBytes: 32 << 30, LowFreeCapacityFraction: .02, MinFullStallFraction: .01,
+		LowAvailableMaxBytes: 64 << 30, LowAvailableCapacityFraction: .05, RequireDirectReclaim: true,
 	}
 }
 
@@ -39,8 +40,12 @@ func TestHostMemoryPSINeedsLowFreeAndTwoFreshStallIntervals(t *testing.T) {
 	base := [3]hostMemoryStallSample{}
 	for i := range base {
 		base[i] = hostMemoryStallSample{
-			at:          start.Add(time.Duration(i) * 10 * time.Second),
-			fullTotalUS: uint64(i * 100000), freeBytes: 20 * testGiB, totalBytes: 1500 * testGiB,
+			at:           start.Add(time.Duration(i) * 10 * time.Second),
+			fullTotalUS:  uint64(i * 100000),
+			freeBytes:    20 * testGiB,
+			availBytes:   40 * testGiB,
+			totalBytes:   1500 * testGiB,
+			pgscanDirect: uint64(i * 100),
 		}
 	}
 	for _, tc := range []struct {
@@ -48,8 +53,12 @@ func TestHostMemoryPSINeedsLowFreeAndTwoFreshStallIntervals(t *testing.T) {
 		change func(*[3]hostMemoryStallSample)
 		want   bool
 	}{
-		{name: "steady low MemFree", want: true},
+		{name: "steady low MemFree low MemAvailable and direct reclaim", want: true},
 		{name: "free at limit", change: func(a *[3]hostMemoryStallSample) { a[2].freeBytes = 30 * testGiB }},
+		{name: "high MemAvailable blocks trigger despite low MemFree", change: func(a *[3]hostMemoryStallSample) { a[2].availBytes = 1394 * testGiB }},
+		{name: "no direct reclaim in first interval blocks trigger", change: func(a *[3]hostMemoryStallSample) { a[1].pgscanDirect = a[0].pgscanDirect }},
+		{name: "no direct reclaim in second interval blocks trigger", change: func(a *[3]hostMemoryStallSample) { a[2].pgscanDirect = a[1].pgscanDirect }},
+		{name: "direct reclaim counter reset", change: func(a *[3]hostMemoryStallSample) { a[2].pgscanDirect = a[1].pgscanDirect - 1 }},
 		{name: "first interval below threshold", change: func(a *[3]hostMemoryStallSample) { a[1].fullTotalUS-- }},
 		{name: "second interval below threshold", change: func(a *[3]hostMemoryStallSample) { a[2].fullTotalUS-- }},
 		{name: "counter reset", change: func(a *[3]hostMemoryStallSample) { a[1].fullTotalUS = 300000 }},

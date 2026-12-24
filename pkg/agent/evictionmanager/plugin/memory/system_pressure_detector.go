@@ -127,12 +127,20 @@ func systemPressureDetectors() []systemPressureDetector {
 			},
 		},
 		{
-			source:  evictionconfig.SystemEvictionTriggerWorkloadMemPSI,
-			publish: func(s, worker *SystemPressureEvictionPlugin) { s.workloadPSIStates = worker.workloadPSIStates },
+			source: evictionconfig.SystemEvictionTriggerWorkloadMemPSI,
+			publish: func(s, worker *SystemPressureEvictionPlugin) {
+				s.workloadPSIStates = worker.workloadPSIStates
+				s.workloadPSIBaselines = worker.workloadPSIBaselines
+				s.workloadHostBaseline = worker.workloadHostBaseline
+			},
 			sample: func(ctx context.Context, s *SystemPressureEvictionPlugin, _ *dynamic.Configuration) (systemPressureResult, error) {
 				return s.detectWorkloadMemPSI(ctx)
 			},
-			reset: func(s *SystemPressureEvictionPlugin) { s.workloadPSIStates = nil },
+			reset: func(s *SystemPressureEvictionPlugin) {
+				s.workloadPSIStates = nil
+				s.workloadPSIBaselines = nil
+				s.workloadHostBaseline = nil
+			},
 		},
 		{
 			source:       evictionconfig.SystemEvictionTriggerHostMemoryPSI,

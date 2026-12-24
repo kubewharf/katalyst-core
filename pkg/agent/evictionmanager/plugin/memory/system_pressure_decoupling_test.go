@@ -19,6 +19,7 @@ package memory
 import (
 	"context"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -163,17 +164,27 @@ func testSystemPressureSampleMetricsPartialPSI(t *testing.T) {
 		mockey.Mock(common.CheckCgroup2UnifiedMode).Return(true).Build()
 		mockey.Mock(common.GetAbsCgroupPath).To(func(_, path string) string { return path }).Build()
 		p, root, _ := newSystemDecisionTest(t)
+		h := newPSITestHarness(p)
 		p.memPressureDuration = 0
 		conf := p.dynamicConfig.GetDynamicConfiguration()
 		conf.SystemEvictionPolicy = exprPtr("workload-mem-psi")
 		conf.SystemReclaimedEvictionPolicy = exprPtr("workload-mem-psi")
 		p.workloadPaths = append(p.workloadPaths, root+"-missing")
-		p.readPSI = func(path string, _ common.PressureType) (*common.MemoryPressure, error) {
+		h.rootHook = func(path string, dtSec float64) (cgroupMemorySnapshot, error) {
 			if path == root+"-missing" {
-				return nil, os.ErrNotExist
+				return cgroupMemorySnapshot{}, os.ErrNotExist
 			}
-			return &common.MemoryPressure{Avg10: 20}, nil
+			snap := h.rootCounters[path]
+			snap.psi.someTotalUS += uint64(0.20 * dtSec * 1e6)
+			snap.usage.maxBytes, snap.usage.highBytes, snap.usage.effectiveLimit = math.MaxUint64, math.MaxUint64, math.MaxUint64
+			h.rootCounters[path] = snap
+			return snap, nil
 		}
+		// Prime root & leaf baselines.
+		p.detectSystemPressures(context.Background())
+		h.advance()
+		p.detectSystemPressures(context.Background())
+		h.advance()
 		emitter := &systemSampleMetrics{samples: make(map[string]int64)}
 		p.emitter = emitter
 		p.detectSystemPressures(context.Background())
@@ -225,18 +236,20 @@ func testSystemPressureDecoupledReclaimedSampling(t *testing.T) {
 		for _, expr := range []string{"disabled", "workload-mem-psi &&", "system-kswapd-steal", "workload-mem-psi && system-kswapd-steal"} {
 			t.Run(expr, func(t *testing.T) {
 				p, _, _ := newSystemDecisionTest(t)
+				h := newPSITestHarness(p)
 				p.memPressureDuration = 0
 				conf := p.dynamicConfig.GetDynamicConfiguration()
 				conf.SystemEvictionPolicy = exprPtr(expr)
-				reads := 0
-				p.readPSI = func(string, common.PressureType) (*common.MemoryPressure, error) {
-					reads++
-					return &common.MemoryPressure{Avg10: 20}, nil
-				}
+				// Prime root & leaf baselines first.
+				p.detectSystemPressures(context.Background())
+				h.advance()
+				p.detectSystemPressures(context.Background())
+				h.advance()
+				h.rootReads, h.leafReads = 0, 0
 				p.detectSystemPressures(context.Background())
 				require.True(t, p.reclaimedEvictionTriggered)
 				require.False(t, p.evictionTriggered)
-				require.Equal(t, 4, reads, "sample root and three targets once, even when the expression also references PSI")
+				require.Equal(t, 4, h.rootReads+h.leafReads, "sample root and three targets once, even when the expression also references PSI")
 				resp, err := p.ThresholdMet(context.Background(), nil)
 				require.NoError(t, err)
 				require.Equal(t, pluginapi.ThresholdMetType_HARD_MET, resp.MetType)
@@ -259,9 +272,15 @@ func testSystemPressureDecoupledMetrics(t *testing.T) {
 		mockey.Mock(common.CheckCgroup2UnifiedMode).Return(true).Build()
 		mockey.Mock(common.GetAbsCgroupPath).To(func(_, path string) string { return path }).Build()
 		p, _, _ := newSystemDecisionTest(t)
+		h := newPSITestHarness(p)
 		p.memPressureDuration = 0
 		emitter := &systemDecisionMetrics{}
 		p.emitter = emitter
+		p.detectSystemPressures(context.Background())
+		h.advance()
+		p.detectSystemPressures(context.Background())
+		h.advance()
+		emitter.actions = nil
 		p.detectSystemPressures(context.Background())
 		require.True(t, p.evictionTriggered)
 		require.True(t, p.reclaimedEvictionTriggered)
@@ -339,11 +358,12 @@ func testSystemPressureDecoupledSamplingFailure(t *testing.T) {
 	mockey.PatchConvey("disabled full eviction still reports real PSI failures", t, func() {
 		mockey.Mock(common.CheckCgroup2UnifiedMode).Return(true).Build()
 		p, _, _ := newSystemDecisionTest(t)
+		h := newPSITestHarness(p)
 		conf := p.dynamicConfig.GetDynamicConfiguration()
 		conf.SystemEvictionPolicy = exprPtr("disabled")
 		conf.SystemFreeMemoryThresholdMinimum = 200
-		p.readPSI = func(string, common.PressureType) (*common.MemoryPressure, error) {
-			return nil, os.ErrNotExist
+		h.rootHook = func(string, float64) (cgroupMemorySnapshot, error) {
+			return cgroupMemorySnapshot{}, os.ErrNotExist
 		}
 		p.detectSystemPressures(context.Background())
 		require.False(t, p.evictionTriggered)
@@ -366,10 +386,15 @@ func testSystemPressureDecoupledPolicyTimer(t *testing.T) {
 		mockey.Mock(common.CheckCgroup2UnifiedMode).Return(true).Build()
 		mockey.Mock(common.GetAbsCgroupPath).To(func(_, path string) string { return path }).Build()
 		p, root, _ := newSystemDecisionTest(t)
+		h := newPSITestHarness(p)
 		conf := p.dynamicConfig.GetDynamicConfiguration()
 		p.detectSystemPressures(context.Background())
+		h.advance()
+		p.detectSystemPressures(context.Background())
+		h.advance()
+		p.detectSystemPressures(context.Background())
 		state := p.workloadPSIStates[root]
-		state.since = time.Now().Add(-time.Minute)
+		state.since = h.now.Add(-time.Minute)
 		p.workloadPSIStates[root] = state
 		next := syntax.DeepCopy(conf).(*dynamic.Configuration)
 		next.SystemEvictionPolicy = exprPtr("disabled")
@@ -378,18 +403,21 @@ func testSystemPressureDecoupledPolicyTimer(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, pluginapi.ThresholdMetType_NOT_MET, resp.MetType)
 		require.Equal(t, state.since, p.workloadPSIStates[root].since)
+		h.advance()
 		p.detectSystemPressures(context.Background())
 		require.True(t, p.reclaimedEvictionTriggered)
 		require.False(t, p.evictionTriggered)
 		next = syntax.DeepCopy(next).(*dynamic.Configuration)
 		next.SystemEvictionPolicy = exprPtr("workload-mem-psi")
 		p.dynamicConfig.SetDynamicConfiguration(next)
+		h.advance()
 		p.detectSystemPressures(context.Background())
 		require.True(t, p.evictionTriggered)
 		require.True(t, p.reclaimedEvictionTriggered)
 		next = syntax.DeepCopy(next).(*dynamic.Configuration)
 		next.EnableSystemLevelEviction = false
 		p.dynamicConfig.SetDynamicConfiguration(next)
+		h.advance()
 		p.detectSystemPressures(context.Background())
 		require.False(t, p.evictionTriggered)
 		require.False(t, p.reclaimedEvictionTriggered)

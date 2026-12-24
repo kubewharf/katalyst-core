@@ -75,3 +75,32 @@ func TestGetKswapdStealCounterAtPath(t *testing.T) {
 	_, err = getKswapdStealCounter(path)
 	require.ErrorContains(t, err, "exceeds read limit")
 }
+
+func TestParseMemoryReclaimCounters(t *testing.T) {
+	t.Parallel()
+	valid := "pgscan_kswapd 100\npgscan_direct 25\npgsteal_kswapd 90\npgsteal_direct 20\nother 123\n"
+	got, err := parseMemoryReclaimCounters([]byte(valid))
+	require.NoError(t, err)
+	require.Equal(t, VMStatMemoryReclaimCounters{
+		PgscanKswapd:  100,
+		PgscanDirect:  25,
+		PgstealKswapd: 90,
+		PgstealDirect: 20,
+	}, got)
+
+	for _, tc := range []struct {
+		name, text string
+	}{
+		{name: "missing pgscan_direct", text: "pgscan_kswapd 1\npgsteal_kswapd 1\npgsteal_direct 1\n"},
+		{name: "duplicate key", text: valid + "pgscan_direct 30\n"},
+		{name: "malformed line", text: "pgscan_kswapd 1 2\npgscan_direct 1\npgsteal_kswapd 1\npgsteal_direct 1\n"},
+		{name: "non-uint", text: "pgscan_kswapd bad\npgscan_direct 1\npgsteal_kswapd 1\npgsteal_direct 1\n"},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := parseMemoryReclaimCounters([]byte(tc.text))
+			require.Error(t, err)
+		})
+	}
+}

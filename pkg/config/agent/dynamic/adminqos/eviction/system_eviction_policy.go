@@ -21,25 +21,54 @@ import (
 	"strings"
 )
 
+// System-level memory eviction evaluates two independent host-wide boolean
+// policy expressions using `&&`, `||`, parentheses, and the `disabled` operand:
+//
+//   - SystemEvictionPolicy ("full"): may evict any eligible workload on the node.
+//     It takes precedence over reclaimed eviction when both match.
+//   - SystemReclaimedEvictionPolicy ("reclaimed"): restricts victims to
+//     reclaimed workloads. Host-only Full signals such as host-memory-psi are
+//     rejected here by ParseSystemReclaimedEvictionPolicy.
+//
+// Invalid expressions, unavailable configuration, or missing/stale samples fail
+// closed (evaluate to false). Node MemoryPressure taint is asserted whenever
+// reclaimed eviction triggers or an observed (non-evictionOnly, non-forecast)
+// full signal matches; evictionOnly signals (host-memory-psi) and trend
+// forecast hits evict without tainting the node.
 const (
-	// SystemEvictionTriggerWorkloadMemPSI reports cgroup v2 workload PSI pressure:
-	// reclaimed policy uses the first-stage duration, full policy the second.
+	// SystemEvictionTriggerWorkloadMemPSI reports cgroup v2 workload PSI pressure
+	// across configured workload roots using a dual-domain pre-gate (root-local
+	// workingSet/limit with local reclaim/events, or host MemAvailable with
+	// kswapd/direct pgscan), lazy self-limited leaf exclusion, bounded-ratio
+	// anti-dilution, and P50 stall verification. Sustained pressure asserts a
+	// node-level MemoryPressure taint: reclaimed uses 1x MemPressureDuration and
+	// full uses 3x MemPressureDuration.
 	SystemEvictionTriggerWorkloadMemPSI = "workload-mem-psi"
-	// SystemEvictionTriggerHostMemoryPSI is an opt-in Full-only signal for
-	// sustained host memory stalls with low physical headroom.
+	// SystemEvictionTriggerHostMemoryPSI is an opt-in, Full-only, evictionOnly
+	// signal for sustained host memory stalls. It requires two consecutive
+	// monotonic intervals within Window/MaxGap with MemFree and MemAvailable
+	// below their configured thresholds, positive pgscan_direct deltas (when
+	// RequireDirectReclaim is enabled), and full stall fraction >=
+	// MinFullStallFraction. Does not assert MemoryPressure taint or use trends.
 	SystemEvictionTriggerHostMemoryPSI = "host-memory-psi"
-	// SystemEvictionTriggerSystemKswapdSteal requires the kswapd steal rate
-	// detector to stay above its rate threshold for the configured duration.
+	// SystemEvictionTriggerSystemKswapdSteal requires the kswapd page-steal rate
+	// detector to stay above SystemKswapdRateThreshold for at least
+	// SystemKswapdRateExceedDurationThreshold seconds. Serves both full and
+	// reclaimed eviction policies when the sample stream is fresh and monotonic.
 	SystemEvictionTriggerSystemKswapdSteal = "system-kswapd-steal"
 	// SystemEvictionTriggerSystemWatermark reports low system free memory
-	// for both full and reclaimed eviction policies.
+	// (adjusted by separate reclaimable factors for reclaimed and full policies)
+	// against max(SystemFreeMemoryThresholdMinimum, MemTotal*watermark_scale/10000).
+	// Supports optional trend forecasting on the full policy when
+	// EnableSystemWatermarkTrend is enabled.
 	SystemEvictionTriggerSystemWatermark = "system-watermark"
-	// SystemEvictionTriggerKubeletAllocatableMemory reports pressure when fresh
-	// kubelet Pod-domain available memory is below the effective hard threshold.
-	// Defaults follow kubelet's Pod budget and memory.available hard threshold;
-	// reserve and threshold overrides adjust the target budget and threshold.
-	// The same signal serves full and reclaimed eviction policies.
-	// Missing, invalid or stale samples do not trigger this source.
+	// SystemEvictionTriggerKubeletAllocatableMemory reports pressure when a fresh
+	// kubelet Pod-domain available memory sample falls below the effective hard
+	// threshold. Defaults follow kubelet's Pod budget and memory.available hard
+	// threshold; reserve and threshold overrides adjust the target budget and
+	// threshold. Serves both full and reclaimed policies and supports optional
+	// trend forecasting on the full policy when EnableSystemKubeletMemoryTrend
+	// is enabled. Missing, invalid, or stale samples fail closed.
 	SystemEvictionTriggerKubeletAllocatableMemory = "kubelet-allocatable-memory"
 	// SystemEvictionPolicyDisabled is a reserved operand that is always false.
 	SystemEvictionPolicyDisabled = "disabled"

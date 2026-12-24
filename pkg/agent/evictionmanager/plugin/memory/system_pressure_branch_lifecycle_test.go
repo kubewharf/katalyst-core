@@ -38,7 +38,7 @@ func TestSystemPressureBranchMetricsConfigLifecycle(t *testing.T) {
 	conf.SystemEvictionPolicy = exprPtr("system-watermark && system-kswapd-steal")
 	conf.SystemReclaimedEvictionPolicy = exprPtr("disabled")
 	emitter := &branchMetrics{}
-	p := &SystemPressureEvictionPlugin{emitter: emitter, dynamicConfig: dynamic.NewDynamicAgentConfiguration(), syncPeriod: time.Minute}
+	p := &SystemPressureEvictionPlugin{systemPressureEnv: systemPressureEnv{emitter: emitter, dynamicConfig: dynamic.NewDynamicAgentConfiguration(), syncPeriod: time.Minute}}
 	p.dynamicConfig.SetDynamicConfiguration(conf)
 	var switchDuringSample *dynamic.Configuration
 	hit, valid := true, true

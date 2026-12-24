@@ -270,14 +270,16 @@ func TestSystemPressureDetectorConfigInvalidation(t *testing.T) {
 			require.Equal(t, tt.wantChange, systemDetectionConfigChanged(old, next))
 			start := time.Now()
 			p := &SystemPressureEvictionPlugin{
-				detectors:                      systemPressureDetectors(),
-				workloadPSIStates:              map[string]workloadPSIState{"root": {since: start}},
-				kswapdStealPreviousCycleTime:   start,
-				kswapdStealRateExceedStartTime: &start,
-				evictionTriggered:              true,
-				reclaimedEvictionTriggered:     true,
-				detectionTime:                  start,
-				detectionGeneration:            10,
+				detectors: systemPressureDetectors(),
+				systemPressureSampleState: systemPressureSampleState{
+					workloadPSIStates:              map[string]workloadPSIState{"root": {since: start}},
+					kswapdStealPreviousCycleTime:   start,
+					kswapdStealRateExceedStartTime: &start,
+				},
+				evictionTriggered:          true,
+				reclaimedEvictionTriggered: true,
+				detectionTime:              start,
+				detectionGeneration:        10,
 			}
 			p.invalidateSystemDetection(old, next)
 			require.Equal(t, start, p.workloadPSIStates["root"].since, "unrelated detector parameters preserve PSI")

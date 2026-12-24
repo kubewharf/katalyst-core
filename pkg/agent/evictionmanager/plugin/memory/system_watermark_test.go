@@ -47,7 +47,7 @@ func watermarkTestPlugin() *SystemPressureEvictionPlugin {
 	conf.GetDynamicConfiguration().SystemFreeMemoryThresholdMinimum = 10
 	conf.GetDynamicConfiguration().SystemEvictionPolicy = exprPtr("system-watermark")
 	conf.GetDynamicConfiguration().SystemReclaimedEvictionPolicy = exprPtr("system-watermark")
-	return &SystemPressureEvictionPlugin{dynamicConfig: conf, emitter: metrics.DummyMetrics{}, syncPeriod: time.Second, detectors: systemPressureDetectors()}
+	return &SystemPressureEvictionPlugin{systemPressureEnv: systemPressureEnv{dynamicConfig: conf, emitter: metrics.DummyMetrics{}, syncPeriod: time.Second}, detectors: systemPressureDetectors()}
 }
 
 func TestSystemWatermarkDiscountedPressure(t *testing.T) {
@@ -58,14 +58,14 @@ func TestSystemWatermarkDiscountedPressure(t *testing.T) {
 		reclaimed, full      float64
 		want                 systemPressureResult
 	}{
-		{"both", 5, 6, 2, 0.25, 0.5, systemPressureResult{true, true}},
-		{"reclaimed only", 7, 6, 2, 0.25, 0.5, systemPressureResult{false, true}},
+		{"both", 5, 6, 2, 0.25, 0.5, systemPressureResult{fullEviction: true, reclaimedEviction: true}},
+		{"reclaimed only", 7, 6, 2, 0.25, 0.5, systemPressureResult{fullEviction: false, reclaimedEviction: true}},
 		{"equal", 8, 6, 2, 0.25, 0.5, systemPressureResult{}},
 		{"full only", 7, 6, 2, 0.5, 0.25, systemPressureResult{fullEviction: true}},
-		{"zero factors", 7, 6, 2, 0, 0, systemPressureResult{true, true}},
+		{"zero factors", 7, 6, 2, 0, 0, systemPressureResult{fullEviction: true, reclaimedEviction: true}},
 		{"unit factors", 7, 6, 2, 1, 1, systemPressureResult{}},
-		{"zero reclaimable", 7, 0, 0, 0.25, 0.5, systemPressureResult{true, true}},
-		{"fractional below", 7, 5, 0, 0.5, 0.5, systemPressureResult{true, true}},
+		{"zero reclaimable", 7, 0, 0, 0.25, 0.5, systemPressureResult{fullEviction: true, reclaimedEviction: true}},
+		{"fractional below", 7, 5, 0, 0.5, 0.5, systemPressureResult{fullEviction: true, reclaimedEviction: true}},
 		{"fractional equal", 7, 6, 0, 0.5, 0.5, systemPressureResult{}},
 	} {
 		tc := tc
@@ -174,10 +174,10 @@ func TestSystemWatermarkPartialAndInvalidRead(t *testing.T) {
 	}{
 		{"missing for positive", 0.25, 0.5, nil, nil, systemPressureResult{}, true},
 		{"full free-only survives", 0.5, 0, nil, nil, systemPressureResult{fullEviction: true}, true},
-		{"free-only survives", 0, 0.5, nil, nil, systemPressureResult{false, true}, true},
-		{"zero factors ignore missing", 0, 0, nil, nil, systemPressureResult{true, true}, false},
-		{"valid zeros", 0.25, 0.5, watermarkTestBytes(0), watermarkTestBytes(0), systemPressureResult{true, true}, false},
-		{"sum overflow", 0, 0.5, watermarkTestBytes(math.MaxUint64), watermarkTestBytes(1), systemPressureResult{false, true}, true},
+		{"free-only survives", 0, 0.5, nil, nil, systemPressureResult{fullEviction: false, reclaimedEviction: true}, true},
+		{"zero factors ignore missing", 0, 0, nil, nil, systemPressureResult{fullEviction: true, reclaimedEviction: true}, false},
+		{"valid zeros", 0.25, 0.5, watermarkTestBytes(0), watermarkTestBytes(0), systemPressureResult{fullEviction: true, reclaimedEviction: true}, false},
+		{"sum overflow", 0, 0.5, watermarkTestBytes(math.MaxUint64), watermarkTestBytes(1), systemPressureResult{fullEviction: false, reclaimedEviction: true}, true},
 	} {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {

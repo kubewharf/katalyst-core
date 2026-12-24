@@ -102,6 +102,7 @@ type MemoryPressure struct {
 	Avg10  uint64
 	Avg60  uint64
 	Avg300 uint64
+	Total  uint64
 }
 
 // CPUData set cgroup cpu data

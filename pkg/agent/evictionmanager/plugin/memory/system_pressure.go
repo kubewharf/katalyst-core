@@ -47,8 +47,6 @@ import (
 	metrictypes "github.com/kubewharf/katalyst-core/pkg/metaserver/agent/metric/types"
 	"github.com/kubewharf/katalyst-core/pkg/metaserver/kcc"
 	"github.com/kubewharf/katalyst-core/pkg/metrics"
-	"github.com/kubewharf/katalyst-core/pkg/util/cgroup/common"
-	cgroupmgr "github.com/kubewharf/katalyst-core/pkg/util/cgroup/manager"
 	"github.com/kubewharf/katalyst-core/pkg/util/general"
 	"github.com/kubewharf/katalyst-core/pkg/util/machine"
 	"github.com/kubewharf/katalyst-core/pkg/util/native"
@@ -82,32 +80,39 @@ func NewSystemPressureEvictionPlugin(_ *client.GenericClientSet, _ events.EventR
 	metaServer *metaserver.MetaServer, emitter metrics.MetricEmitter, conf *config.Configuration,
 ) plugin.EvictionPlugin {
 	p := &SystemPressureEvictionPlugin{
-		pluginName:                EvictionPluginNameSystemMemoryPressure,
-		emitter:                   emitter,
-		StopControl:               process.NewStopControl(time.Time{}),
-		metaServer:                metaServer,
-		zoneInfoFile:              consts.ProcZoneInfoPath,
-		useWholePodRanking:        conf.SystemPressureUseWholePodRanking,
-		supportedQosLevels:        sets.NewString(apiconsts.PodAnnotationQoSLevelDedicatedCores, apiconsts.PodAnnotationQoSLevelSharedCores),
-		evictionManagerSyncPeriod: conf.EvictionManagerSyncPeriod,
-		coolDownPeriod:            conf.SystemPressureCoolDownPeriod,
-		syncPeriod:                time.Duration(conf.SystemPressureSyncPeriod) * time.Second,
-		kubeletMemorySampleMaxAge: conf.KubeletMemorySampleMaxAge,
-		trendConfig:               conf.SystemPressureTrend,
-		hostPSIConfig:             conf.HostMemoryPSI,
-		dynamicConfig:             conf.DynamicAgentConfiguration,
-		qosConf:                   conf.QoSConfiguration,
-		reclaimedPodFilter:        conf.CheckReclaimedQoSForPod,
-		evictionHelper:            NewEvictionHelper(emitter, metaServer, conf),
-		workloadPaths:             append([]string(nil), conf.WorkloadPaths...),
-		readPSI:                   cgroupmgr.GetMemoryPressureWithAbsolutePath,
-		statCgroup:                os.Stat,
-		memSomeThreshold:          conf.MemPressureSomeThreshold,
-		memFullThreshold:          conf.MemPressureFullThreshold,
-		memPressureDuration:       conf.MemPressureDuration,
-		readSystemWatermark:       readSystemWatermark,
-		readKswapdSteal:           readSystemKswapdSteal,
-		detectors:                 systemPressureDetectors(),
+		StopControl: process.NewStopControl(time.Time{}),
+		systemPressureEnv: systemPressureEnv{
+			pluginName:                EvictionPluginNameSystemMemoryPressure,
+			emitter:                   emitter,
+			metaServer:                metaServer,
+			zoneInfoFile:              consts.ProcZoneInfoPath,
+			useWholePodRanking:        conf.SystemPressureUseWholePodRanking,
+			supportedQosLevels:        sets.NewString(apiconsts.PodAnnotationQoSLevelDedicatedCores, apiconsts.PodAnnotationQoSLevelSharedCores),
+			evictionManagerSyncPeriod: conf.EvictionManagerSyncPeriod,
+			coolDownPeriod:            conf.SystemPressureCoolDownPeriod,
+			syncPeriod:                time.Duration(conf.SystemPressureSyncPeriod) * time.Second,
+			kubeletMemorySampleMaxAge: conf.KubeletMemorySampleMaxAge,
+			trendConfig:               conf.SystemPressureTrend,
+			hostPSIConfig:             conf.HostMemoryPSI,
+			workloadPSIConfig:         normalizeWorkloadMemoryPSIConfig(conf.WorkloadMemoryPSI),
+			dynamicConfig:             conf.DynamicAgentConfiguration,
+			qosConf:                   conf.QoSConfiguration,
+			reclaimedPodFilter:        conf.CheckReclaimedQoSForPod,
+			evictionHelper:            NewEvictionHelper(emitter, metaServer, conf),
+			workloadPaths:             append([]string(nil), conf.WorkloadPaths...),
+			memSomeThreshold:          conf.MemPressureSomeThreshold,
+			memFullThreshold:          conf.MemPressureFullThreshold,
+			memPressureDuration:       conf.MemPressureDuration,
+			readSystemWatermark:       readSystemWatermark,
+			readKswapdSteal:           readSystemKswapdSteal,
+			readWorkloadHostMemory:    readSystemWorkloadHostMemory,
+			readWorkloadRoot:          readWorkloadRootSnapshot,
+			readWorkloadLeaf:          readWorkloadLeafSnapshot,
+			readWorkloadLeafUsage:     readCgroupMemoryUsage,
+			statCgroup:                os.Stat,
+			nowFunc:                   time.Now,
+		},
+		detectors: systemPressureDetectors(),
 	}
 	if manager, ok := metaServer.ConfigurationManager.(interface {
 		AddConfigHook(...kcc.ConfigurationHook)
@@ -124,14 +129,9 @@ func NewSystemPressureEvictionPlugin(_ *client.GenericClientSet, _ events.EventR
 	return p
 }
 
-// SystemPressureEvictionPlugin implements the EvictPlugin interface.
-// It triggers pod eviction based on the system pressure of memory.
-type SystemPressureEvictionPlugin struct {
-	*process.StopControl
-	sync.Mutex
-	// Only the sampler owns continuous detector state; readers never wait on I/O.
-	samplingLock sync.Mutex
-
+// systemPressureEnv holds immutable dependencies, static configuration, and
+// reader hooks shared between the plugin and its per-round sampling worker.
+type systemPressureEnv struct {
 	emitter                   metrics.MetricEmitter
 	reclaimedPodFilter        func(pod *v1.Pod) (bool, error)
 	evictionManagerSyncPeriod time.Duration
@@ -147,45 +147,105 @@ type SystemPressureEvictionPlugin struct {
 	coolDownPeriod            int
 	dynamicConfig             *dynamic.DynamicAgentConfiguration
 	qosConf                   *generic.QoSConfiguration
+	trendConfig               staticconfig.SystemPressureTrendConfiguration
+	hostPSIConfig             staticconfig.HostMemoryPSIConfiguration
+	workloadPSIConfig         staticconfig.WorkloadMemoryPSIConfiguration
 
-	// The two decisions may coexist. Full eviction broadens the candidate
-	// scope at consumption time; it does not erase reclaimed pressure.
-	evictionTriggered              bool
-	reclaimedEvictionTriggered     bool
-	kswapdStealPreviousCycle       uint64
-	kswapdStealPreviousCycleTime   time.Time
-	kswapdStealRateExceedStartTime *time.Time
-	lastEvictionTime               time.Time
-	detectionConfig                *dynamic.Configuration
-	detectionTime                  time.Time
-	// A trend-only update can discard forecast work without dropping raw results.
-	detectionConfigGeneration    uint64
-	trendConfigGeneration        uint64
-	detectionGeneration          uint64
-	evictionPolicy               systemPressurePolicy
-	reclaimedPolicy              systemPressurePolicy
-	detectors                    []systemPressureDetector
-	trendConfig                  staticconfig.SystemPressureTrendConfiguration
-	kubeletTrend, watermarkTrend pressureTrend
-	hostPSIConfig                staticconfig.HostMemoryPSIConfiguration
-	hostMemoryPSI                hostMemoryPSIHistory
-	readHostMemoryStall          func() hostMemoryStallSample
-	kubeletDecision              *kubeletMemoryObservation
-	kubeletConfig                *native.KubeletConfiguration
-	kubeletConfigError           error
-	readSystemWatermark          func() (systemWatermarkSample, error)
-	readKswapdSteal              func() (uint64, time.Time, error)
-	watermarkSampleTime          time.Time
-
-	// PSI state is scoped to the actual cgroup root, not the object source.
 	workloadPaths       []string
-	workloadPSIStates   map[string]workloadPSIState
-	currentSourceDetail systemPressureSourceDetail
-	readPSI             func(string, common.PressureType) (*common.MemoryPressure, error)
-	statCgroup          func(string) (os.FileInfo, error)
 	memSomeThreshold    int
 	memFullThreshold    int
 	memPressureDuration int
+
+	readSystemWatermark    func() (systemWatermarkSample, error)
+	readKswapdSteal        func() (uint64, time.Time, error)
+	readHostMemoryStall    func() hostMemoryStallSample
+	readWorkloadHostMemory func() (workloadHostMemorySample, error)
+	readWorkloadRoot       func(string) (cgroupMemorySnapshot, error)
+	readWorkloadLeaf       func(string) (cgroupPSISample, cgroupMemoryEventsLocal, error)
+	readWorkloadLeafUsage  func(string) (cgroupMemoryUsage, error)
+	statCgroup             func(string) (os.FileInfo, error)
+	nowFunc                func() time.Time
+}
+
+// systemPressureSampleState owns every mutable per-detector sampling state so
+// newSamplingWorker and disabled-mode resets cannot forget individual fields.
+type systemPressureSampleState struct {
+	kswapdStealPreviousCycle       uint64
+	kswapdStealPreviousCycleTime   time.Time
+	kswapdStealRateExceedStartTime *time.Time
+	kubeletTrend, watermarkTrend   pressureTrend
+	hostMemoryPSI                  hostMemoryPSIHistory
+	kubeletDecision                *kubeletMemoryObservation
+	kubeletConfig                  *native.KubeletConfiguration
+	kubeletConfigError             error
+	watermarkSampleTime            time.Time
+
+	// PSI state is scoped to the actual cgroup root, not the object source.
+	workloadPSIStates    map[string]workloadPSIState
+	workloadPSIBaselines map[string]workloadPSIRootBaseline
+	workloadHostBaseline *workloadHostMemorySample
+	currentSourceDetail  systemPressureSourceDetail
+}
+
+func (st systemPressureSampleState) clone() systemPressureSampleState {
+	out := st
+	out.currentSourceDetail = systemPressureSourceDetail{}
+	if st.kswapdStealRateExceedStartTime != nil {
+		t := *st.kswapdStealRateExceedStartTime
+		out.kswapdStealRateExceedStartTime = &t
+	}
+	if st.workloadHostBaseline != nil {
+		b := *st.workloadHostBaseline
+		out.workloadHostBaseline = &b
+	}
+	if st.workloadPSIStates != nil {
+		out.workloadPSIStates = make(map[string]workloadPSIState, len(st.workloadPSIStates))
+		for root, state := range st.workloadPSIStates {
+			out.workloadPSIStates[root] = state
+		}
+	}
+	if st.workloadPSIBaselines != nil {
+		out.workloadPSIBaselines = make(map[string]workloadPSIRootBaseline, len(st.workloadPSIBaselines))
+		for root, base := range st.workloadPSIBaselines {
+			out.workloadPSIBaselines[root] = base.clone()
+		}
+	}
+	return out
+}
+
+func (st *systemPressureSampleState) reset() {
+	*st = systemPressureSampleState{}
+}
+
+// SystemPressureEvictionPlugin implements the EvictPlugin interface.
+// It evaluates host-wide system memory pressure through two independent boolean
+// policy expressions: full eviction (evictionTriggered) and reclaimed-only
+// eviction (reclaimedEvictionTriggered). Full eviction takes precedence over
+// reclaimed eviction during victim selection, while both share the same TopN,
+// cooldown, and host-wide candidate domain.
+type SystemPressureEvictionPlugin struct {
+	*process.StopControl
+	sync.Mutex
+	// Only the sampler owns continuous detector state; readers never wait on I/O.
+	samplingLock sync.Mutex
+
+	systemPressureEnv
+	systemPressureSampleState
+
+	// The two decisions may coexist. Full eviction broadens the candidate
+	// scope at consumption time; it does not erase reclaimed pressure.
+	evictionTriggered          bool
+	reclaimedEvictionTriggered bool
+	lastEvictionTime           time.Time
+	detectionConfig            *dynamic.Configuration
+	detectionTime              time.Time
+	// A trend-only update can discard forecast work without dropping raw results.
+	detectionConfigGeneration uint64
+	trendConfigGeneration     uint64
+	detectionGeneration       uint64
+	evictionPolicy            systemPressurePolicy
+	reclaimedPolicy           systemPressurePolicy
+	detectors                 []systemPressureDetector
 }
 
 func (s *SystemPressureEvictionPlugin) Name() string {
@@ -202,6 +262,11 @@ func (s *SystemPressureEvictionPlugin) Start() {
 	go wait.UntilWithContext(context.TODO(), s.detectSystemPressures, s.syncPeriod)
 }
 
+// ThresholdMet returns HARD_MET when system-level eviction is enabled, the last
+// detection round is fresh, and either full or reclaimed policy matched. It
+// attaches a node-level MemoryPressure taint condition whenever
+// reclaimedEvictionTriggered is true or observedFullMet() matches (excluding
+// evictionOnly sources such as host-memory-psi and forecast-only hits).
 func (s *SystemPressureEvictionPlugin) ThresholdMet(_ context.Context, _ *pluginapi.GetThresholdMetRequest) (*pluginapi.ThresholdMetResponse, error) {
 	resp := &pluginapi.ThresholdMetResponse{
 		MetType: pluginapi.ThresholdMetType_NOT_MET,
@@ -262,8 +327,7 @@ func (s *SystemPressureEvictionPlugin) detectSystemPressures(ctx context.Context
 		}
 		s.evictionTriggered, s.reclaimedEvictionTriggered = false, false
 		s.detectionTime = time.Time{}
-		s.kubeletTrend, s.watermarkTrend = pressureTrend{}, pressureTrend{}
-		s.hostMemoryPSI = hostMemoryPSIHistory{}
+		s.systemPressureSampleState.reset()
 		s.detectionGeneration++
 		detectors := append([]systemPressureDetector(nil), s.detectors...)
 		s.Unlock()
@@ -374,25 +438,12 @@ func (s *SystemPressureEvictionPlugin) detectSystemPressures(ctx context.Context
 // newSamplingWorker is called under the result lock. It owns every mutable
 // detector timer, but shares immutable dependencies and read functions.
 func (s *SystemPressureEvictionPlugin) newSamplingWorker() *SystemPressureEvictionPlugin {
-	worker := &SystemPressureEvictionPlugin{
-		emitter: s.emitter, metaServer: s.metaServer, dynamicConfig: s.dynamicConfig,
-		qosConf: s.qosConf, supportedQosLevels: s.supportedQosLevels, syncPeriod: s.syncPeriod,
-		kubeletMemorySampleMaxAge: s.kubeletMemorySampleMaxAge,
-		readSystemWatermark:       s.readSystemWatermark, readKswapdSteal: s.readKswapdSteal,
-		trendConfig: s.trendConfig, evictionPolicy: s.evictionPolicy, kubeletTrend: s.kubeletTrend, watermarkTrend: s.watermarkTrend,
-		hostPSIConfig: s.hostPSIConfig, hostMemoryPSI: s.hostMemoryPSI, readHostMemoryStall: s.readHostMemoryStall,
-		workloadPaths: s.workloadPaths, readPSI: s.readPSI, statCgroup: s.statCgroup,
-		memSomeThreshold: s.memSomeThreshold, memFullThreshold: s.memFullThreshold, memPressureDuration: s.memPressureDuration,
-		kswapdStealPreviousCycle:       s.kswapdStealPreviousCycle,
-		kswapdStealPreviousCycleTime:   s.kswapdStealPreviousCycleTime,
-		kswapdStealRateExceedStartTime: s.kswapdStealRateExceedStartTime,
-		detectors:                      append([]systemPressureDetector(nil), s.detectors...),
-		workloadPSIStates:              make(map[string]workloadPSIState, len(s.workloadPSIStates)),
+	return &SystemPressureEvictionPlugin{
+		systemPressureEnv:         s.systemPressureEnv,
+		evictionPolicy:            s.evictionPolicy,
+		systemPressureSampleState: s.systemPressureSampleState.clone(),
+		detectors:                 append([]systemPressureDetector(nil), s.detectors...),
 	}
-	for root, state := range s.workloadPSIStates {
-		worker.workloadPSIStates[root] = state
-	}
-	return worker
 }
 
 func (s *SystemPressureEvictionPlugin) publishPressureSample(worker *SystemPressureEvictionPlugin, i int,
@@ -619,6 +670,106 @@ func (s *SystemPressureEvictionPlugin) detectionIsFresh() bool {
 	return !s.detectionTime.IsZero() && age >= 0 && age <= time.Duration(syncTolerationTurns)*s.syncPeriod
 }
 
+func wholePodMappingInvalid(initial, current metrictypes.PodMetricTarget, handled bool, err error) bool {
+	if initial.Pod != nil && !handled {
+		return true
+	}
+	return handled && (err != nil || !initial.SameMapping(current) || current.Pod == nil || current.CgroupPath == "" ||
+		current.Pod.DeletionTimestamp != nil || current.Pod.Status.Phase == v1.PodFailed || current.Pod.Status.Phase == v1.PodSucceeded)
+}
+
+func evictionGracePeriod(dynamicConfig *dynamic.Configuration, action int) int64 {
+	switch action {
+	case actionReclaimedEviction:
+		return dynamicConfig.MemoryPressureEvictionConfiguration.ReclaimedGracePeriod
+	case actionEviction:
+		return dynamicConfig.MemoryPressureEvictionConfiguration.GracePeriod
+	default:
+		return evictionconfig.DefaultGracePeriod
+	}
+}
+
+func (s *SystemPressureEvictionPlugin) selectTargetNumaID() int {
+	targetNumaID := nonExistNumaID
+	var minFree uint64 = ^uint64(0)
+	zoneinfo := machine.GetNormalZoneInfo(s.zoneInfoFile)
+	for _, numaID := range s.metaServer.CPUDetails.NUMANodes().ToSliceNoSortInt() {
+		if numaID < len(zoneinfo) && zoneinfo[numaID].Node == int64(numaID) {
+			if free := zoneinfo[numaID].Free; free < minFree {
+				minFree, targetNumaID = free, numaID
+			}
+		}
+	}
+	return targetNumaID
+}
+
+func (s *SystemPressureEvictionPlugin) filterEvictionCandidates(ctx context.Context, activePods []*v1.Pod,
+	dynamicConfig *dynamic.Configuration,
+) ([]*v1.Pod, int, map[string]metrictypes.PodMetricTarget, mappingErrorSummary, error) {
+	targetNumaID := nonExistNumaID
+	candidates := activePods
+	mappingTargets := make(map[string]metrictypes.PodMetricTarget)
+	var mappingErrors mappingErrorSummary
+
+	if !s.useWholePodRanking {
+		targetNumaID = s.selectTargetNumaID()
+		if targetNumaID != nonExistNumaID {
+			candidates = s.evictionHelper.getCandidates(activePods, targetNumaID, dynamicConfig.NumaVictimMinimumUtilizationThreshold)
+		}
+		return candidates, targetNumaID, mappingTargets, mappingErrors, nil
+	}
+
+	// An unavailable whole-Pod mapping must not become a preferred victim
+	// through the historical missing-metric comparator. Ordinary Pods and
+	// valid mappings with resource-sampling failures keep that behavior.
+	filtered := make([]*v1.Pod, 0, len(candidates))
+	for _, p := range candidates {
+		if ctx != nil && ctx.Err() != nil {
+			return nil, targetNumaID, nil, mappingErrors, ctx.Err()
+		}
+		target, handled, err := s.metaServer.ResolvePodMetricTarget(ctx, p)
+		if handled {
+			if err != nil || target.Pod == nil || target.CgroupPath == "" {
+				if err == nil {
+					err = fmt.Errorf("whole-Pod mapping is incomplete")
+				}
+				mappingErrors.add(string(p.UID), err)
+				continue
+			}
+			mappingTargets[string(p.UID)] = target
+		}
+		filtered = append(filtered, p)
+	}
+	return filtered, targetNumaID, mappingTargets, mappingErrors, nil
+}
+
+func (s *SystemPressureEvictionPlugin) recheckEvictionTargets(ctx context.Context, podToEvictMap map[string]*v1.Pod,
+	mappingTargets map[string]metrictypes.PodMetricTarget,
+) ([]*v1.Pod, mappingErrorSummary, error) {
+	targetPods := make([]*v1.Pod, 0, len(podToEvictMap))
+	var recheckErrors mappingErrorSummary
+	for uid, p := range podToEvictMap {
+		if ctx != nil && ctx.Err() != nil {
+			return nil, recheckErrors, ctx.Err()
+		}
+		if s.useWholePodRanking {
+			// A bounded ranking round does not authorize an obsolete incarnation.
+			target, handled, err := s.metaServer.ResolvePodMetricTarget(ctx, p)
+			if wholePodMappingInvalid(mappingTargets[uid], target, handled, err) {
+				recheckErrors.add(uid, fmt.Errorf("selected whole-Pod mapping changed or became terminal: %v", err))
+				continue
+			}
+		}
+		targetPods = append(targetPods, p)
+	}
+	return targetPods, recheckErrors, nil
+}
+
+// GetTopEvictionPods selects host-wide victims for the highest-precedence
+// active pressure action (actionEviction > actionReclaimedEviction), enforcing
+// cooldown, generation fencing, and fresh detection. When useWholePodRanking is
+// true, it ranks across whole-Pod metrics and validates/rechecks Pod-to-cgroup
+// mappings; otherwise it falls back to NUMA-local candidate selection.
 func (s *SystemPressureEvictionPlugin) GetTopEvictionPods(ctx context.Context, request *pluginapi.GetTopEvictionPodsRequest) (*pluginapi.GetTopEvictionPodsResponse, error) {
 	if request == nil {
 		return nil, fmt.Errorf("GetTopEvictionPods got nil request")
@@ -669,50 +820,11 @@ func (s *SystemPressureEvictionPlugin) GetTopEvictionPods(ctx context.Context, r
 		}
 	}()
 
-	targetPods := make([]*v1.Pod, 0, len(request.ActivePods))
-	podToEvictMap := make(map[string]*v1.Pod)
-
-	targetNumaID := nonExistNumaID
-	candidates := request.ActivePods
-	mappingTargets := make(map[string]metrictypes.PodMetricTarget)
 	mappingStartedAt := time.Now()
-	var mappingErrors mappingErrorSummary
-	if s.useWholePodRanking {
-		// An unavailable whole-Pod mapping must not become a preferred victim
-		// through the historical missing-metric comparator. Ordinary Pods and
-		// valid mappings with resource-sampling failures keep that behavior.
-		candidates = make([]*v1.Pod, 0, len(request.ActivePods))
-		for _, p := range request.ActivePods {
-			if ctx != nil && ctx.Err() != nil {
-				selectionResult = "canceled"
-				return nil, ctx.Err()
-			}
-			target, handled, err := s.metaServer.ResolvePodMetricTarget(ctx, p)
-			if handled && (err != nil || target.Pod == nil || target.CgroupPath == "") {
-				if err == nil {
-					err = fmt.Errorf("whole-Pod mapping is incomplete")
-				}
-				mappingErrors.add(string(p.UID), err)
-				continue
-			}
-			if handled {
-				mappingTargets[string(p.UID)] = target
-			}
-			candidates = append(candidates, p)
-		}
-	} else {
-		var minFree uint64 = ^uint64(0)
-		zoneinfo := machine.GetNormalZoneInfo(s.zoneInfoFile)
-		for _, numaID := range s.metaServer.CPUDetails.NUMANodes().ToSliceNoSortInt() {
-			if numaID < len(zoneinfo) && zoneinfo[numaID].Node == int64(numaID) {
-				if free := zoneinfo[numaID].Free; free < minFree {
-					minFree, targetNumaID = free, numaID
-				}
-			}
-		}
-		if targetNumaID != nonExistNumaID {
-			candidates = s.evictionHelper.getCandidates(request.ActivePods, targetNumaID, dynamicConfig.NumaVictimMinimumUtilizationThreshold)
-		}
+	candidates, targetNumaID, mappingTargets, mappingErrors, err := s.filterEvictionCandidates(ctx, request.ActivePods, dynamicConfig)
+	if err != nil {
+		selectionResult = "canceled"
+		return nil, err
 	}
 	if err := mappingErrors.err(); err != nil {
 		general.Warningf("skip system eviction candidates with unavailable mappings: %v", err)
@@ -722,7 +834,9 @@ func (s *SystemPressureEvictionPlugin) GetTopEvictionPods(ctx context.Context, r
 		selectionResult = "canceled"
 		return nil, ctx.Err()
 	}
+
 	general.Infof("GetTopEvictionPods condition, wholePodRanking=%v, numa=%d, action=%d", s.useWholePodRanking, targetNumaID, action)
+	podToEvictMap := make(map[string]*v1.Pod)
 	rankingStartedAt := time.Now()
 	s.evictionHelper.selectTopNPodsToEvictByMetrics(candidates, request.TopN, targetNumaID, action,
 		dynamicConfig.SystemEvictionRankingMetrics, podToEvictMap)
@@ -732,24 +846,10 @@ func (s *SystemPressureEvictionPlugin) GetTopEvictionPods(ctx context.Context, r
 		return nil, ctx.Err()
 	}
 
-	var recheckErrors mappingErrorSummary
-	for uid := range podToEvictMap {
-		if ctx != nil && ctx.Err() != nil {
-			selectionResult = "canceled"
-			return nil, ctx.Err()
-		}
-		p := podToEvictMap[uid]
-		if s.useWholePodRanking {
-			// A bounded ranking round does not authorize an obsolete incarnation.
-			target, handled, err := s.metaServer.ResolvePodMetricTarget(ctx, p)
-			initial := mappingTargets[uid]
-			if (initial.Pod != nil && !handled) || (handled && (err != nil || !initial.SameMapping(target) || target.Pod == nil || target.CgroupPath == "" ||
-				target.Pod.DeletionTimestamp != nil || target.Pod.Status.Phase == v1.PodFailed || target.Pod.Status.Phase == v1.PodSucceeded)) {
-				recheckErrors.add(uid, fmt.Errorf("selected whole-Pod mapping changed or became terminal: %v", err))
-				continue
-			}
-		}
-		targetPods = append(targetPods, p)
+	targetPods, recheckErrors, err := s.recheckEvictionTargets(ctx, podToEvictMap, mappingTargets)
+	if err != nil {
+		selectionResult = "canceled"
+		return nil, err
 	}
 	if err := recheckErrors.err(); err != nil {
 		general.Warningf("discard system eviction targets after mapping recheck: %v", err)
@@ -770,16 +870,7 @@ func (s *SystemPressureEvictionPlugin) GetTopEvictionPods(ctx context.Context, r
 	resp := &pluginapi.GetTopEvictionPodsResponse{
 		TargetPods: targetPods,
 	}
-
-	gracePeriod := evictionconfig.DefaultGracePeriod
-	switch action {
-	case actionReclaimedEviction:
-		gracePeriod = dynamicConfig.MemoryPressureEvictionConfiguration.ReclaimedGracePeriod
-	case actionEviction:
-		gracePeriod = dynamicConfig.MemoryPressureEvictionConfiguration.GracePeriod
-	}
-
-	if gracePeriod > 0 {
+	if gracePeriod := evictionGracePeriod(dynamicConfig, action); gracePeriod > 0 {
 		resp.DeletionOptions = &pluginapi.DeletionOptions{
 			GracePeriodSeconds: gracePeriod,
 		}
@@ -836,7 +927,8 @@ func (s *SystemPressureEvictionPlugin) formatSystemPressureDecision(now time.Tim
 			d.result.fullEviction, d.result.reclaimedEviction, d.forecast.hit, d.detail.err))
 	}
 	return fmt.Sprintf("system pressure decision generation=%d evictionTriggered=%t reclaimedEvictionTriggered=%t observedFull=%t fullPolicy=%q fullReasons=%v reclaimedPolicy=%q reclaimedReasons=%v sources=[%s]",
-		s.detectionGeneration, s.evictionTriggered, s.reclaimedEvictionTriggered, s.observedFullMet(),
+		s.detectionGeneration, s.evictionTriggered,
+		s.reclaimedEvictionTriggered, s.observedFullMet(),
 		s.evictionPolicy.source, s.evictionPolicy.matchingBranchTags(s.fullSignalMet),
 		s.reclaimedPolicy.source, s.reclaimedPolicy.matchingBranchTags(s.reclaimedSignalMet),
 		strings.Join(entries, " "))

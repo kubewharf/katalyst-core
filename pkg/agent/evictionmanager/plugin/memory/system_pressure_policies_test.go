@@ -74,6 +74,7 @@ func testSystemPressurePoliciesReclaimedExpression(t *testing.T) {
 		} {
 			t.Run(tt.name, func(t *testing.T) {
 				p, _, _ := newSystemDecisionTest(t)
+				h := newPSITestHarness(p)
 				p.memPressureDuration = 0
 				conf := p.dynamicConfig.GetDynamicConfiguration()
 				conf.SystemEvictionPolicy = exprPtr(tt.full)
@@ -82,19 +83,25 @@ func testSystemPressurePoliciesReclaimedExpression(t *testing.T) {
 				if tt.watermark {
 					setWatermarkTestSample(p, 0, 100, 0)
 				}
-				reads := 0
-				p.readPSI = func(string, common.PressureType) (*common.MemoryPressure, error) {
-					reads++
-					value := uint64(0)
+				h.rootHook = func(path string, dtSec float64) (cgroupMemorySnapshot, error) {
+					snap := h.rootCounters[path]
 					if tt.psi {
-						value = 20
+						snap.psi.someTotalUS += uint64(0.20 * dtSec * 1e6)
 					}
-					return &common.MemoryPressure{Avg10: value}, nil
+					snap.usage.maxBytes, snap.usage.highBytes, snap.usage.effectiveLimit = math.MaxUint64, math.MaxUint64, math.MaxUint64
+					h.rootCounters[path] = snap
+					return snap, nil
 				}
+				// Prime root & leaf baselines so the measured cycle checks exact single-round reads.
+				p.detectSystemPressures(context.Background())
+				h.advance()
+				p.detectSystemPressures(context.Background())
+				h.advance()
+				h.rootReads, h.leafReads = 0, 0
 				p.detectSystemPressures(context.Background())
 				require.Equal(t, tt.wantFull, p.evictionTriggered)
 				require.Equal(t, tt.wantReclaimed, p.reclaimedEvictionTriggered)
-				require.Equal(t, tt.reads, reads)
+				require.Equal(t, tt.reads, h.rootReads+h.leafReads)
 			})
 		}
 	})
@@ -280,6 +287,7 @@ func testSystemPressurePoliciesSamplingHealth(t *testing.T) {
 		for _, kind := range []string{"disabled", "unreferenced watermark", "partial PSI"} {
 			t.Run(kind, func(t *testing.T) {
 				p, root, _ := newSystemDecisionTest(t)
+				h := newPSITestHarness(p)
 				p.memPressureDuration = 0
 				conf := p.dynamicConfig.GetDynamicConfiguration()
 				conf.SystemEvictionPolicy = exprPtr("workload-mem-psi")
@@ -293,21 +301,27 @@ func testSystemPressurePoliciesSamplingHealth(t *testing.T) {
 				if kind == "partial PSI" {
 					p.workloadPaths = append(p.workloadPaths, badRoot)
 				}
-				reads := 0
-				p.readPSI = func(path string, _ common.PressureType) (*common.MemoryPressure, error) {
-					reads++
+				h.rootHook = func(path string, dtSec float64) (cgroupMemorySnapshot, error) {
 					if path == badRoot || kind == "disabled" {
-						return nil, os.ErrNotExist
+						return cgroupMemorySnapshot{}, os.ErrNotExist
 					}
-					return &common.MemoryPressure{Avg10: 20}, nil
+					snap := h.rootCounters[path]
+					snap.psi.someTotalUS += uint64(0.20 * dtSec * 1e6)
+					snap.usage.maxBytes, snap.usage.highBytes, snap.usage.effectiveLimit = math.MaxUint64, math.MaxUint64, math.MaxUint64
+					h.rootCounters[path] = snap
+					return snap, nil
 				}
+				p.detectSystemPressures(context.Background())
+				h.advance()
+				p.detectSystemPressures(context.Background())
+				h.advance()
 				p.detectSystemPressures(context.Background())
 				require.Equal(t, kind != "disabled", p.evictionTriggered)
 				require.Equal(t, kind != "disabled", p.reclaimedEvictionTriggered)
 				ready := general.GetRegisterReadinessCheckResult()[general.HealthzCheckName(EvictionPluginNameSystemMemoryPressure)].Ready
 				require.Equal(t, kind != "partial PSI", ready)
 				if kind == "disabled" {
-					require.Zero(t, reads)
+					require.Zero(t, h.rootReads+h.leafReads)
 				}
 			})
 		}
@@ -328,15 +342,20 @@ func testSystemPressurePoliciesReclaimedPublicationDuringSampling(t *testing.T) 
 		mockey.Mock(common.CheckCgroup2UnifiedMode).Return(true).Build()
 		mockey.Mock(common.GetAbsCgroupPath).To(func(_, path string) string { return path }).Build()
 		p, _, _ := newSystemDecisionTest(t)
+		h := newPSITestHarness(p)
 		p.memPressureDuration = 0
 		conf := p.dynamicConfig.GetDynamicConfiguration()
 		conf.SystemEvictionPolicy = exprPtr("disabled")
 		conf.SystemReclaimedEvictionPolicy = exprPtr("workload-mem-psi")
 		next := syntax.DeepCopy(conf).(*dynamic.Configuration)
 		next.SystemReclaimedEvictionPolicy = exprPtr("disabled")
-		p.readPSI = func(string, common.PressureType) (*common.MemoryPressure, error) {
+		h.rootHook = func(path string, dtSec float64) (cgroupMemorySnapshot, error) {
 			p.dynamicConfig.SetDynamicConfiguration(next)
-			return &common.MemoryPressure{Avg10: 20}, nil
+			snap := h.rootCounters[path]
+			snap.psi.someTotalUS += uint64(0.20 * dtSec * 1e6)
+			snap.usage.maxBytes, snap.usage.highBytes, snap.usage.effectiveLimit = math.MaxUint64, math.MaxUint64, math.MaxUint64
+			h.rootCounters[path] = snap
+			return snap, nil
 		}
 		p.detectSystemPressures(context.Background())
 		require.False(t, p.evictionTriggered)
@@ -348,20 +367,25 @@ func testSystemPressurePoliciesReclaimedPublicationDuringSampling(t *testing.T) 
 
 func TestSystemPressurePoliciesPSIStages(t *testing.T) {
 	t.Parallel()
-	p, _, root := newPSITest(t)
+	p, _, root, h := newPSITestWithHarness(t)
+	cfg := p.effectiveWorkloadPSIConfig()
 	p.workloadPSIStates = map[string]workloadPSIState{}
 	info, err := os.Stat(root)
 	require.NoError(t, err)
-	start := time.Now()
+	group := psiGroup(root)
+	g := gatedRootContext{info: info, domain: workloadDomainHost}
+	seedLeafBaseline(p, root, info, h, group)
+	start := h.now
 	for _, tt := range []struct {
 		elapsed time.Duration
 		want    systemPressureResult
 	}{
-		{want: systemPressureResult{}},
+		{elapsed: 10 * time.Second, want: systemPressureResult{}},
 		{elapsed: 15 * time.Second, want: systemPressureResult{reclaimedEviction: true}},
 		{elapsed: 45 * time.Second, want: systemPressureResult{fullEviction: true, reclaimedEviction: true}},
 	} {
-		result, err := p.evaluateWorkloadPSI(context.Background(), root, info, psiGroup(root), start.Add(tt.elapsed))
+		h.now = start.Add(tt.elapsed)
+		result, err := p.evaluateWorkloadPSI(context.Background(), root, g, group, h.now, cfg)
 		require.NoError(t, err)
 		require.Equal(t, tt.want, result)
 	}
@@ -425,14 +449,15 @@ func testSystemPressurePoliciesUnavailablePSI(t *testing.T) {
 			{expr: "workload-mem-psi || system-watermark", want: true},
 		} {
 			p, _, _ := newSystemDecisionTest(t)
+			h := newPSITestHarness(p)
 			conf := p.dynamicConfig.GetDynamicConfiguration()
 			conf.SystemEvictionPolicy = exprPtr("disabled")
 			conf.SystemReclaimedEvictionPolicy = exprPtr(tt.expr)
 			conf.SystemFreeMemoryThresholdMinimum = 10
 			setWatermarkTestSample(p, 0, 100, 0)
-			p.readPSI = func(string, common.PressureType) (*common.MemoryPressure, error) {
+			h.rootHook = func(string, float64) (cgroupMemorySnapshot, error) {
 				t.Fatal("unsupported PSI must not be read")
-				return nil, nil
+				return cgroupMemorySnapshot{}, nil
 			}
 			p.detectSystemPressures(context.Background())
 			require.False(t, p.evictionTriggered)
@@ -492,9 +517,15 @@ func testSystemPressurePoliciesReclaimedCorrection(t *testing.T) {
 		mockey.Mock(common.CheckCgroup2UnifiedMode).Return(true).Build()
 		mockey.Mock(common.GetAbsCgroupPath).To(func(_, path string) string { return path }).Build()
 		p, root, _ := newSystemDecisionTest(t)
+		h := newPSITestHarness(p)
 		p.memPressureDuration = 0
 		conf := p.dynamicConfig.GetDynamicConfiguration()
 		conf.SystemReclaimedEvictionPolicy = exprPtr("workload-mem-psi &&")
+		// Prime root & leaf baselines.
+		p.detectSystemPressures(context.Background())
+		h.advance()
+		p.detectSystemPressures(context.Background())
+		h.advance()
 		p.detectSystemPressures(context.Background())
 		require.True(t, p.evictionTriggered)
 		require.False(t, p.reclaimedEvictionTriggered)
@@ -506,6 +537,7 @@ func testSystemPressurePoliciesReclaimedCorrection(t *testing.T) {
 		next := syntax.DeepCopy(conf).(*dynamic.Configuration)
 		next.SystemReclaimedEvictionPolicy = exprPtr("workload-mem-psi")
 		p.dynamicConfig.SetDynamicConfiguration(next)
+		h.advance()
 		p.detectSystemPressures(context.Background())
 		require.NoError(t, p.reclaimedPolicy.err)
 		require.True(t, p.evictionTriggered)

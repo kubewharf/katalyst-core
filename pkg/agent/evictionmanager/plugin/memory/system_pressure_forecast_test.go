@@ -263,8 +263,12 @@ func TestHostMemoryPSIIsAnIndependentFullSignal(t *testing.T) {
 	end := time.Now()
 	for i := 0; i < 3; i++ {
 		sample := hostMemoryStallSample{
-			at:          end.Add(time.Duration(i-2) * 5 * time.Second),
-			fullTotalUS: uint64(i * 100000), freeBytes: 19 * testGiB, totalBytes: 1500 * testGiB,
+			at:           end.Add(time.Duration(i-2) * 5 * time.Second),
+			fullTotalUS:  uint64(i * 100000),
+			freeBytes:    19 * testGiB,
+			availBytes:   32 * testGiB,
+			totalBytes:   1500 * testGiB,
+			pgscanDirect: uint64(i * 50),
 		}
 		p.readHostMemoryStall = func() hostMemoryStallSample { return sample }
 		p.detectSystemPressures(ctx)

@@ -32,8 +32,20 @@ func readSystemHostMemoryStall() hostMemoryStallSample {
 		return hostMemoryStallSample{}
 	}
 	mem, err := procfsm.GetMemInfo()
-	if err != nil || mem.MemFree == nil || mem.MemTotal == nil || *mem.MemTotal > math.MaxUint64/1024 || *mem.MemFree > *mem.MemTotal {
+	if err != nil || mem.MemFree == nil || mem.MemAvailable == nil || mem.MemTotal == nil ||
+		*mem.MemTotal > math.MaxUint64/1024 || *mem.MemFree > *mem.MemTotal || *mem.MemAvailable > *mem.MemTotal {
 		return hostMemoryStallSample{}
 	}
-	return hostMemoryStallSample{at: started, fullTotalUS: psi.Full.Total, freeBytes: *mem.MemFree * 1024, totalBytes: *mem.MemTotal * 1024}
+	reclaim, err := procfsm.GetMemoryReclaimCounters()
+	if err != nil {
+		return hostMemoryStallSample{}
+	}
+	return hostMemoryStallSample{
+		at:           started,
+		fullTotalUS:  psi.Full.Total,
+		freeBytes:    *mem.MemFree * 1024,
+		availBytes:   *mem.MemAvailable * 1024,
+		totalBytes:   *mem.MemTotal * 1024,
+		pgscanDirect: reclaim.PgscanDirect,
+	}
 }

@@ -33,7 +33,7 @@ func TestSystemPressureDetectorOwnsPreparationAndPublication(t *testing.T) {
 	conf.EnableSystemLevelEviction = true
 	conf.SystemEvictionPolicy = exprPtr("system-watermark")
 	conf.SystemReclaimedEvictionPolicy = exprPtr("disabled")
-	p := &SystemPressureEvictionPlugin{emitter: &branchMetrics{}, dynamicConfig: dynamic.NewDynamicAgentConfiguration(), syncPeriod: time.Minute}
+	p := &SystemPressureEvictionPlugin{systemPressureEnv: systemPressureEnv{emitter: &branchMetrics{}, dynamicConfig: dynamic.NewDynamicAgentConfiguration(), syncPeriod: time.Minute}}
 	p.dynamicConfig.SetDynamicConfiguration(conf)
 	prepared, sampled, published, inactive := 0, 0, 0, 0
 	p.detectors = []systemPressureDetector{{
@@ -92,7 +92,7 @@ func TestSystemPressurePublishesBeforeSlowSource(t *testing.T) {
 	conf.EnableSystemLevelEviction = true
 	conf.SystemEvictionPolicy = exprPtr("system-watermark || workload-mem-psi")
 	conf.SystemReclaimedEvictionPolicy = exprPtr("disabled")
-	p := &SystemPressureEvictionPlugin{emitter: &branchMetrics{}, dynamicConfig: dynamic.NewDynamicAgentConfiguration(), syncPeriod: time.Minute}
+	p := &SystemPressureEvictionPlugin{systemPressureEnv: systemPressureEnv{emitter: &branchMetrics{}, dynamicConfig: dynamic.NewDynamicAgentConfiguration(), syncPeriod: time.Minute}}
 	p.dynamicConfig.SetDynamicConfiguration(conf)
 	entered, release, finished := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	p.detectors = []systemPressureDetector{
@@ -137,7 +137,7 @@ func TestSystemPressureSlowSourceHasBoundedSampling(t *testing.T) {
 	conf.EnableSystemLevelEviction = true
 	conf.SystemEvictionPolicy = exprPtr("system-watermark || workload-mem-psi")
 	conf.SystemReclaimedEvictionPolicy = exprPtr("disabled")
-	p := &SystemPressureEvictionPlugin{emitter: &branchMetrics{}, dynamicConfig: dynamic.NewDynamicAgentConfiguration(), syncPeriod: 50 * time.Millisecond}
+	p := &SystemPressureEvictionPlugin{systemPressureEnv: systemPressureEnv{emitter: &branchMetrics{}, dynamicConfig: dynamic.NewDynamicAgentConfiguration(), syncPeriod: 50 * time.Millisecond}}
 	p.dynamicConfig.SetDynamicConfiguration(conf)
 	key := struct{}{}
 	ctx := context.WithValue(context.Background(), key, "owner")
@@ -206,7 +206,7 @@ func TestSystemPressureRejectsOldSamplingConfiguration(t *testing.T) {
 	conf.EnableSystemLevelEviction = true
 	conf.SystemEvictionPolicy = exprPtr("system-watermark")
 	conf.SystemReclaimedEvictionPolicy = exprPtr("disabled")
-	p := &SystemPressureEvictionPlugin{emitter: &branchMetrics{}, dynamicConfig: dynamic.NewDynamicAgentConfiguration(), syncPeriod: time.Minute}
+	p := &SystemPressureEvictionPlugin{systemPressureEnv: systemPressureEnv{emitter: &branchMetrics{}, dynamicConfig: dynamic.NewDynamicAgentConfiguration(), syncPeriod: time.Minute}}
 	p.dynamicConfig.SetDynamicConfiguration(conf)
 	entered, release, finished := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	p.detectors = []systemPressureDetector{{source: "system-watermark", sample: func(context.Context, *SystemPressureEvictionPlugin, *dynamic.Configuration) (systemPressureResult, error) {

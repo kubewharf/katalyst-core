@@ -62,6 +62,11 @@ var (
 	errKubeletMemoryConfig = errors.New("kubelet memory configuration unavailable")
 )
 
+// kubeletSampleFutureSkewTolerance tolerates small wall-clock skew between
+// kubelet's /stats/summary timestamp and the agent's local clock while still
+// rejecting implausibly far-future timestamps.
+const kubeletSampleFutureSkewTolerance = 2 * time.Second
+
 type kubeletMemoryObservation struct {
 	NodeStartTime, KubeletStartTime, PodCgroupStartTime, SampleTime time.Time
 	Available, Capacity, Reserve, Threshold                         int64
@@ -151,6 +156,12 @@ func kubeletSystemReservedMemory(snapshot *kubeletmetric.MemoryPressureSnapshot,
 }
 
 func (s *SystemPressureEvictionPlugin) kubeletMemoryObservation(conf *dynamic.Configuration, now time.Time) (*kubeletMemoryObservation, error) {
+	raw := s.metaServer.MetricsFetcher.GetByStringIndex(kubeletmetric.MemoryPressureSnapshotKey)
+	snapshot, _ := raw.(*kubeletmetric.MemoryPressureSnapshot)
+	return s.kubeletMemoryObservationFromSnapshot(snapshot, conf, now)
+}
+
+func (s *SystemPressureEvictionPlugin) kubeletMemoryObservationFromSnapshot(snapshot *kubeletmetric.MemoryPressureSnapshot, conf *dynamic.Configuration, now time.Time) (*kubeletMemoryObservation, error) {
 	var override *evictionapi.ThresholdValue
 	if conf.SystemKubeletMemoryHardThresholdOverride != nil {
 		value, ignored, err := evictionconfig.ParseKubeletMemoryHardThreshold(*conf.SystemKubeletMemoryHardThresholdOverride)
@@ -167,9 +178,7 @@ func (s *SystemPressureEvictionPlugin) kubeletMemoryObservation(conf *dynamic.Co
 		}
 		targetReserve = &value
 	}
-	raw := s.metaServer.MetricsFetcher.GetByStringIndex(kubeletmetric.MemoryPressureSnapshotKey)
-	snapshot, ok := raw.(*kubeletmetric.MemoryPressureSnapshot)
-	if !ok || snapshot == nil {
+	if snapshot == nil {
 		return nil, fmt.Errorf("kubelet memory snapshot unavailable")
 	}
 	maxAge := s.kubeletMemorySampleMaxAge
@@ -179,13 +188,18 @@ func (s *SystemPressureEvictionPlugin) kubeletMemoryObservation(conf *dynamic.Co
 	}
 	if snapshot.NodeStartTime.IsZero() || snapshot.NodeStartTime.After(snapshot.SampleTime) ||
 		snapshot.KubeletStartTime.After(snapshot.SampleTime) || snapshot.PodCgroupStartTime.After(snapshot.SampleTime) ||
-		snapshot.SampleTime.IsZero() || snapshot.SampleTime.Unix() == 0 || snapshot.SampleTime.After(now) ||
+		snapshot.SampleTime.IsZero() || snapshot.SampleTime.Unix() == 0 ||
+		snapshot.SampleTime.After(now.Add(kubeletSampleFutureSkewTolerance)) ||
 		snapshot.AvailableBytes < 0 || snapshot.CapacityBytes <= 0 || snapshot.AvailableBytes > snapshot.CapacityBytes {
 		return nil, fmt.Errorf("invalid kubelet Pod-domain sample: available=%d capacity=%d nodeCapacity=%d sampleTime=%s",
 			snapshot.AvailableBytes, snapshot.CapacityBytes, snapshot.NodeCapacityBytes, snapshot.SampleTime)
 	}
-	if now.Sub(snapshot.SampleTime) > maxAge {
-		return nil, fmt.Errorf("%w: age=%s maxAge=%s sampleTime=%s", errKubeletMemoryStale, now.Sub(snapshot.SampleTime), maxAge, snapshot.SampleTime)
+	age := now.Sub(snapshot.SampleTime)
+	if age < 0 {
+		age = 0
+	}
+	if age > maxAge {
+		return nil, fmt.Errorf("%w: age=%s maxAge=%s sampleTime=%s", errKubeletMemoryStale, age, maxAge, snapshot.SampleTime)
 	}
 	if targetReserve != nil || override == nil {
 		if s.kubeletConfigError != nil {
@@ -278,17 +292,23 @@ func (s *SystemPressureEvictionPlugin) kubeletMemoryDecisionIsFresh(conf *dynami
 }
 
 func (s *SystemPressureEvictionPlugin) detectKubeletMemoryPressure(conf *dynamic.Configuration) (systemPressureResult, error) {
-	now := time.Now()
+	// Fetch the snapshot once and capture now afterwards so a concurrent update
+	// cannot produce a mismatched snapshot or a false future-timestamp error.
 	snapshot, _ := s.metaServer.MetricsFetcher.GetByStringIndex(kubeletmetric.MemoryPressureSnapshotKey).(*kubeletmetric.MemoryPressureSnapshot)
+	now := time.Now()
 	if snapshot != nil {
 		s.currentSourceDetail.raw = fmt.Sprintf("snapshot_available=%d snapshot_capacity=%d node_capacity=%d",
 			snapshot.AvailableBytes, snapshot.CapacityBytes, snapshot.NodeCapacityBytes)
-		if !snapshot.SampleTime.IsZero() && !snapshot.SampleTime.After(now) {
+		if !snapshot.SampleTime.IsZero() && !snapshot.SampleTime.After(now.Add(kubeletSampleFutureSkewTolerance)) {
+			age := now.Sub(snapshot.SampleTime)
+			if age < 0 {
+				age = 0
+			}
 			s.currentSourceDetail.sampleTime = snapshot.SampleTime
-			_ = s.emitter.StoreFloat64(metricsNameSystemKubeletMemorySampleAge, now.Sub(snapshot.SampleTime).Seconds(), metrics.MetricTypeNameRaw)
+			_ = s.emitter.StoreFloat64(metricsNameSystemKubeletMemorySampleAge, age.Seconds(), metrics.MetricTypeNameRaw)
 		}
 	}
-	obs, err := s.kubeletMemoryObservation(conf, now)
+	obs, err := s.kubeletMemoryObservationFromSnapshot(snapshot, conf, now)
 	var configError int64
 	if errors.Is(err, errKubeletMemoryConfig) {
 		configError = 1

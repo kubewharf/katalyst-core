@@ -18,6 +18,7 @@ package memory
 
 import (
 	"context"
+	"math"
 	"os"
 	"testing"
 	"time"
@@ -51,7 +52,7 @@ func TestSystemPSISamplingPropagatesContext(t *testing.T) {
 	mockey.PatchConvey("PSI must use the sampling owner's bounded context", t, func() {
 		mockey.Mock(common.CheckCgroup2UnifiedMode).Return(true).Build()
 		for _, cancelDuringRead := range []bool{false, true} {
-			p, _, root := newPSITest(t)
+			p, _, root, h := newPSITestWithHarness(t)
 			conf := p.dynamicConfig.GetDynamicConfiguration()
 			conf.EnableSystemLevelEviction = true
 			conf.SystemEvictionPolicy = exprPtr("workload-mem-psi")
@@ -60,13 +61,20 @@ func TestSystemPSISamplingPropagatesContext(t *testing.T) {
 			p.metaServer.PodFetcher = f
 			key := struct{}{}
 			ctx, cancel := context.WithCancel(context.WithValue(context.Background(), key, "sampling-round"))
-			p.readPSI = func(string, common.PressureType) (*common.MemoryPressure, error) {
+			p.statCgroup = func(string) (os.FileInfo, error) { return os.Stat(root) }
+			// Prime root baseline on cycle 1 so cycle 2 opens the gate and calls PodFetcher.
+			p.detectSystemPressures(context.Background())
+			h.advance()
+			h.rootHook = func(path string, dtSec float64) (cgroupMemorySnapshot, error) {
 				if cancelDuringRead {
 					cancel()
 				}
-				return &common.MemoryPressure{Avg10: 20}, nil
+				snap := h.rootCounters[path]
+				snap.psi.someTotalUS += uint64(0.20 * dtSec * 1e6)
+				snap.usage.maxBytes, snap.usage.highBytes, snap.usage.effectiveLimit = math.MaxUint64, math.MaxUint64, math.MaxUint64
+				h.rootCounters[path] = snap
+				return snap, nil
 			}
-			p.statCgroup = func(string) (os.FileInfo, error) { return os.Stat(root) }
 			p.detectSystemPressures(ctx)
 			if cancelDuringRead {
 				// Cancellation stops before the next expensive inventory stage.

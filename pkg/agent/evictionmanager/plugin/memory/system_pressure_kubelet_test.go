@@ -59,7 +59,16 @@ func kubeletTestPlugin() (*SystemPressureEvictionPlugin, *metric.FakeMetricsFetc
 	dc := dynamic.NewDynamicAgentConfiguration()
 	dc.SetDynamicConfiguration(conf)
 	config := &native.KubeletConfiguration{SystemReserved: map[string]string{"memory": "10"}, EvictionHard: map[string]string{"memory.available": "5"}}
-	return &SystemPressureEvictionPlugin{emitter: metrics.DummyMetrics{}, metaServer: &metaserver.MetaServer{MetaAgent: &agent.MetaAgent{MetricsFetcher: mf, KubeletConfigFetcher: kubeletconfig.NewFakeKubeletConfigFetcher(*config)}}, kubeletConfig: config, dynamicConfig: dc, syncPeriod: 10 * time.Second, detectors: systemPressureDetectors()}, mf
+	return &SystemPressureEvictionPlugin{
+		systemPressureEnv: systemPressureEnv{
+			emitter:       metrics.DummyMetrics{},
+			metaServer:    &metaserver.MetaServer{MetaAgent: &agent.MetaAgent{MetricsFetcher: mf, KubeletConfigFetcher: kubeletconfig.NewFakeKubeletConfigFetcher(*config)}},
+			dynamicConfig: dc,
+			syncPeriod:    10 * time.Second,
+		},
+		systemPressureSampleState: systemPressureSampleState{kubeletConfig: config},
+		detectors:                 systemPressureDetectors(),
+	}, mf
 }
 
 func kubeletTestSnapshot() *kubeletmetric.MemoryPressureSnapshot {
@@ -751,4 +760,38 @@ func TestKubeletMemoryDefaultAndIndependentPolicies(t *testing.T) {
 	c.SystemEvictionPolicy = nil
 	c.SystemReclaimedEvictionPolicy = nil
 	require.NotContains(t, systemDetectionSources(c).UnsortedList(), "kubelet-allocatable-memory")
+}
+
+func TestKubeletMemoryFutureSkewToleranceAndSingleRead(t *testing.T) {
+	t.Parallel()
+	p, mf := kubeletTestPlugin()
+	conf := p.dynamicConfig.GetDynamicConfiguration()
+
+	// +1s and +2s future skew are tolerated with sample age clamped to 0.
+	baseNow := time.Now()
+	for _, skew := range []time.Duration{time.Second, kubeletSampleFutureSkewTolerance} {
+		snap := kubeletTestSnapshot()
+		snap.SampleTime = baseNow.Add(skew)
+		obs, err := p.kubeletMemoryObservationFromSnapshot(snap, conf, baseNow)
+		require.NoError(t, err, "skew=%s", skew)
+		require.NotNil(t, obs)
+	}
+
+	// Beyond tolerance (+3s) must still fail validation.
+	snap := kubeletTestSnapshot()
+	snap.SampleTime = baseNow.Add(kubeletSampleFutureSkewTolerance + time.Second)
+	obs, err := p.kubeletMemoryObservationFromSnapshot(snap, conf, baseNow)
+	require.Error(t, err)
+	require.Nil(t, obs)
+
+	// Single-read check: replacing the snapshot in fetcher after the first read
+	// cannot cause detectKubeletMemoryPressure to validate a different snapshot.
+	validSnap := kubeletTestSnapshot()
+	validSnap.SampleTime = time.Now().Add(500 * time.Millisecond)
+	mf.SetByStringIndex(kubeletmetric.MemoryPressureSnapshotKey, validSnap)
+	res, err := p.detectKubeletMemoryPressure(conf)
+	require.NoError(t, err)
+	require.True(t, res.fullEviction)
+	require.NotNil(t, p.kubeletDecision)
+	require.Equal(t, validSnap.SampleTime, p.kubeletDecision.SampleTime)
 }

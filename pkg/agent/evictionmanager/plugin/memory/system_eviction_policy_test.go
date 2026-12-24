@@ -18,6 +18,7 @@ package memory
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"sync"
@@ -99,7 +100,7 @@ func testInvalidSystemPolicyHotCorrection(t *testing.T) {
 	mockey.PatchConvey("invalid policy blocks full eviction while PSI reclaim stays active", t, func() {
 		mockey.Mock(common.CheckCgroup2UnifiedMode).Return(true).Build()
 		mockey.Mock(common.GetAbsCgroupPath).To(func(_, path string) string { return path }).Build()
-		p, f, root := newPSITest(t)
+		p, f, root, h := newPSITestWithHarness(t)
 		p.memPressureDuration = 0
 		for i := 0; i < 3; i++ {
 			pod := psiPod(string(rune('a' + i)))
@@ -110,12 +111,18 @@ func testInvalidSystemPolicyHotCorrection(t *testing.T) {
 		conf.EnableSystemLevelEviction = true
 		conf.SystemFreeMemoryThresholdMinimum = 0
 		p.dynamicConfig.SetDynamicConfiguration(conf)
+		// Prime root & leaf baselines.
+		p.detectSystemPressures(context.Background())
+		h.advance()
+		p.detectSystemPressures(context.Background())
+		h.advance()
 		p.detectSystemPressures(context.Background())
 		require.Equal(t, actionEviction, p.evictionAction())
 		require.NotEmpty(t, p.workloadPSIStates)
 		next := syntax.DeepCopy(conf).(*dynamic.Configuration)
 		next.SystemEvictionPolicy = exprPtr("workload-mem-psi &&")
 		p.dynamicConfig.SetDynamicConfiguration(next)
+		h.advance()
 		p.detectSystemPressures(context.Background())
 		require.Equal(t, actionReclaimedEviction, p.evictionAction())
 		require.NotEmpty(t, p.workloadPSIStates)
@@ -123,11 +130,13 @@ func testInvalidSystemPolicyHotCorrection(t *testing.T) {
 		corrected.SystemEvictionPolicy = exprPtr(evictionconfig.SystemEvictionTriggerWorkloadMemPSI)
 		p.memPressureDuration = 15
 		p.dynamicConfig.SetDynamicConfiguration(corrected)
+		h.advance()
 		p.detectSystemPressures(context.Background())
 		require.NoError(t, p.evictionPolicy.err)
 		require.Equal(t, actionNoop, p.evictionAction(), "changed PSI duration restarts continuous sampling")
 		require.NotEmpty(t, p.workloadPSIStates)
 		p.memPressureDuration = 0
+		h.advance()
 		p.detectSystemPressures(context.Background())
 		require.Equal(t, actionEviction, p.evictionAction())
 	})
@@ -152,10 +161,12 @@ func TestWorkloadPSIEmptySample(t *testing.T) {
 }
 
 func testWorkloadPSIEmptySample(t *testing.T) {
-	mockey.PatchConvey("an empty cgroup v2 PSI sample is an error", t, func() {
+	mockey.PatchConvey("an unreadable cgroup v2 PSI root is an error", t, func() {
 		mockey.Mock(common.CheckCgroup2UnifiedMode).Return(true).Build()
-		p, _, root := newPSITest(t)
-		p.readPSI = func(string, common.PressureType) (*common.MemoryPressure, error) { return nil, nil }
+		p, _, root, h := newPSITestWithHarness(t)
+		h.rootHook = func(string, float64) (cgroupMemorySnapshot, error) {
+			return cgroupMemorySnapshot{}, errors.New("root read failed")
+		}
 		action, err := p.detectWorkloadMemPSI(context.Background())
 		require.Error(t, err)
 		require.Equal(t, systemPressureResult{}, action)
@@ -261,7 +272,7 @@ func TestSystemPolicyCycleAndHotUpdate(t *testing.T) {
 func testSystemPolicyCycleAndHotUpdate(t *testing.T) {
 	mockey.PatchConvey("detectors feed policy independently", t, func() {
 		mockey.Mock(common.CheckCgroup2UnifiedMode).Return(true).Build()
-		p, f, root := newPSITest(t)
+		p, f, root, h := newPSITestWithHarness(t)
 		p.memPressureDuration = 0
 		for i := 0; i < 3; i++ {
 			pod := psiPod(string(rune('a' + i)))
@@ -271,6 +282,11 @@ func testSystemPolicyCycleAndHotUpdate(t *testing.T) {
 		setWatermarkTestSample(p, 100, 100, 0)
 		current := p.dynamicConfig.GetDynamicConfiguration()
 		current.SystemFreeMemoryThresholdMinimum = 0
+		// Prime root and leaf baselines.
+		p.detectSystemPressures(context.Background())
+		h.advance()
+		p.detectSystemPressures(context.Background())
+		h.advance()
 		p.detectSystemPressures(context.Background())
 		require.Equal(t, actionEviction, p.evictionAction())
 		resp, e := p.ThresholdMet(context.Background(), nil)
@@ -286,6 +302,7 @@ func testSystemPolicyCycleAndHotUpdate(t *testing.T) {
 		require.Equal(t, pluginapi.ThresholdMetType_NOT_MET, resp.MetType)
 		require.NotEmpty(t, p.workloadPSIStates)
 		p.readKswapdSteal = func() (uint64, time.Time, error) { return 0, time.Time{}, os.ErrNotExist }
+		h.advance()
 		p.detectSystemPressures(context.Background())
 		require.Equal(t, actionReclaimedEviction, p.evictionAction(), "unavailable AND source blocks escalation but PSI reclaimed stage survives")
 		require.True(t, p.kswapdStealPreviousCycleTime.IsZero())
@@ -294,6 +311,7 @@ func testSystemPolicyCycleAndHotUpdate(t *testing.T) {
 		next.SystemFreeMemoryThresholdMinimum = 200
 		p.dynamicConfig.SetDynamicConfiguration(next)
 		f.sourceErr = os.ErrNotExist
+		h.advance()
 		p.detectSystemPressures(context.Background())
 		require.Equal(t, actionReclaimedEviction, p.evictionAction())
 		// With both sources enabled, a PSI inventory failure must block AND
@@ -307,17 +325,21 @@ func testSystemPolicyCycleAndHotUpdate(t *testing.T) {
 		p.dynamicConfig.SetDynamicConfiguration(next)
 		start := time.Now().Add(-time.Second)
 		setKswapdTestSample(p, 0, start)
+		h.advance()
 		p.detectSystemPressures(context.Background())
 		second := time.Now()
 		setKswapdTestSample(p, 1000, second)
+		h.advance()
 		p.detectSystemPressures(context.Background())
 		require.Equal(t, actionNoop, p.evictionAction())
 		next = syntax.DeepCopy(next).(*dynamic.Configuration)
 		next.SystemEvictionPolicy = exprPtr("(" + psi + " && " + kswapd + ") || " + kswapd)
 		p.dynamicConfig.SetDynamicConfiguration(next)
+		h.advance()
 		p.detectSystemPressures(context.Background())
 		third := time.Now()
 		setKswapdTestSample(p, 2000, third)
+		h.advance()
 		p.detectSystemPressures(context.Background())
 		require.Equal(t, actionEviction, p.evictionAction())
 		// A disabled policy stops full eviction, not independent PSI reclaim.
@@ -326,6 +348,9 @@ func testSystemPolicyCycleAndHotUpdate(t *testing.T) {
 		next.SystemEvictionPolicy = exprPtr(evictionconfig.SystemEvictionPolicyDisabled)
 		p.dynamicConfig.SetDynamicConfiguration(next)
 		f.sourceErr = nil
+		h.advance()
+		p.detectSystemPressures(context.Background())
+		h.advance()
 		p.detectSystemPressures(context.Background())
 		require.Equal(t, actionReclaimedEviction, p.evictionAction())
 		require.NotEmpty(t, p.workloadPSIStates)
@@ -344,12 +369,12 @@ func TestSystemPolicyPublicationDuringSampling(t *testing.T) {
 func testSystemPolicyPublicationDuringSampling(t *testing.T) {
 	mockey.PatchConvey("old policy cannot publish a decision", t, func() {
 		mockey.Mock(common.CheckCgroup2UnifiedMode).Return(true).Build()
-		p, _, _ := newPSITest(t)
-		p.readPSI = func(string, common.PressureType) (*common.MemoryPressure, error) {
+		p, _, _, h := newPSITestWithHarness(t)
+		h.rootHook = func(string, float64) (cgroupMemorySnapshot, error) {
 			next := makeConf().GetDynamicConfiguration()
 			next.SystemEvictionPolicy = exprPtr(evictionconfig.SystemEvictionPolicyDisabled)
 			p.dynamicConfig.SetDynamicConfiguration(next)
-			return &common.MemoryPressure{}, nil
+			return cgroupMemorySnapshot{}, nil
 		}
 		p.detectSystemPressures(context.Background())
 		require.Equal(t, actionNoop, p.evictionAction())
@@ -403,16 +428,16 @@ func TestSystemPolicyUnavailableSourceAndKswapdCycle(t *testing.T) {
 func testSystemPolicyUnavailableSourceAndKswapdCycle(t *testing.T) {
 	mockey.PatchConvey("unsupported PSI does not weaken AND and kswapd executes when enabled", t, func() {
 		mockey.Mock(common.CheckCgroup2UnifiedMode).Return(false).Build()
-		p, _, _ := newPSITest(t)
+		p, _, _, h := newPSITestWithHarness(t)
 		psi, kswapd := evictionconfig.SystemEvictionTriggerWorkloadMemPSI, evictionconfig.SystemEvictionTriggerSystemKswapdSteal
 		conf := p.dynamicConfig.GetDynamicConfiguration()
 		conf.SystemEvictionPolicy = exprPtr(psi + " && " + kswapd)
 		conf.SystemKswapdRateThreshold = 10
 		conf.SystemKswapdRateExceedDurationThreshold = 0
 		conf.SystemFreeMemoryThresholdMinimum = 0
-		p.readPSI = func(string, common.PressureType) (*common.MemoryPressure, error) {
+		h.rootHook = func(string, float64) (cgroupMemorySnapshot, error) {
 			t.Fatal("unsupported PSI must not execute")
-			return nil, nil
+			return cgroupMemorySnapshot{}, nil
 		}
 		start := time.Now().Add(-10 * time.Second)
 		setWatermarkTestSample(p, 100, 100, 0)
