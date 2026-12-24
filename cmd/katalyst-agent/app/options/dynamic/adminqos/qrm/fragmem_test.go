@@ -100,6 +100,8 @@ func TestFragMemOptionsVMCompactionProactiveness(t *testing.T) {
 			fss := cliflag.NamedFlagSets{}
 			o.AddFlags(&fss)
 			require.Empty(t, fss.FlagSet("memory_resource_plugin").Lookup("qrm-memory-vm-compaction-proactiveness").DefValue)
+			require.Nil(t, fss.FlagSet("memory_resource_plugin").Lookup("qrm-memory-default-compaction-proactiveness"))
+			require.Nil(t, fss.FlagSet("memory_resource_plugin").Lookup("qrm-memory-enable-vm-compaction-proactiveness"))
 			require.NoError(t, fss.FlagSet("memory_resource_plugin").Parse(tc.args))
 
 			conf := dynamicqrm.NewFragMemConfiguration()
