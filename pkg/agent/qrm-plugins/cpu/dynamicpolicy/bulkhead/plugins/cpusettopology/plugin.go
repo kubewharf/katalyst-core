@@ -4322,7 +4322,7 @@ func (p *CPUSetTopologyPlugin) discoverBulkheadReclaimSiblings(ctx context.Conte
 		// (parentRel == ""): on cgroup v1, disabling root cpuset.sched_load_balance
 		// cannot split sched_domains while any unmanaged top-level cgroup (e.g.
 		// system, tiger, kubedaemonsets, k8s.io, containerd-shim, transient
-		// sniffers) still spans both primary and reclaim CPUs. BulkheadSystemRelPath
+		// cgroups) still spans both primary and reclaim CPUs. BulkheadSystemRelPath
 		// must also remain discoverable because system_service never calls
 		// ApplyCPUSet and relies on cpuset_topology to manage its cpuset and publish
 		// AppliedView.RelProofByRel.

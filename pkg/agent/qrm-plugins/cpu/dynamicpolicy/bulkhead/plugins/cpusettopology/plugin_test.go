@@ -2322,7 +2322,7 @@ func TestCPUSetTopologyPluginDiscoverSiblingsAtCgroupRoot(t *testing.T) {
 
 	cg := &fakeCgroupClient{
 		children: map[string][]string{
-			"": {"system", "tiger", "kubedaemonsets", "k8s.io", "bytecopy-sniffer-123", "kubepods", "custom-reclaim-root"},
+			"": {"system", "tiger", "kubedaemonsets", "k8s.io", "transient-job-123", "kubepods", "custom-reclaim-root"},
 		},
 	}
 	p := &CPUSetTopologyPlugin{
@@ -2340,7 +2340,7 @@ func TestCPUSetTopologyPluginDiscoverSiblingsAtCgroupRoot(t *testing.T) {
 	if err != nil {
 		t.Fatalf("discoverBulkheadReclaimSiblings: %v", err)
 	}
-	want := []string{"bytecopy-sniffer-123", "k8s.io", "kubedaemonsets", "system", "tiger"}
+	want := []string{"k8s.io", "kubedaemonsets", "system", "tiger", "transient-job-123"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("auto-discovered siblings = %#v, want %#v", got, want)
 	}
@@ -2362,7 +2362,7 @@ func TestCPUSetTopologyPluginTopLevelSiblingsV1SafetyAndDisjointSplit(t *testing
 		cg := &fakeCgroupClient{
 			existing: map[string]bool{
 				"kubepods": true, "sandboxes": true, "sandboxes/reclaimed-0": true,
-				"system": true, "tiger": true, "kubedaemonsets": true, "k8s.io": true, "bytecopy-sniffer-123": true,
+				"system": true, "tiger": true, "kubedaemonsets": true, "k8s.io": true, "transient-job-123": true,
 			},
 			cpus: map[string]machine.CPUSet{
 				"kubepods":              machine.NewCPUSet(0, 1, 2, 3),
@@ -2372,10 +2372,10 @@ func TestCPUSetTopologyPluginTopLevelSiblingsV1SafetyAndDisjointSplit(t *testing
 				"tiger":                 machine.NewCPUSet(0, 1, 2, 3),
 				"kubedaemonsets":        machine.NewCPUSet(0, 1, 2, 3),
 				"k8s.io":                machine.NewCPUSet(0, 1, 2, 3),
-				"bytecopy-sniffer-123":  machine.NewCPUSet(0, 1, 2, 3),
+				"transient-job-123":     machine.NewCPUSet(0, 1, 2, 3),
 			},
 			children: map[string][]string{
-				"":          {"system", "tiger", "kubedaemonsets", "k8s.io", "bytecopy-sniffer-123", "sandboxes", "kubepods"},
+				"":          {"system", "tiger", "kubedaemonsets", "k8s.io", "transient-job-123", "sandboxes", "kubepods"},
 				"sandboxes": {"reclaimed-0"},
 			},
 			requireExistingForApply: true,
@@ -2401,7 +2401,7 @@ func TestCPUSetTopologyPluginTopLevelSiblingsV1SafetyAndDisjointSplit(t *testing
 		return p, cg, topo
 	}
 
-	topLevelSiblings := []string{"system", "tiger", "kubedaemonsets", "k8s.io", "bytecopy-sniffer-123"}
+	topLevelSiblings := []string{"system", "tiger", "kubedaemonsets", "k8s.io", "transient-job-123"}
 
 	t.Run("normal split syncs all top-level siblings and publishes system proof", func(t *testing.T) {
 		t.Parallel()
@@ -2688,7 +2688,7 @@ func TestCPUSetTopologyPluginDiscoverSiblingsExcludesNestedPrimaryAncestors(t *t
 	}
 }
 
-// Transient auto-discovered siblings (e.g. bytecopy-sniffer-<pid>) that vanish
+// Transient auto-discovered siblings (e.g. transient-job-<pid>) that vanish
 // between ListChildren("") and snapshot must never be recreated by EnsureDir.
 // Instead, ENOENT triggers a stale replan and the next discovery pass omits the
 // vanished directory while configured siblings are still materialized.
@@ -2702,7 +2702,7 @@ func TestCPUSetTopologyPluginDoesNotRecreateVanishedDiscoveredSibling(t *testing
 			"kubepods": true, "sandboxes": true, "sandboxes/reclaimed-0": true,
 			"tiger": true,
 			// "system" is explicitly configured and missing initially.
-			// "bytecopy-sniffer-999" already vanished before snapshot.
+			// "transient-job-999" already vanished before snapshot.
 		},
 		cpus: map[string]machine.CPUSet{
 			"kubepods":              machine.NewCPUSet(0, 1, 2, 3),
@@ -2715,15 +2715,15 @@ func TestCPUSetTopologyPluginDoesNotRecreateVanishedDiscoveredSibling(t *testing
 			"sandboxes": {"reclaimed-0"},
 		},
 		statErrors: map[string]error{
-			"system":               os.ErrNotExist,
-			"bytecopy-sniffer-999": syscall.ENOENT,
+			"system":            os.ErrNotExist,
+			"transient-job-999": syscall.ENOENT,
 		},
 		requireExistingForApply: true,
 		listChildrenHook: func(_ context.Context, rel string) ([]string, error) {
 			if rel == "" {
 				listCalls++
 				if listCalls == 1 {
-					return []string{"kubepods", "sandboxes", "tiger", "bytecopy-sniffer-999"}, nil
+					return []string{"kubepods", "sandboxes", "tiger", "transient-job-999"}, nil
 				}
 			}
 			return append([]string(nil), cg.children[rel]...), nil
@@ -2772,8 +2772,8 @@ func TestCPUSetTopologyPluginDoesNotRecreateVanishedDiscoveredSibling(t *testing
 	if listCalls < 2 {
 		t.Fatalf("expected stale replan to re-discover root children, listCalls=%d", listCalls)
 	}
-	if cg.existing["bytecopy-sniffer-999"] {
-		t.Fatalf("vanished auto-discovered sibling bytecopy-sniffer-999 must not be recreated")
+	if cg.existing["transient-job-999"] {
+		t.Fatalf("vanished auto-discovered sibling transient-job-999 must not be recreated")
 	}
 	for _, rel := range cg.ensureDirCalls {
 		if rel != "system" {
@@ -2807,8 +2807,8 @@ func TestCPUSetTopologyPluginDisabledResetTopLevelDiscoveredSiblings(t *testing.
 	cg.existing["kubedaemonsets"] = true
 	cg.cpus["tiger"] = machine.NewCPUSet(2, 3)
 	cg.cpus["kubedaemonsets"] = machine.NewCPUSet(2, 3)
-	cg.statErrors = map[string]error{"bytecopy-sniffer-vanished": os.ErrNotExist}
-	cg.children[""] = append(cg.children[""], "tiger", "kubedaemonsets", "bytecopy-sniffer-vanished")
+	cg.statErrors = map[string]error{"transient-job-vanished": os.ErrNotExist}
+	cg.children[""] = append(cg.children[""], "tiger", "kubedaemonsets", "transient-job-vanished")
 
 	if err := p.CPUSetAdjustmentDisabledHandler(context.Background(), in); err != nil {
 		t.Fatalf("CPUSetAdjustmentDisabledHandler: %v", err)
@@ -2818,7 +2818,7 @@ func TestCPUSetTopologyPluginDisabledResetTopLevelDiscoveredSiblings(t *testing.
 			t.Fatalf("sibling %q cpuset after disabled reset = %q, want 0-3; writes=%#v", rel, got, cg.writes)
 		}
 	}
-	if cg.existing["bytecopy-sniffer-vanished"] {
+	if cg.existing["transient-job-vanished"] {
 		t.Fatalf("vanished sibling must not be recreated during disabled reset")
 	}
 	if len(cg.ensureDirCalls) != 0 {

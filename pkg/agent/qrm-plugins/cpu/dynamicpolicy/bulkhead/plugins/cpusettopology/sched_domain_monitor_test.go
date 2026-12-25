@@ -160,14 +160,14 @@ func TestPeriodicalHandlerEmitsMergedSchedDomainAndBridgeMetrics(t *testing.T) {
 	cg := &fakeCgroupClient{
 		version: cgroupclient.CgroupVersionV1,
 		children: map[string][]string{
-			"": {"kubepods", "sandboxes", "tiger", "bytecopy-sniffer-1", "disabled-slb", "vanished"},
+			"": {"kubepods", "sandboxes", "tiger", "transient-job-1", "disabled-slb", "vanished"},
 		},
 		cpus: map[string]machine.CPUSet{
-			"kubepods":           machine.NewCPUSet(2, 3),
-			"sandboxes":          machine.NewCPUSet(0, 1),
-			"tiger":              machine.NewCPUSet(0, 1, 2, 3),
-			"bytecopy-sniffer-1": machine.NewCPUSet(0, 1, 2, 3),
-			"disabled-slb":       machine.NewCPUSet(0, 1, 2, 3),
+			"kubepods":        machine.NewCPUSet(2, 3),
+			"sandboxes":       machine.NewCPUSet(0, 1),
+			"tiger":           machine.NewCPUSet(0, 1, 2, 3),
+			"transient-job-1": machine.NewCPUSet(0, 1, 2, 3),
+			"disabled-slb":    machine.NewCPUSet(0, 1, 2, 3),
 		},
 		schedLoadBalance: map[string]bool{
 			"disabled-slb": false,
