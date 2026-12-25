@@ -2079,26 +2079,48 @@ func (p *CPUSetTopologyPlugin) resetCPUSetTopology(
 	// protected leaf. No second GetPodList is issued here, so the build and the
 	// classification always observe the same pod generation.
 	p.classifyFreshPodsForReset(expectedRes.FreshPodsByUID, protectedLeaves, safeWiden)
-	// Union the protected-leaf ancestor closure into the fresh-pod safeWiden set,
-	// then drop any protected leaf itself (defense in depth).
+	// Union the protected-leaf ancestor closure into the fresh-pod safeWiden set.
 	for rel := range safeWidenRelsForReset(protectedLeaves) {
 		safeWiden[rel] = struct{}{}
 	}
-	for rel := range protectedLeaves {
-		delete(safeWiden, path.Clean(rel))
+	k8sClassifiedDirs := make(map[string]struct{}, len(safeWiden))
+	for rel := range safeWiden {
+		k8sClassifiedDirs[rel] = struct{}{}
 	}
 
+	pendingPodDirs := p.pendingPodDirRels(expectedRes)
 	var traversalBoundaries map[string]struct{}
 	if p.ShouldReconcileWhenDisabled(ctx, in) {
 		traversalBoundaries = reclaimResetBoundaries(p.cfg, in.DesiredView)
 	}
+	// Restore descendants under discovered/configured host reclaim siblings
+	// (outside primary/reclaim roots) that normal convergence narrowed to
+	// ReclaimEffective, while keeping K8s pod/container classification intact.
+	if err := p.collectHostReclaimSiblingSafeWidenRels(
+		ctx,
+		dag,
+		expected,
+		protectedLeaves,
+		pendingPodDirs,
+		k8sClassifiedDirs,
+		traversalBoundaries,
+		safeWiden,
+	); err != nil {
+		emitBulkheadPruneResult(in.Emitter, "skipped", "dag_error")
+		return topology.ConvergenceResult{}, fmt.Errorf("collect host reclaim sibling safe widen rels: %w", err)
+	}
+	// Defense in depth: never widen any protected leaf itself.
+	for rel := range protectedLeaves {
+		delete(safeWiden, path.Clean(rel))
+	}
+
 	res, err := (topology.TopologyCoordinator{}).Converge(ctx, topology.CoordinatorInput{
 		DAG:                 dag,
 		Cgroup:              p.cgroup,
 		Mode:                topology.ResetModeGuardWithGate(p.sharedModeGate()),
 		ExpectedCPUSetByRel: expected,
 		ProtectedLeafByRel:  protectedLeaves,
-		PendingPodDirs:      p.pendingPodDirRels(expectedRes),
+		PendingPodDirs:      pendingPodDirs,
 		SafeWidenRels:       safeWiden,
 		TraversalBoundaries: traversalBoundaries,
 		Budget:              adjustmentBudget.RemainingConvergenceBudget(),
@@ -2418,6 +2440,108 @@ func (p *CPUSetTopologyPlugin) classifyFreshPodsForReset(
 			}
 		}
 	}
+}
+
+func (p *CPUSetTopologyPlugin) collectHostReclaimSiblingSafeWidenRels(
+	ctx context.Context,
+	dag *topology.TopoDAG,
+	expected map[string]machine.CPUSet,
+	protectedLeaves map[string]struct{},
+	pendingPodDirs map[string]struct{},
+	k8sClassifiedDirs map[string]struct{},
+	traversalBoundaries map[string]struct{},
+	safeWiden map[string]struct{},
+) error {
+	if dag == nil {
+		return nil
+	}
+	nodes := dag.Nodes()
+	controlled := make(map[string]struct{}, len(nodes))
+	for _, n := range nodes {
+		if n == nil {
+			continue
+		}
+		if rel := strings.Trim(n.Rel, "/"); rel != "" {
+			controlled[path.Clean(rel)] = struct{}{}
+		}
+	}
+	var primaryRoots []string
+	if primary := strings.Trim(p.cfg.BulkheadPrimaryRelPath, "/"); primary != "" {
+		primaryRoots = []string{primary}
+	}
+	reclaimRoots := normalizedReclaimRoots(p.cfg.BulkheadReclaimRelPaths)
+	boundaryList := make([]string, 0, len(traversalBoundaries))
+	for rel := range traversalBoundaries {
+		if cleaned := strings.Trim(rel, "/"); cleaned != "" {
+			boundaryList = append(boundaryList, cleaned)
+		}
+	}
+
+	visited := map[string]struct{}{}
+	var walk func(parent string) error
+	walk = func(parent string) error {
+		if _, seen := visited[parent]; seen {
+			return nil
+		}
+		visited[parent] = struct{}{}
+
+		children, err := p.cgroup.ListChildren(ctx, parent)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOENT) {
+				return nil
+			}
+			return fmt.Errorf("list host reclaim sibling %q children: %w", parent, err)
+		}
+		for _, child := range children {
+			childRel := path.Clean(strings.Trim(path.Join(parent, child), "/"))
+			if childRel == "" || childRel == "." {
+				continue
+			}
+			if _, ok := controlled[childRel]; ok {
+				continue
+			}
+			if _, ok := protectedLeaves[childRel]; ok {
+				continue
+			}
+			if _, ok := expected[childRel]; ok {
+				continue
+			}
+			if _, ok := pendingPodDirs[childRel]; ok {
+				continue
+			}
+			if _, ok := k8sClassifiedDirs[childRel]; ok {
+				continue
+			}
+			if len(boundaryList) > 0 && withinAnyRelRoot(childRel, boundaryList) {
+				continue
+			}
+			safeWiden[childRel] = struct{}{}
+			if err := walk(childRel); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	for _, node := range nodes {
+		if node == nil || node.Role != topology.TopoNodeRoleReclaimSibling {
+			continue
+		}
+		rel := strings.Trim(node.Rel, "/")
+		if rel == "" {
+			continue
+		}
+		if len(primaryRoots) > 0 && withinAnyRelRoot(rel, primaryRoots) {
+			continue
+		}
+		if len(reclaimRoots) > 0 && withinAnyRelRoot(rel, reclaimRoots) {
+			continue
+		}
+		if err := walk(rel); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func safeWidenRelsForReset(protectedLeaves map[string]struct{}) map[string]struct{} {

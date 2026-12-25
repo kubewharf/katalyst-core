@@ -2826,6 +2826,146 @@ func TestCPUSetTopologyPluginDisabledResetTopLevelDiscoveredSiblings(t *testing.
 	}
 }
 
+func TestCPUSetTopologyPluginEnableThenDisableRestoresHostSiblingDescendants(t *testing.T) {
+	t.Parallel()
+
+	const (
+		podUID      = "bulkhead-host-desc-pod"
+		containerID = "bulkhead-host-desc-container"
+	)
+	containerRel := "kubepods/burstable/pod-uid/container-id"
+	pauseRel := "kubepods/burstable/pod-uid/pause"
+	registerRelativeCgroupPathHandlerForTest(t, cgcommon.RelativeCgroupPathHandler{
+		Name: "bulkhead-host-desc-" + podUID,
+		Handler: func(gotPodUID, gotContainerID string) (string, bool, error) {
+			if gotPodUID == podUID && gotContainerID == containerID {
+				return containerRel, false, nil
+			}
+			return "", true, nil
+		},
+	})
+
+	cg := &fakeCgroupClient{
+		version: cgroupclient.CgroupVersionV1,
+		existing: map[string]bool{
+			"kubepods":                   true,
+			"kubepods/burstable":         true,
+			"kubepods/burstable/pod-uid": true,
+			containerRel:                 true,
+			pauseRel:                     true,
+			"sandboxes":                  true,
+			"sandboxes/reclaimed-0":      true,
+			"tiger":                      true,
+			"tiger/service":              true,
+			"tiger/service/worker":       true,
+		},
+		cpus: map[string]machine.CPUSet{
+			"kubepods":                   machine.NewCPUSet(0, 1, 2, 3),
+			"kubepods/burstable":         machine.NewCPUSet(0, 1, 2, 3),
+			"kubepods/burstable/pod-uid": machine.NewCPUSet(0, 1),
+			containerRel:                 machine.NewCPUSet(0, 1),
+			pauseRel:                     machine.NewCPUSet(0, 1),
+			"sandboxes":                  machine.NewCPUSet(0, 1, 2, 3),
+			"sandboxes/reclaimed-0":      machine.NewCPUSet(0, 1, 2, 3),
+			"tiger":                      machine.NewCPUSet(0, 1, 2, 3),
+			"tiger/service":              machine.NewCPUSet(0, 1, 2, 3),
+			"tiger/service/worker":       machine.NewCPUSet(0, 1, 2, 3),
+		},
+		children: map[string][]string{
+			"":                           {"kubepods", "sandboxes", "tiger"},
+			"kubepods":                   {"burstable"},
+			"kubepods/burstable":         {"pod-uid"},
+			"kubepods/burstable/pod-uid": {"container-id", "pause"},
+			"sandboxes":                  {"reclaimed-0"},
+			"tiger":                      {"service"},
+			"tiger/service":              {"worker"},
+		},
+	}
+
+	topo := &machine.CPUTopology{
+		NumCPUs: 4, NumCores: 4, NumSockets: 1, NumNUMANodes: 1,
+		CPUDetails: machine.CPUDetails{
+			0: {NUMANodeID: 0}, 1: {NUMANodeID: 0}, 2: {NUMANodeID: 0}, 3: {NUMANodeID: 0},
+		},
+	}
+	pod := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{UID: types.UID(podUID), Name: "protected-pod"},
+		Status: v1.PodStatus{
+			QOSClass: v1.PodQOSBurstable,
+			ContainerStatuses: []v1.ContainerStatus{
+				{Name: "app", ContainerID: "containerd://" + containerID},
+			},
+		},
+	}
+	metaServer := &metaserver.MetaServer{
+		MetaAgent: &agent.MetaAgent{
+			PodFetcher: &strictSnapshotFetcher{
+				pods:         []*v1.Pod{pod},
+				containerIDs: map[string]string{podUID + "/app": containerID},
+			},
+		},
+	}
+	desired := &model.DesiredView{
+		CPUSetPartitionView: model.CPUSetPartitionView{
+			NonReclaimPool:   machine.NewCPUSet(0, 1),
+			ReclaimEffective: machine.NewCPUSet(2, 3),
+			ReclaimEffectivePerNUMA: map[int]machine.CPUSet{
+				0: machine.NewCPUSet(2, 3),
+			},
+			ContainerCPUSetByPod: map[string]map[string]machine.CPUSet{
+				podUID: {"app": machine.NewCPUSet(0, 1)},
+			},
+		},
+	}
+	p := &CPUSetTopologyPlugin{
+		cfg: bulkheadconfig.BulkheadConfiguration{
+			BulkheadPrimaryRelPath:        "kubepods",
+			BulkheadReclaimRelPaths:       []string{"sandboxes"},
+			BulkheadReclaimNumaPrefixes:   []string{"sandboxes/reclaimed-"},
+			EnableBulkheadReclaimSiblings: true,
+			TopologyConvergenceBudget:     bulkheadconfig.DefaultConvergenceBudget(),
+			TopologyDrainSelection:        bulkheadconfig.DefaultDrainSelectionPolicy(),
+			AdmissionSafeDuration:         5 * time.Second,
+		},
+		cgroup: cg,
+	}
+
+	in := bulkheadapi.HandlerContext{
+		CPUSetAdjustmentHandlerCtx: cpusetutil.CPUSetAdjustmentHandlerCtx{
+			MetaServer: metaServer,
+			Topology:   topo,
+		},
+		DesiredView: desired,
+	}
+	if _, err := p.Apply(context.Background(), in); err != nil {
+		t.Fatalf("Apply (enable): %v", err)
+	}
+	for _, rel := range []string{"tiger", "tiger/service", "tiger/service/worker"} {
+		if got := cg.cpus[rel].String(); got != "2-3" {
+			t.Fatalf("after enable %q cpuset = %q, want 2-3", rel, got)
+		}
+	}
+
+	// Clear recorded writes before verifying disabled reset leaves K8s leaves untouched.
+	cg.writes = map[string]string{}
+	if err := p.CPUSetAdjustmentDisabledHandler(context.Background(), in); err != nil {
+		t.Fatalf("CPUSetAdjustmentDisabledHandler: %v", err)
+	}
+	for _, rel := range []string{"tiger", "tiger/service", "tiger/service/worker"} {
+		if got := cg.cpus[rel].String(); got != "0-3" {
+			t.Fatalf("after disable %q cpuset = %q, want 0-3", rel, got)
+		}
+	}
+	for _, rel := range []string{containerRel, pauseRel} {
+		if got, written := cg.writes[rel]; written {
+			t.Fatalf("disabled reset must not write K8s leaf %q, wrote %q", rel, got)
+		}
+		if got := cg.cpus[rel].String(); got != "0-1" {
+			t.Fatalf("after disable K8s leaf %q cpuset = %q, want 0-1", rel, got)
+		}
+	}
+}
+
 func TestCPUSetTopologyPluginAdmissionDeadlineStartsBeforeSiblingDiscovery(t *testing.T) {
 	t.Parallel()
 	// This test asserts a 250ms wall-clock deadline. Do not run it in parallel

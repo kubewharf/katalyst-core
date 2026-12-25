@@ -90,6 +90,7 @@ func parseHexCPUMask(mask string) (machine.CPUSet, error) {
 func parseSchedStatTopDomains(data []byte) (map[int]machine.CPUSet, error) {
 	topDomainByCPU := map[int]machine.CPUSet{}
 	curCPU := -1
+	schedStatVersion := 0
 	for _, rawLine := range strings.Split(string(data), "\n") {
 		line := strings.TrimSpace(rawLine)
 		if line == "" {
@@ -98,6 +99,15 @@ func parseSchedStatTopDomains(data []byte) (map[int]machine.CPUSet, error) {
 		fields := strings.Fields(line)
 		name := fields[0]
 		switch {
+		case name == "version":
+			if len(fields) < 2 {
+				return nil, fmt.Errorf("invalid version line %q in schedstat", line)
+			}
+			v, err := strconv.Atoi(fields[1])
+			if err != nil || v <= 0 {
+				return nil, fmt.Errorf("invalid version line %q in schedstat", line)
+			}
+			schedStatVersion = v
 		case strings.HasPrefix(name, "cpu"):
 			idStr := strings.TrimPrefix(name, "cpu")
 			id, err := strconv.Atoi(idStr)
@@ -110,10 +120,15 @@ func parseSchedStatTopDomains(data []byte) (map[int]machine.CPUSet, error) {
 			if curCPU < 0 {
 				return nil, fmt.Errorf("domain line %q appeared before any cpu line", line)
 			}
-			if len(fields) < 2 {
+			// Linux 6.14+ (schedstat version 17) inserts the domain name before the cpumask.
+			maskIdx := 1
+			if schedStatVersion >= 17 {
+				maskIdx = 2
+			}
+			if len(fields) <= maskIdx {
 				return nil, fmt.Errorf("domain line %q missing cpumask", line)
 			}
-			domMask, err := parseHexCPUMask(fields[1])
+			domMask, err := parseHexCPUMask(fields[maskIdx])
 			if err != nil {
 				return nil, fmt.Errorf("parse domain line %q for cpu%d: %w", line, curCPU, err)
 			}

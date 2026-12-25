@@ -117,6 +117,39 @@ cpu2 0 0 0 0 0 0 0 0 0
 	if _, err := parseSchedStatTopDomains([]byte("domain0 00000001\n")); err == nil {
 		t.Fatal("expected error when domain line precedes cpu line")
 	}
+	if _, err := parseSchedStatTopDomains([]byte("version abc\ncpu0 0\n")); err == nil {
+		t.Fatal("expected error for invalid version line")
+	}
+}
+
+func TestParseSchedStatTopDomainsVersion17(t *testing.T) {
+	t.Parallel()
+
+	sample := `
+version 17
+timestamp 123456
+cpu0 0 0 0 0 0 0 0 0 0
+domain0 SMT 00000001 0 0
+domain1 MC 00000003 0 0
+cpu1 0 0 0 0 0 0 0 0 0
+domain0 SMT 00000002 0 0
+domain1 MC 00000003 0 0
+cpu2 0 0 0 0 0 0 0 0 0
+`
+	got, err := parseSchedStatTopDomains([]byte(sample))
+	if err != nil {
+		t.Fatalf("parseSchedStatTopDomains(v17): %v", err)
+	}
+	if got[0].String() != "0-1" || got[1].String() != "0-1" {
+		t.Fatalf("cpu0/cpu1 top domains = %s/%s, want 0-1/0-1", got[0], got[1])
+	}
+	if got[2].String() != "2" {
+		t.Fatalf("isolated cpu2 top domain = %s, want 2", got[2])
+	}
+
+	if _, err := parseSchedStatTopDomains([]byte("version 17\ncpu0 0\ndomain0 SMT\n")); err == nil {
+		t.Fatal("expected error when version 17 domain line is missing cpumask")
+	}
 }
 
 func TestPeriodicalHandlerEmitsMergedSchedDomainAndBridgeMetrics(t *testing.T) {
