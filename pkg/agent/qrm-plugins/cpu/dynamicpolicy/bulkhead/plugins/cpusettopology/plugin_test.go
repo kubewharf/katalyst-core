@@ -2982,7 +2982,8 @@ func TestCollectReclaimSiblingSafeWidenRelsStopsOnCancelOrDeadline(t *testing.T)
 		t.Fatalf("BuildDAG: %v", err)
 	}
 
-	t.Run("context cancelled mid traversal", func(t *testing.T) {
+	t.Run("context canceled mid traversal", func(t *testing.T) {
+		t.Parallel()
 		ctx, cancel := context.WithCancel(context.Background())
 		var listCalls []string
 		cg := &fakeCgroupClient{
@@ -3018,6 +3019,7 @@ func TestCollectReclaimSiblingSafeWidenRelsStopsOnCancelOrDeadline(t *testing.T)
 	})
 
 	t.Run("deadline already expired", func(t *testing.T) {
+		t.Parallel()
 		now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
 		listCalls := 0
 		cg := &fakeCgroupClient{

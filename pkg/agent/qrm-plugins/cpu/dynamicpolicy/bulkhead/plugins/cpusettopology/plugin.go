@@ -2461,7 +2461,7 @@ func (p *CPUSetTopologyPlugin) collectReclaimSiblingSafeWidenRels(
 	if nowFn == nil {
 		nowFn = time.Now
 	}
-	checkCancelled := func() error {
+	checkCanceled := func() error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -2495,7 +2495,7 @@ func (p *CPUSetTopologyPlugin) collectReclaimSiblingSafeWidenRels(
 	visited := map[string]struct{}{}
 	var walk func(parent string) error
 	walk = func(parent string) error {
-		if err := checkCancelled(); err != nil {
+		if err := checkCanceled(); err != nil {
 			return err
 		}
 		if _, seen := visited[parent]; seen {
@@ -2511,7 +2511,7 @@ func (p *CPUSetTopologyPlugin) collectReclaimSiblingSafeWidenRels(
 			return fmt.Errorf("list reclaim sibling %q children: %w", parent, err)
 		}
 		for _, child := range children {
-			if err := checkCancelled(); err != nil {
+			if err := checkCanceled(); err != nil {
 				return err
 			}
 			childRel := path.Clean(strings.Trim(path.Join(parent, child), "/"))
