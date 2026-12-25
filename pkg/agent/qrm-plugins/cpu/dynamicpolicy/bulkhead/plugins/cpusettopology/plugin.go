@@ -2093,10 +2093,10 @@ func (p *CPUSetTopologyPlugin) resetCPUSetTopology(
 	if p.ShouldReconcileWhenDisabled(ctx, in) {
 		traversalBoundaries = reclaimResetBoundaries(p.cfg, in.DesiredView)
 	}
-	// Restore descendants under discovered/configured host reclaim siblings
+	// Restore descendants under discovered/configured reclaim siblings
 	// (outside primary/reclaim roots) that normal convergence narrowed to
 	// ReclaimEffective, while keeping K8s pod/container classification intact.
-	if err := p.collectHostReclaimSiblingSafeWidenRels(
+	if err := p.collectReclaimSiblingSafeWidenRels(
 		ctx,
 		dag,
 		expected,
@@ -2107,7 +2107,7 @@ func (p *CPUSetTopologyPlugin) resetCPUSetTopology(
 		safeWiden,
 	); err != nil {
 		emitBulkheadPruneResult(in.Emitter, "skipped", "dag_error")
-		return topology.ConvergenceResult{}, fmt.Errorf("collect host reclaim sibling safe widen rels: %w", err)
+		return topology.ConvergenceResult{}, fmt.Errorf("collect reclaim sibling safe widen rels: %w", err)
 	}
 	// Defense in depth: never widen any protected leaf itself.
 	for rel := range protectedLeaves {
@@ -2442,7 +2442,7 @@ func (p *CPUSetTopologyPlugin) classifyFreshPodsForReset(
 	}
 }
 
-func (p *CPUSetTopologyPlugin) collectHostReclaimSiblingSafeWidenRels(
+func (p *CPUSetTopologyPlugin) collectReclaimSiblingSafeWidenRels(
 	ctx context.Context,
 	dag *topology.TopoDAG,
 	expected map[string]machine.CPUSet,
@@ -2490,7 +2490,7 @@ func (p *CPUSetTopologyPlugin) collectHostReclaimSiblingSafeWidenRels(
 			if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOENT) {
 				return nil
 			}
-			return fmt.Errorf("list host reclaim sibling %q children: %w", parent, err)
+			return fmt.Errorf("list reclaim sibling %q children: %w", parent, err)
 		}
 		for _, child := range children {
 			childRel := path.Clean(strings.Trim(path.Join(parent, child), "/"))

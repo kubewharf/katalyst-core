@@ -2826,7 +2826,7 @@ func TestCPUSetTopologyPluginDisabledResetTopLevelDiscoveredSiblings(t *testing.
 	}
 }
 
-func TestCPUSetTopologyPluginEnableThenDisableRestoresHostSiblingDescendants(t *testing.T) {
+func TestCPUSetTopologyPluginEnableThenDisableRestoresReclaimSiblingDescendants(t *testing.T) {
 	t.Parallel()
 
 	const (
