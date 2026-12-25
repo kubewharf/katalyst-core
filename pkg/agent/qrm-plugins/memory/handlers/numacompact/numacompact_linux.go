@@ -20,12 +20,18 @@ limitations under the License.
 package numacompact
 
 import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
 	"strconv"
 	"sync"
 	"time"
 
+	"golang.org/x/sys/unix"
 	v1 "k8s.io/api/core/v1"
 
+	apiconsts "github.com/kubewharf/katalyst-api/pkg/consts"
 	memconsts "github.com/kubewharf/katalyst-core/pkg/agent/qrm-plugins/memory/consts"
 	"github.com/kubewharf/katalyst-core/pkg/agent/qrm-plugins/memory/dynamicpolicy/state"
 	"github.com/kubewharf/katalyst-core/pkg/agent/qrm-plugins/memory/handlers/compaction"
@@ -35,6 +41,7 @@ import (
 	"github.com/kubewharf/katalyst-core/pkg/metaserver"
 	"github.com/kubewharf/katalyst-core/pkg/metrics"
 	"github.com/kubewharf/katalyst-core/pkg/util/general"
+	"github.com/kubewharf/katalyst-core/pkg/util/native"
 )
 
 var (
@@ -48,12 +55,22 @@ var (
 
 	numaLastCompactMu sync.RWMutex
 
+	// hostIdle is guarded by numaLastCompactMu. Once the host enters an idle period,
+	// another cache drop requires observing online pods first, even if dropping caches failed.
+	hostIdle bool
+
 	// A non-nil task remains active until its worker actually returns.
 	numaMemCompactTask   *numaCompactTaskState
 	numaMemCompactTaskMu sync.Mutex
 
 	// nowFn returns the current time. It is a variable so tests can control the clock.
 	nowFn = time.Now
+
+	// dropCachesFn is replaceable so tests never drop caches on the host running the tests.
+	dropCachesFn = dropCaches
+
+	// syncFn allows cache-write tests to avoid syncing the host's filesystems.
+	syncFn = func() { unix.Sync() }
 )
 
 // All fields are guarded by numaMemCompactTaskMu.
@@ -68,14 +85,15 @@ type numaCompactState struct {
 }
 
 type numaCompactResult struct {
-	// idleNuma marks the first compaction in an idle period; periodic retries use false.
-	idleNuma                             bool
-	costMs                               int64
-	preCompactUnusableIndex              float64
-	postCompactUnusableIndex             float64
-	preCompactTHPOrderPlusFreeSize       uint64
-	postCompactTHPOrderPlusFreeSize      uint64
-	thpOrderPlusFreeSizeMetricsAvailable bool
+	// initialCompact marks the first compaction in an idle period; periodic retries use false.
+	initialCompact                           bool
+	costMs                                   int64
+	preCompactUnusableIndex                  float64
+	postCompactUnusableIndex                 float64
+	preCompactTHPOrderPlusFreeSize           uint64
+	postCompactTHPOrderPlusFreeSize          uint64
+	preCompactTHPOrderPlusFreeSizeAvailable  bool
+	postCompactTHPOrderPlusFreeSizeAvailable bool
 }
 
 // getNumaLastCompactState returns the idle-compaction state of numaID and whether it has one.
@@ -127,9 +145,13 @@ func emitNumaMemCompactError(emitter metrics.MetricEmitter, reason string) {
 }
 
 func reportNumaMemCompactResult(emitter metrics.MetricEmitter, numaID int, result numaCompactResult) {
+	compactType := "periodic"
+	if result.initialCompact {
+		compactType = "initial"
+	}
 	tags := []metrics.MetricTag{
 		{Key: "numa_id", Val: strconv.Itoa(numaID)},
-		{Key: "idle_numa", Val: strconv.FormatBool(result.idleNuma)},
+		{Key: "compact_type", Val: compactType},
 	}
 	_ = emitter.StoreInt64(metricNameMemoryCompact, 1, metrics.MetricTypeNameRaw, tags...)
 	_ = emitter.StoreInt64(metricNameMemoryCompactCost, result.costMs, metrics.MetricTypeNameRaw, tags...)
@@ -147,7 +169,11 @@ func reportNumaMemCompactResult(emitter metrics.MetricEmitter, numaID int, resul
 		general.Infof("NUMA %d memory compaction completed, cost=%dms", numaID, result.costMs)
 	}
 
-	if result.thpOrderPlusFreeSizeMetricsAvailable {
+	if result.postCompactTHPOrderPlusFreeSizeAvailable {
+		_ = emitter.StoreInt64(metricNameNumaMemPostCompactTHPOrderPlusFreeSizeBytes,
+			int64(result.postCompactTHPOrderPlusFreeSize), metrics.MetricTypeNameRaw, tags...)
+	}
+	if result.preCompactTHPOrderPlusFreeSizeAvailable && result.postCompactTHPOrderPlusFreeSizeAvailable {
 		freeSizeDiff := int64(result.postCompactTHPOrderPlusFreeSize) -
 			int64(result.preCompactTHPOrderPlusFreeSize)
 		_ = emitter.StoreInt64(metricNameNumaMemCompactTHPOrderPlusFreeSizeDiffBytes,
@@ -180,13 +206,79 @@ func getMemoryNUMAState() (state.NUMANodeMap, bool) {
 		general.Errorf("failed to get readonly memory state: %v", err)
 		return nil, false
 	}
-	return readonlyState.GetMachineState()[v1.ResourceMemory], true
+	machineState := readonlyState.GetMachineState()[v1.ResourceMemory]
+	if machineState == nil {
+		general.Errorf("readonly memory state is missing")
+		return nil, false
+	}
+	return machineState, true
 }
 
 // numaHasOnlineBusinessPods reports whether the given NUMA node currently hosts any online
 // business pod (shared_cores/dedicated_cores) according to the provided memory NUMANodeMap.
 func numaHasOnlineBusinessPods(machineState state.NUMANodeMap, numaID int) bool {
 	return machineState[numaID].HasSharedOrDedicatedPods()
+}
+
+// hasOnlinePods checks the host's active Pod list for shared_cores/dedicated_cores business pods.
+func hasOnlinePods(conf *coreconfig.Configuration, metaServer *metaserver.MetaServer) (bool, error) {
+	if conf == nil || conf.QoSConfiguration == nil {
+		return false, fmt.Errorf("QoS configuration is missing")
+	}
+	if metaServer == nil || metaServer.MetaAgent == nil || metaServer.PodFetcher == nil {
+		return false, fmt.Errorf("pod fetcher is missing")
+	}
+	pods, err := metaServer.GetPodList(context.Background(), native.PodIsActive)
+	if err != nil {
+		return false, fmt.Errorf("get active pod list: %w", err)
+	}
+	for _, pod := range pods {
+		qosLevel, err := conf.QoSConfiguration.GetQoSLevelForPod(pod)
+		if err != nil {
+			return false, fmt.Errorf("get QoS for pod %s/%s: %w", pod.Namespace, pod.Name, err)
+		}
+		if qosLevel == apiconsts.PodAnnotationQoSLevelSharedCores ||
+			qosLevel == apiconsts.PodAnnotationQoSLevelDedicatedCores {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// canDropCaches checks the active Pod list and records the host idle
+// transition. A true result consumes that transition before caches are actually dropped.
+// Pod query or QoS errors skip cache dropping without changing the host idle state.
+func canDropCaches(conf *coreconfig.Configuration, metaServer *metaserver.MetaServer,
+	emitter metrics.MetricEmitter,
+) bool {
+	hasOnline, err := hasOnlinePods(conf, metaServer)
+	if err != nil {
+		general.Errorf("skip dropping host caches: failed to check online pods: %v", err)
+		emitNumaMemCompactError(emitter, errReasonCheckOnlinePodsFailed)
+		return false
+	}
+
+	numaLastCompactMu.Lock()
+	defer numaLastCompactMu.Unlock()
+
+	if hasOnline {
+		hostIdle = false
+		return false
+	}
+	if hostIdle {
+		return false
+	}
+	hostIdle = true
+	return true
+}
+
+func dropCaches(value int) error {
+	if err := dynamicqrm.ValidateNumaMemCompactDropCacheValue(int64(value)); err != nil {
+		return err
+	}
+	// Flush dirty pages first so drop_caches can reclaim them along with reclaimable slab.
+	syncFn()
+	return os.WriteFile(filepath.Join(compaction.ProcFSRoot, "sys/vm/drop_caches"), []byte(strconv.Itoa(value)), 0o644)
 }
 
 // doNumaMemCompact proactively compacts memory only on NUMA nodes that carry no online business
@@ -201,9 +293,16 @@ func numaHasOnlineBusinessPods(machineState state.NUMANodeMap, numaID int) bool 
 // is compacted only once until a business pod is scheduled onto it and leaves again. The memory
 // NUMA state is refreshed for each NUMA node so decisions do not rely on a snapshot taken before
 // earlier nodes were handled.
+// When enabled, caches are dropped only when the entire host first enters an idle period,
+// before checking individual NUMA nodes. Periodic compaction does not drop caches again until
+// online pods have been observed and the host becomes idle again. A failed cache drop consumes
+// the idle transition too and aborts the current scan.
+// The active Pod list determines whether the host has online business pods. Pod query or QoS
+// errors skip dropping caches while retaining the normal per-NUMA compaction checks.
 // It returns whether at least one NUMA node was actually compacted.
-func doNumaMemCompact(metaServer *metaserver.MetaServer, emitter metrics.MetricEmitter,
+func doNumaMemCompact(conf *coreconfig.Configuration, metaServer *metaserver.MetaServer, emitter metrics.MetricEmitter,
 	enablePeriodic bool, interval time.Duration, degradedThreshold float64,
+	enableDropCache bool, dropCacheValue int,
 ) bool {
 	thpOrder, err := compaction.ReadTHPOrder()
 	if err != nil {
@@ -212,12 +311,33 @@ func doNumaMemCompact(metaServer *metaserver.MetaServer, emitter metrics.MetricE
 		return false
 	}
 
+	if enableDropCache {
+		// Observe host transitions on every scan, including scans with no eligible NUMA nodes.
+		if canDropCaches(conf, metaServer, emitter) {
+			err := dropCachesFn(dropCacheValue)
+			_ = emitter.StoreInt64(metricNameNumaMemCompactDropCache, 1, metrics.MetricTypeNameRaw,
+				metrics.MetricTag{Key: "drop_cache_value", Val: strconv.Itoa(dropCacheValue)},
+				metrics.MetricTag{Key: "success", Val: strconv.FormatBool(err == nil)})
+			if err != nil {
+				general.Errorf("failed to drop host caches on entering idle: %v", err)
+				emitNumaMemCompactError(emitter, errReasonDropCacheFailed)
+				return false
+			}
+			general.Infof("host caches dropped on entering idle, drop_caches=%d", dropCacheValue)
+		}
+	}
+
 	didCompact := false
 	for _, numaID := range metaServer.CPUDetails.NUMANodes().ToSliceNoSortInt() {
 		machineState, stateOK := getMemoryNUMAState()
 		if !stateOK {
 			emitNumaMemCompactError(emitter, errReasonReadStateFailed)
 			return didCompact
+		}
+		if machineState[numaID] == nil {
+			general.Errorf("skip NUMA %d: memory state is missing", numaID)
+			emitNumaMemCompactError(emitter, errReasonReadStateFailed)
+			continue
 		}
 
 		// A NUMA node hosting online business pods is dirtied: drop its compaction record so
@@ -275,7 +395,7 @@ func doNumaMemCompact(metaServer *metaserver.MetaServer, emitter metrics.MetricE
 		}
 
 		// Compact this NUMA node unless its own kcompactd is busy (R/D state). Emit the
-		// per-compaction metrics (tagged with numa_id and idle_numa) and record the post-compaction
+		// per-compaction metrics (tagged with numa_id and compact_type) and record the post-compaction
 		// state. Also emit how long the compaction took.
 		start := nowFn()
 		if compaction.TryCompactNUMANode(numaID) {
@@ -299,14 +419,14 @@ func doNumaMemCompact(metaServer *metaserver.MetaServer, emitter metrics.MetricE
 			}
 
 			reportNumaMemCompactResult(emitter, numaID, numaCompactResult{
-				idleNuma:                        !hasCompacted,
-				costMs:                          costMs,
-				preCompactUnusableIndex:         preCompactUnusableIndex,
-				postCompactUnusableIndex:        postCompactUnusableIndex,
-				preCompactTHPOrderPlusFreeSize:  preCompactTHPOrderPlusFreeSize,
-				postCompactTHPOrderPlusFreeSize: postCompactTHPOrderPlusFreeSize,
-				thpOrderPlusFreeSizeMetricsAvailable: preCompactTHPOrderPlusFreeSizeErr == nil &&
-					postCompactTHPOrderPlusFreeSizeErr == nil,
+				initialCompact:                           !hasCompacted,
+				costMs:                                   costMs,
+				preCompactUnusableIndex:                  preCompactUnusableIndex,
+				postCompactUnusableIndex:                 postCompactUnusableIndex,
+				preCompactTHPOrderPlusFreeSize:           preCompactTHPOrderPlusFreeSize,
+				postCompactTHPOrderPlusFreeSize:          postCompactTHPOrderPlusFreeSize,
+				preCompactTHPOrderPlusFreeSizeAvailable:  preCompactTHPOrderPlusFreeSizeErr == nil,
+				postCompactTHPOrderPlusFreeSizeAvailable: postCompactTHPOrderPlusFreeSizeErr == nil,
 			})
 		}
 	}
@@ -382,6 +502,8 @@ func NumaMemCompact(conf *coreconfig.Configuration,
 	interval := numaMemCompactConf.NumaMemCompactInterval
 	enablePeriodic := numaMemCompactConf.EnablePeriodicNumaMemCompact
 	degradedThreshold := numaMemCompactConf.THPUnusableIndexDegradedThreshold
+	enableDropCache := numaMemCompactConf.EnableNumaMemCompactDropCache
+	dropCacheValue := numaMemCompactConf.NumaMemCompactDropCacheValue
 	go func() {
 		didCompact := false
 		defer func() {
@@ -397,6 +519,6 @@ func NumaMemCompact(conf *coreconfig.Configuration,
 			}
 			numaMemCompactTask = nil
 		}()
-		didCompact = doNumaMemCompact(metaServer, emitter, enablePeriodic, interval, degradedThreshold)
+		didCompact = doNumaMemCompact(conf, metaServer, emitter, enablePeriodic, interval, degradedThreshold, enableDropCache, dropCacheValue)
 	}()
 }

@@ -17,10 +17,14 @@ limitations under the License.
 package qrm
 
 import (
+	"fmt"
 	"math"
 	"time"
 
+	apiconfig "github.com/kubewharf/katalyst-api/pkg/apis/config/v1alpha1"
+
 	"github.com/kubewharf/katalyst-core/pkg/config/agent/dynamic/crd"
+	"github.com/kubewharf/katalyst-core/pkg/util/general"
 )
 
 type NumaMemCompactConfiguration struct {
@@ -30,6 +34,22 @@ type NumaMemCompactConfiguration struct {
 	// dynamically configurable (per machine-type via AdminQoSConfiguration nodeLabelSelector) and
 	// is independent of the fragmem feature, so both may take effect simultaneously.
 	EnableNumaMemCompact bool
+
+	// EnableNumaMemCompactDropCache attempts to sync and drop host caches once per host idle
+	// period. Both the active Pod list and complete QRM NUMA memory state must confirm that
+	// no online business (shared_cores/dedicated_cores) pods remain on the host.
+	// The first confirmed idle observation also triggers an attempt. Further attempts require
+	// observing online pods and then confirming the host is idle again. Periodic NUMA
+	// compaction does not repeat cache dropping, and failed attempts are not retried in the
+	// same idle period.
+	// It can be overridden by AdminQoSConfiguration and defaults to false.
+	EnableNumaMemCompactDropCache bool
+
+	// NumaMemCompactDropCacheValue selects the vm.drop_caches value for each host idle-transition
+	// attempt: 1 for page cache, 2 for reclaimable slab, or 3 for both.
+	// It can be overridden by AdminQoSConfiguration and defaults to 3.
+	// Invalid dynamic values leave the existing value unchanged.
+	NumaMemCompactDropCacheValue int
 
 	// EnablePeriodicNumaMemCompact enables readiness-based repeated compaction while a NUMA node
 	// stays idle. When disabled, each NUMA node is compacted only once per idle period. Defaults to
@@ -62,6 +82,14 @@ const (
 	maxTHPUnusableIndexDegradedThreshold     = 100.0
 )
 
+// ValidateNumaMemCompactDropCacheValue rejects values outside the supported cache selections.
+func ValidateNumaMemCompactDropCacheValue(value int64) error {
+	if value < 1 || value > 3 {
+		return fmt.Errorf("numa memory compaction drop cache value must be one of 1, 2, 3, got %d", value)
+	}
+	return nil
+}
+
 // ClampNumaMemCompactInterval guards against a misconfigured periodic compaction interval. A
 // non-positive value falls back to the default; a positive value below the minimum is clamped up.
 func ClampNumaMemCompactInterval(interval time.Duration) time.Duration {
@@ -91,20 +119,39 @@ func ClampTHPUnusableIndexDegradedThreshold(threshold float64) float64 {
 
 func NewNumaMemCompactConfiguration() *NumaMemCompactConfiguration {
 	return &NumaMemCompactConfiguration{
+		NumaMemCompactDropCacheValue:      3,
 		EnablePeriodicNumaMemCompact:      true,
 		NumaMemCompactInterval:            defaultNumaMemCompactInterval,
 		THPUnusableIndexDegradedThreshold: defaultTHPUnusableIndexDegradedThreshold,
 	}
 }
 
-func (c *NumaMemCompactConfiguration) ApplyConfiguration(conf *crd.DynamicConfigCRD) {
+func getNumaMemCompactConfig(conf *crd.DynamicConfigCRD) *apiconfig.NumaMemCompactConfig {
+	if conf == nil {
+		return nil
+	}
 	if aqc := conf.AdminQoSConfiguration; aqc != nil &&
 		aqc.Spec.Config.QRMPluginConfig != nil &&
-		aqc.Spec.Config.QRMPluginConfig.MemoryPluginConfig != nil &&
-		aqc.Spec.Config.QRMPluginConfig.MemoryPluginConfig.NumaMemCompactConfig != nil {
-		config := aqc.Spec.Config.QRMPluginConfig.MemoryPluginConfig.NumaMemCompactConfig
+		aqc.Spec.Config.QRMPluginConfig.MemoryPluginConfig != nil {
+		return aqc.Spec.Config.QRMPluginConfig.MemoryPluginConfig.NumaMemCompactConfig
+	}
+	return nil
+}
+
+func (c *NumaMemCompactConfiguration) ApplyConfiguration(conf *crd.DynamicConfigCRD) {
+	if config := getNumaMemCompactConfig(conf); config != nil {
 		if config.EnableNumaMemCompact != nil {
 			c.EnableNumaMemCompact = *config.EnableNumaMemCompact
+		}
+		if config.EnableNumaMemCompactDropCache != nil {
+			c.EnableNumaMemCompactDropCache = *config.EnableNumaMemCompactDropCache
+		}
+		if config.NumaMemCompactDropCacheValue != nil {
+			if err := ValidateNumaMemCompactDropCacheValue(*config.NumaMemCompactDropCacheValue); err != nil {
+				general.Warningf("ignoring invalid NUMA memory compaction drop cache value: %v", err)
+			} else {
+				c.NumaMemCompactDropCacheValue = int(*config.NumaMemCompactDropCacheValue)
+			}
 		}
 		if config.EnablePeriodicNumaMemCompact != nil {
 			c.EnablePeriodicNumaMemCompact = *config.EnablePeriodicNumaMemCompact
