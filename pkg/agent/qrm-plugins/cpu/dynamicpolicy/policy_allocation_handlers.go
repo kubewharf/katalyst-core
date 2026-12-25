@@ -2932,10 +2932,10 @@ func unionPoolCPUSet(pools map[string]machine.CPUSet, excludedPool string) machi
 	return result
 }
 
-// unionIsolatedCPUSet unions all isolated container cpusets.
-func unionIsolatedCPUSet(isolated map[string]map[string]machine.CPUSet) machine.CPUSet {
+// unionPodContainerCPUSet unions all container cpusets across pods.
+func unionPodContainerCPUSet(podContainers map[string]map[string]machine.CPUSet) machine.CPUSet {
 	result := machine.NewCPUSet()
-	for _, containers := range isolated {
+	for _, containers := range podContainers {
 		for _, cpus := range containers {
 			result = result.Union(cpus)
 		}
@@ -3029,7 +3029,7 @@ func materializeDefaultShareCPUSetForMode(expectedQuantity int, availableCPUs ma
 	pools map[string]machine.CPUSet, isolated map[string]map[string]machine.CPUSet,
 	mode defaultShareMaterializationMode,
 ) (machine.CPUSet, error) {
-	fixed := unionPoolCPUSet(pools, commonstate.PoolNameShare).Union(unionIsolatedCPUSet(isolated))
+	fixed := unionPoolCPUSet(pools, commonstate.PoolNameShare).Union(unionPodContainerCPUSet(isolated))
 	residual := availableCPUs.Difference(fixed)
 	quantityIsAdvisory := mode == defaultShareMaterializationFrozenResidual ||
 		mode == defaultShareMaterializationRecovery
