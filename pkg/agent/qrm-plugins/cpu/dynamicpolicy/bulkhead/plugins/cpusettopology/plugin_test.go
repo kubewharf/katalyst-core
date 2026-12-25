@@ -619,6 +619,7 @@ type fakeCgroupClient struct {
 	children                map[string][]string
 	statErrors              map[string]error
 	statCalls               []string
+	ensureDirCalls          []string
 	requireExistingForApply bool
 	writes                  map[string]string
 	writeOrder              []string
@@ -1302,6 +1303,7 @@ func (f *fakeCgroupClient) EnsureDir(_ context.Context, rel string) error {
 	if rel == "" {
 		return nil
 	}
+	f.ensureDirCalls = append(f.ensureDirCalls, rel)
 	if f.existing == nil {
 		f.existing = map[string]bool{}
 	}
@@ -1364,6 +1366,15 @@ func (f *fakeCgroupClient) ReadCgroupFile(_ context.Context, rel, file string) (
 			return []byte(mems), nil
 		}
 		return []byte("0"), nil
+	}
+	if file == "cpuset.sched_load_balance" {
+		if err := f.statErrors[rel]; err != nil {
+			return nil, err
+		}
+		if v, ok := f.schedLoadBalance[rel]; ok && !v {
+			return []byte("0\n"), nil
+		}
+		return []byte("1\n"), nil
 	}
 	return nil, nil
 }
@@ -2303,19 +2314,15 @@ func TestCPUSetTopologyPluginNoConfiguredSiblingWhenListEmpty(t *testing.T) {
 	}
 }
 
-// When the reclaim root sits at the cgroup root, its "siblings" are every
-// top-level host/system cgroup (system/tiger/kubedaemonsets/k8s.io).
-// Auto-discovery must be disabled for that case; operators declare reclaim
-// siblings explicitly. Otherwise cpuset_topology becomes a second owner that
-// projects ReclaimEffective onto those host cgroups and, during shared
-// ramp-up (ReclaimEffective shrinks), emits an empty desired onto a non-empty
-// system cgroup that the v1 planner rejects.
-func TestCPUSetTopologyPluginDiscoverSiblingsDisabledAtCgroupRoot(t *testing.T) {
+// When the reclaim root sits at the cgroup root, auto-discovery must scan
+// top-level siblings so unmanaged host cgroups do not span both primary and
+// reclaim CPUs and prevent cgroup v1 sched_domain splitting.
+func TestCPUSetTopologyPluginDiscoverSiblingsAtCgroupRoot(t *testing.T) {
 	t.Parallel()
 
 	cg := &fakeCgroupClient{
 		children: map[string][]string{
-			"": {"system", "tiger", "kubedaemonsets", "k8s.io", "custom-reclaim-root"},
+			"": {"system", "tiger", "kubedaemonsets", "k8s.io", "transient-job-123", "kubepods", "custom-reclaim-root"},
 		},
 	}
 	p := &CPUSetTopologyPlugin{
@@ -2333,90 +2340,196 @@ func TestCPUSetTopologyPluginDiscoverSiblingsDisabledAtCgroupRoot(t *testing.T) 
 	if err != nil {
 		t.Fatalf("discoverBulkheadReclaimSiblings: %v", err)
 	}
-	if len(got) != 0 {
-		t.Fatalf("auto-discovered siblings = %#v, want empty when reclaim root is at cgroup root", got)
+	want := []string{"k8s.io", "kubedaemonsets", "system", "tiger", "transient-job-123"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("auto-discovered siblings = %#v, want %#v", got, want)
 	}
 }
 
-// Precise r3231610 repro through the REAL apply input chain (discover -> merge ->
-// BuildTopologyNodeSpecsFromView), mirroring the E2E config exactly:
-//   - reclaim rel = "custom-reclaim-root" (top-level, parent == cgroup root)
-//   - system_rel_path = "system", system_service enabled
-//   - NO explicitly configured reclaim sibling rel paths
-//   - cgroup root children include system/tiger/kubedaemonsets/k8s.io
-//
-// After the cgroup-root parent gate, auto-discovery returns empty, so the merged
-// sibling set must be empty and BuildTopologyNodeSpecsFromView must NOT emit any
-// reclaim-sibling spec for "system" (or any host cgroup). This is the exact
-// invariants the v1 planner empty-target guard depends on: cpuset_topology must
-// never project ReclaimEffective onto the system domain.
-func TestCPUSetTopologyPluginR3231610TopLevelReclaimRootNoSystemSpec(t *testing.T) {
+// End-to-end cgroup v1 regression through p.Apply for a top-level reclaim root
+// ("sandboxes") with unmanaged top-level host siblings (no explicit
+// BulkheadReclaimSiblingRelPaths configured):
+//   - normal split: every top-level sibling converges to reclaim CPUs (disjoint
+//     from kubepods) and AppliedView publishes RelProofByRel["system"].
+//   - collapsed aggregate: ReclaimEffective empty while per-NUMA bucket still
+//     holds 2-3 -> siblings widen to 2-3 with no UnsupportedEmptyTargetError.
+//   - full-pending ramp-up: pending pod absorbs all reclaim CPUs -> Apply
+//     defers with HoldReasonFullPending and performs zero writes.
+func TestCPUSetTopologyPluginTopLevelSiblingsV1SafetyAndDisjointSplit(t *testing.T) {
 	t.Parallel()
 
-	cg := &fakeCgroupClient{
-		existing: map[string]bool{
-			"kubepods": true, "custom-reclaim-root": true, "custom-reclaim-root/reclaimed-0": true,
-			"system": true, "tiger": true, "kubedaemonsets": true, "k8s.io": true,
-		},
-		cpus: map[string]machine.CPUSet{
-			"kubepods":                        machine.NewCPUSet(0, 1),
-			"custom-reclaim-root":             machine.NewCPUSet(2, 3),
-			"custom-reclaim-root/reclaimed-0": machine.NewCPUSet(2, 3),
-			"system":                          machine.NewCPUSet(2, 3), // non-empty system domain
-		},
-		children: map[string][]string{
-			"":                    {"system", "tiger", "kubedaemonsets", "k8s.io", "custom-reclaim-root", "kubepods"},
-			"custom-reclaim-root": {"reclaimed-0"},
-		},
-	}
-	p := &CPUSetTopologyPlugin{
-		cfg: bulkheadconfig.BulkheadConfiguration{
-			BulkheadPrimaryRelPath:        "kubepods",
-			BulkheadReclaimRelPaths:       []string{"custom-reclaim-root"},
-			BulkheadReclaimNumaPrefixes:   []string{"custom-reclaim-root/reclaimed-"},
-			EnableBulkheadReclaimSiblings: true,
-			BulkheadSystemRelPath:         "system",
-			// BulkheadReclaimSiblingRelPaths intentionally empty (E2E has none).
-		},
-		cgroup: cg,
-	}
-
-	view := &model.CPUSetPartitionView{
-		NonReclaimPool:   machine.NewCPUSet(0, 1),
-		ReclaimEffective: machine.NewCPUSet(2, 3),
-		ReclaimEffectivePerNUMA: map[int]machine.CPUSet{
-			0: machine.NewCPUSet(2, 3),
-		},
-	}
-
-	discovered, err := p.discoverBulkheadReclaimSiblings(context.Background(), &model.DesiredView{})
-	if err != nil {
-		t.Fatalf("discoverBulkheadReclaimSiblings: %v", err)
-	}
-	siblings := p.mergeBulkheadReclaimSiblings(discovered, p.configuredBulkheadReclaimSiblings(), view)
-	if len(siblings) != 0 {
-		t.Fatalf("merged reclaim siblings = %#v, want [] (top-level reclaim root, no configured sibling)", siblings)
-	}
-
-	specs, err := bulkheadutils.BuildTopologyNodeSpecsFromView(p.cfg, view, machine.CPUDetails{
-		0: {}, 1: {}, 2: {}, 3: {},
-	}, siblings, func(rel string) error { return nil })
-	if err != nil {
-		t.Fatalf("BuildTopologyNodeSpecsFromView: %v", err)
-	}
-	for _, spec := range specs {
-		if spec.Role == topology.TopoNodeRoleReclaimSibling {
-			t.Fatalf("emitted reclaim-sibling spec rel=%q, want none (sibling set empty)", spec.Rel)
+	newBase := func() (*CPUSetTopologyPlugin, *fakeCgroupClient, *machine.CPUTopology) {
+		cg := &fakeCgroupClient{
+			existing: map[string]bool{
+				"kubepods": true, "sandboxes": true, "sandboxes/reclaimed-0": true,
+				"system": true, "tiger": true, "kubedaemonsets": true, "k8s.io": true, "transient-job-123": true,
+			},
+			cpus: map[string]machine.CPUSet{
+				"kubepods":              machine.NewCPUSet(0, 1, 2, 3),
+				"sandboxes":             machine.NewCPUSet(0, 1, 2, 3),
+				"sandboxes/reclaimed-0": machine.NewCPUSet(0, 1, 2, 3),
+				"system":                machine.NewCPUSet(0, 1, 2, 3),
+				"tiger":                 machine.NewCPUSet(0, 1, 2, 3),
+				"kubedaemonsets":        machine.NewCPUSet(0, 1, 2, 3),
+				"k8s.io":                machine.NewCPUSet(0, 1, 2, 3),
+				"transient-job-123":     machine.NewCPUSet(0, 1, 2, 3),
+			},
+			children: map[string][]string{
+				"":          {"system", "tiger", "kubedaemonsets", "k8s.io", "transient-job-123", "sandboxes", "kubepods"},
+				"sandboxes": {"reclaimed-0"},
+			},
+			requireExistingForApply: true,
 		}
-		if spec.Rel == "system" {
-			t.Fatalf("emitted spec for system rel=%q, cpuset_topology must not own the system domain", spec.Rel)
+		p := &CPUSetTopologyPlugin{
+			cfg: bulkheadconfig.BulkheadConfiguration{
+				BulkheadPrimaryRelPath:      "kubepods",
+				BulkheadReclaimRelPaths:     []string{"sandboxes"},
+				BulkheadReclaimNumaPrefixes: []string{"sandboxes/reclaimed-"},
+				// BulkheadReclaimSiblingRelPaths intentionally empty.
+				EnableBulkheadReclaimSiblings: true,
+				BulkheadSystemRelPath:         "system",
+				TopologyConvergenceBudget:     bulkheadconfig.DefaultConvergenceBudget(),
+				TopologyDrainSelection:        bulkheadconfig.DefaultDrainSelectionPolicy(),
+				AdmissionSafeDuration:         5 * time.Second,
+			},
+			cgroup:             cg,
+			pendingProtections: map[string]pendingPodProtection{},
 		}
+		topo := &machine.CPUTopology{CPUDetails: machine.CPUDetails{
+			0: {NUMANodeID: 0}, 1: {NUMANodeID: 0}, 2: {NUMANodeID: 0}, 3: {NUMANodeID: 0},
+		}}
+		return p, cg, topo
 	}
+
+	topLevelSiblings := []string{"system", "tiger", "kubedaemonsets", "k8s.io", "transient-job-123"}
+
+	t.Run("normal split syncs all top-level siblings and publishes system proof", func(t *testing.T) {
+		t.Parallel()
+		p, cg, topo := newBase()
+		outcome, err := p.Apply(context.Background(), bulkheadapi.HandlerContext{
+			CPUSetAdjustmentHandlerCtx: cpusetutil.CPUSetAdjustmentHandlerCtx{
+				MetaServer: emptyLifecycleMetaServer(),
+				Topology:   topo,
+			},
+			DesiredView: &model.DesiredView{CPUSetPartitionView: model.CPUSetPartitionView{
+				NonReclaimPool:   machine.NewCPUSet(0, 1),
+				ReclaimEffective: machine.NewCPUSet(2, 3),
+				ReclaimEffectivePerNUMA: map[int]machine.CPUSet{
+					0: machine.NewCPUSet(2, 3),
+				},
+			}},
+		})
+		if err != nil {
+			t.Fatalf("Apply: %v", err)
+		}
+		if got := cg.cpus["kubepods"].String(); got != "0-1" {
+			t.Fatalf("kubepods cpuset = %q, want 0-1", got)
+		}
+		for _, rel := range topLevelSiblings {
+			if got := cg.cpus[rel].String(); got != "2-3" {
+				t.Fatalf("sibling %q cpuset = %q, want 2-3 (disjoint from kubepods)", rel, got)
+			}
+		}
+		if len(cg.ensureDirCalls) != 0 {
+			t.Fatalf("auto-discovered siblings must not invoke EnsureDir, got %v", cg.ensureDirCalls)
+		}
+		if outcome.View == nil {
+			t.Fatalf("expected non-nil AppliedView")
+		}
+		proof := outcome.View.RelProofByRel["system"]
+		if proof.Device == 0 || proof.Inode == 0 || proof.CPUSet.String() != "2-3" {
+			t.Fatalf("system proof = %+v, want identity proof with cpuset 2-3", proof)
+		}
+	})
+
+	t.Run("collapsed aggregate with non-empty per-numa bucket keeps v1 siblings non-empty", func(t *testing.T) {
+		t.Parallel()
+		p, cg, topo := newBase()
+		_, err := p.Apply(context.Background(), bulkheadapi.HandlerContext{
+			CPUSetAdjustmentHandlerCtx: cpusetutil.CPUSetAdjustmentHandlerCtx{
+				MetaServer: emptyLifecycleMetaServer(),
+				Topology:   topo,
+			},
+			DesiredView: &model.DesiredView{CPUSetPartitionView: model.CPUSetPartitionView{
+				NonReclaimPool:   machine.NewCPUSet(0, 1),
+				ReclaimEffective: machine.NewCPUSet(), // collapsed aggregate
+				ReclaimEffectivePerNUMA: map[int]machine.CPUSet{
+					0: machine.NewCPUSet(2, 3),
+				},
+			}},
+		})
+		var emptyErr *topology.UnsupportedEmptyTargetError
+		if errors.As(err, &emptyErr) {
+			t.Fatalf("unexpected UnsupportedEmptyTargetError: %v", err)
+		}
+		if err != nil {
+			t.Fatalf("Apply: %v", err)
+		}
+		for _, rel := range topLevelSiblings {
+			if got := cg.cpus[rel].String(); got != "2-3" {
+				t.Fatalf("sibling %q cpuset = %q, want 2-3", rel, got)
+			}
+		}
+	})
+
+	t.Run("full pending ramp-up defers with zero writes", func(t *testing.T) {
+		t.Parallel()
+		const podUID = "full-pending-top-level-siblings"
+		p, cg, topo := newBase()
+		fetcher := &strictFreshPendingFetcher{
+			containerErr: metapod.ErrContainerNotFound,
+			pods: map[string]*v1.Pod{
+				podUID: {
+					ObjectMeta: metav1.ObjectMeta{UID: types.UID(podUID)},
+					Spec:       v1.PodSpec{Containers: []v1.Container{{Name: "main"}}},
+				},
+			},
+			podErrs:      map[string]error{},
+			freshLookups: map[string]int{},
+		}
+		outcome, err := p.Apply(context.Background(), bulkheadapi.HandlerContext{
+			CPUSetAdjustmentHandlerCtx: cpusetutil.CPUSetAdjustmentHandlerCtx{
+				MetaServer: &metaserver.MetaServer{MetaAgent: &agent.MetaAgent{PodFetcher: fetcher}},
+				Topology:   topo,
+				Mode:       cpusetutil.CPUSetAdjustmentModeAdmission,
+			},
+			DesiredView: &model.DesiredView{
+				CPUSetPartitionView: model.CPUSetPartitionView{
+					NonReclaimPool:          machine.NewCPUSet(0, 1),
+					ReclaimEffective:        machine.NewCPUSet(2, 3),
+					DesiredNonReclaimPool:   machine.NewCPUSet(0, 1),
+					DesiredReclaimEffective: machine.NewCPUSet(2, 3),
+					ReclaimEffectivePerNUMA: map[int]machine.CPUSet{
+						0: machine.NewCPUSet(2, 3),
+					},
+					ContainerCPUSetByPod: map[string]map[string]machine.CPUSet{
+						podUID: {"main": machine.NewCPUSet(2, 3)},
+					},
+				},
+				PoolOwners: map[model.CPUSetPoolIdentity]model.DesiredPoolOwner{},
+			},
+		})
+		var emptyErr *topology.UnsupportedEmptyTargetError
+		if errors.As(err, &emptyErr) {
+			t.Fatalf("unexpected UnsupportedEmptyTargetError: %v", err)
+		}
+		if err != nil {
+			t.Fatalf("Apply error = %v, want nil (deferred outcome)", err)
+		}
+		if outcome.Level != bulkheadapi.ConvergenceLevelDeferred {
+			t.Fatalf("outcome level = %v, want Deferred", outcome.Level)
+		}
+		if !strings.Contains(outcome.Note, "hold_reason=full_pending") {
+			t.Fatalf("outcome.Note = %q, want hold_reason=full_pending", outcome.Note)
+		}
+		if len(cg.writes) != 0 {
+			t.Fatalf("full_pending hold must perform zero writes, got %#v", cg.writes)
+		}
+	})
 }
 
 // A nested reclaim root (under a managed parent such as kubepods) still
-// auto-discovers its siblings in that parent directory. The root-parent gate is
-// the positive ownership condition, not a blanket disable.
+// auto-discovers its siblings in that parent directory.
 func TestCPUSetTopologyPluginDiscoverSiblingsNestedReclaimRoot(t *testing.T) {
 	t.Parallel()
 
@@ -2448,8 +2561,7 @@ func TestCPUSetTopologyPluginDiscoverSiblingsNestedReclaimRoot(t *testing.T) {
 }
 
 // Explicitly configured reclaim siblings are honored even when the reclaim
-// root is at the cgroup root (auto-discovery is off but configuration remains
-// the source of truth).
+// root is at the cgroup root.
 func TestCPUSetTopologyPluginConfiguredSiblingRetainedAtCgroupRoot(t *testing.T) {
 	t.Parallel()
 
@@ -2461,7 +2573,7 @@ func TestCPUSetTopologyPluginConfiguredSiblingRetainedAtCgroupRoot(t *testing.T)
 		},
 	}
 	got := p.mergeBulkheadReclaimSiblings(
-		nil, // auto-discovery disabled for top-level reclaim root
+		nil,
 		p.configuredBulkheadReclaimSiblings(),
 		&model.CPUSetPartitionView{},
 	)
@@ -2470,10 +2582,10 @@ func TestCPUSetTopologyPluginConfiguredSiblingRetainedAtCgroupRoot(t *testing.T)
 	}
 }
 
-// Mixed reclaim roots: one top-level (custom-reclaim-root, parent=root) must skip
-// auto-discovery entirely; a nested reclaim root (kubepods/offline-besteffort,
-// parent=kubepods) still auto-discovers its siblings. The root-parent gate is
-// per reclaim root, not global.
+// Mixed reclaim roots: BOTH the top-level reclaim root (custom-reclaim-root,
+// parent=root) and the nested reclaim root (kubepods/offline-besteffort,
+// parent=kubepods) auto-discover their siblings, while excluding kubepods
+// (primary & ancestor of nested reclaim root) and custom-reclaim-root.
 func TestCPUSetTopologyPluginDiscoverSiblingsMixedRoots(t *testing.T) {
 	t.Parallel()
 
@@ -2498,27 +2610,16 @@ func TestCPUSetTopologyPluginDiscoverSiblingsMixedRoots(t *testing.T) {
 	if err != nil {
 		t.Fatalf("discoverBulkheadReclaimSiblings: %v", err)
 	}
-	// Top-level "custom-reclaim-root" contributes no siblings. Nested
-	// "kubepods/offline-besteffort" contributes its kubepods siblings except the
-	// primary (kubepods) and the reclaim root itself.
-	want := []string{"kubepods/online-besteffort"}
-	if fmt.Sprintf("%v", got) != fmt.Sprintf("%v", want) {
-		t.Fatalf("auto-discovered siblings = %#v, want %#v (no root-level host cgroups)", got, want)
-	}
-	for _, rel := range got {
-		if strings.HasPrefix(rel, "system") || strings.HasPrefix(rel, "tiger") ||
-			strings.HasPrefix(rel, "kubedaemonsets") || strings.HasPrefix(rel, "k8s.io") {
-			t.Fatalf("auto-discovered siblings = %#v, must not include host system cgroup %q", got, rel)
-		}
+	want := []string{"k8s.io", "kubedaemonsets", "kubepods/online-besteffort", "system", "tiger"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("auto-discovered siblings = %#v, want %#v", got, want)
 	}
 }
 
-// r3231610 repro: even when discovery runs (nested reclaim root), the
-// system_service-owned rel (cfg.BulkheadSystemRelPath=system) and its subtree
-// must be excluded from auto-discovered reclaim siblings. Otherwise
-// cpuset_topology becomes a second owner of the system domain and projects
-// ReclaimEffective onto it during shared ramp-up, which the v1 planner rejects.
-func TestCPUSetTopologyPluginDiscoverSiblingsExcludesSystemOwnedNested(t *testing.T) {
+// BulkheadSystemRelPath must remain discoverable and mergeable: system_service
+// never calls ApplyCPUSet and relies on cpuset_topology to manage its cpuset
+// and publish AppliedView.RelProofByRel.
+func TestCPUSetTopologyPluginDiscoverSiblingsIncludesSystemRel(t *testing.T) {
 	t.Parallel()
 
 	cg := &fakeCgroupClient{
@@ -2541,82 +2642,34 @@ func TestCPUSetTopologyPluginDiscoverSiblingsExcludesSystemOwnedNested(t *testin
 	if err != nil {
 		t.Fatalf("discoverBulkheadReclaimSiblings: %v", err)
 	}
-	want := []string{"kubepods/online-besteffort"}
-	if fmt.Sprintf("%v", got) != fmt.Sprintf("%v", want) {
-		t.Fatalf("auto-discovered siblings = %#v, want %#v (system excluded)", got, want)
+	want := []string{"kubepods/online-besteffort", "kubepods/system"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("auto-discovered siblings = %#v, want %#v", got, want)
+	}
+
+	merged := p.mergeBulkheadReclaimSiblings(got, nil, &model.CPUSetPartitionView{})
+	if !reflect.DeepEqual(merged, want) {
+		t.Fatalf("merged siblings = %#v, want %#v", merged, want)
 	}
 }
 
-// Explicitly configured reclaim siblings are an operator contract: when the
-// operator lists the system rel path in BulkheadReclaimSiblingRelPaths, merge
-// honors it even though it coincides with cfg.BulkheadSystemRelPath.
-func TestCPUSetTopologyPluginConfiguredSystemSiblingRetained(t *testing.T) {
-	t.Parallel()
-
-	p := &CPUSetTopologyPlugin{
-		cfg: bulkheadconfig.BulkheadConfiguration{
-			BulkheadPrimaryRelPath:         "primary",
-			BulkheadReclaimRelPaths:        []string{"primary/reclaim"},
-			BulkheadReclaimSiblingRelPaths: []string{"system"},
-			BulkheadSystemRelPath:          "system",
-		},
-	}
-	got := p.mergeBulkheadReclaimSiblings(
-		[]string{"system"}, // discovered system must be dropped by the system-ownership filter
-		p.configuredBulkheadReclaimSiblings(),
-		&model.CPUSetPartitionView{},
-	)
-	if len(got) != 1 || got[0] != "system" {
-		t.Fatalf("merged siblings = %#v, want configured [system] retained despite system-ownership filter", got)
-	}
-}
-
-// r3231610 repro: discovered (auto) system_service-owned rels must be dropped
-// by merge even if discovery leaked them. The configured set is unaffected.
-func TestCPUSetTopologyPluginMergeDropsDiscoveredSystemOwned(t *testing.T) {
-	t.Parallel()
-
-	p := &CPUSetTopologyPlugin{
-		cfg: bulkheadconfig.BulkheadConfiguration{
-			BulkheadPrimaryRelPath:      "kubepods",
-			BulkheadReclaimRelPaths:     []string{"custom-reclaim-root"},
-			BulkheadReclaimNumaPrefixes: []string{"custom-reclaim-root/reclaimed-"},
-			BulkheadSystemRelPath:       "system",
-		},
-	}
-	got := p.mergeBulkheadReclaimSiblings(
-		[]string{"system", "system/kubelet", "tiger"},
-		nil,
-		&model.CPUSetPartitionView{},
-	)
-	for _, rel := range got {
-		if strings.HasPrefix(rel, "system") {
-			t.Fatalf("merged siblings = %#v, must drop discovered system-owned rel %q", got, rel)
-		}
-	}
-	if len(got) != 1 || got[0] != "tiger" {
-		t.Fatalf("merged siblings = %#v, want only non-system discovered [tiger]", got)
-	}
-}
-
-// Boundary: when no system rel path is configured (system_service disabled),
-// the system-ownership filter is inert and a rel literally named "system" is
-// treated as an ordinary discovered sibling.
-func TestCPUSetTopologyPluginNoSystemFilterWhenSystemRelUnset(t *testing.T) {
+// Strict ancestors of nested primary/reclaim/partition roots must never be
+// discovered or merged as reclaim siblings.
+func TestCPUSetTopologyPluginDiscoverSiblingsExcludesNestedPrimaryAncestors(t *testing.T) {
 	t.Parallel()
 
 	cg := &fakeCgroupClient{
 		children: map[string][]string{
-			"kubepods": {"offline-besteffort", "online-besteffort", "system"},
+			"": {"foo", "bar", "sandboxes", "tiger"},
 		},
 	}
 	p := &CPUSetTopologyPlugin{
 		cfg: bulkheadconfig.BulkheadConfiguration{
-			BulkheadPrimaryRelPath:        "kubepods",
-			BulkheadReclaimRelPaths:       []string{"kubepods/offline-besteffort"},
-			BulkheadReclaimNumaPrefixes:   []string{"kubepods/offline-besteffort/reclaimed-"},
-			EnableBulkheadReclaimSiblings: true,
-			// BulkheadSystemRelPath intentionally unset.
+			BulkheadPrimaryRelPath:         "foo/primary",
+			BulkheadReclaimRelPaths:        []string{"sandboxes"},
+			BulkheadPartitionRelPaths:      []string{"bar/partition"},
+			BulkheadReclaimSiblingRelPaths: []string{"foo", "bar"},
+			EnableBulkheadReclaimSiblings:  true,
 		},
 		cgroup: cg,
 	}
@@ -2625,10 +2678,369 @@ func TestCPUSetTopologyPluginNoSystemFilterWhenSystemRelUnset(t *testing.T) {
 	if err != nil {
 		t.Fatalf("discoverBulkheadReclaimSiblings: %v", err)
 	}
-	want := []string{"kubepods/online-besteffort", "kubepods/system"}
-	if fmt.Sprintf("%v", got) != fmt.Sprintf("%v", want) {
-		t.Fatalf("auto-discovered siblings = %#v, want %#v (no system-ownership filter)", got, want)
+	want := []string{"tiger"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("auto-discovered siblings = %#v, want %#v", got, want)
 	}
+	merged := p.mergeBulkheadReclaimSiblings(got, p.configuredBulkheadReclaimSiblings(), &model.CPUSetPartitionView{})
+	if !reflect.DeepEqual(merged, want) {
+		t.Fatalf("merged siblings = %#v, want %#v", merged, want)
+	}
+}
+
+// Transient auto-discovered siblings (e.g. transient-job-<pid>) that vanish
+// between ListChildren("") and snapshot must never be recreated by EnsureDir.
+// Instead, ENOENT triggers a stale replan and the next discovery pass omits the
+// vanished directory while configured siblings are still materialized.
+func TestCPUSetTopologyPluginDoesNotRecreateVanishedDiscoveredSibling(t *testing.T) {
+	t.Parallel()
+
+	listCalls := 0
+	var cg *fakeCgroupClient
+	cg = &fakeCgroupClient{
+		existing: map[string]bool{
+			"kubepods": true, "sandboxes": true, "sandboxes/reclaimed-0": true,
+			"tiger": true,
+			// "system" is explicitly configured and missing initially.
+			// "transient-job-999" already vanished before snapshot.
+		},
+		cpus: map[string]machine.CPUSet{
+			"kubepods":              machine.NewCPUSet(0, 1, 2, 3),
+			"sandboxes":             machine.NewCPUSet(0, 1, 2, 3),
+			"sandboxes/reclaimed-0": machine.NewCPUSet(0, 1, 2, 3),
+			"tiger":                 machine.NewCPUSet(0, 1, 2, 3),
+		},
+		children: map[string][]string{
+			"":          {"kubepods", "sandboxes", "tiger"},
+			"sandboxes": {"reclaimed-0"},
+		},
+		statErrors: map[string]error{
+			"system":            os.ErrNotExist,
+			"transient-job-999": syscall.ENOENT,
+		},
+		requireExistingForApply: true,
+		listChildrenHook: func(_ context.Context, rel string) ([]string, error) {
+			if rel == "" {
+				listCalls++
+				if listCalls == 1 {
+					return []string{"kubepods", "sandboxes", "tiger", "transient-job-999"}, nil
+				}
+			}
+			return append([]string(nil), cg.children[rel]...), nil
+		},
+		classifyHook: func(err error, _ topology.HierarchyOperation) topology.HierarchyErrorClass {
+			if errors.Is(err, syscall.ENOENT) || errors.Is(err, os.ErrNotExist) {
+				return topology.HierarchyErrorStale
+			}
+			return topology.HierarchyErrorInvalid
+		},
+	}
+
+	p := &CPUSetTopologyPlugin{
+		cfg: bulkheadconfig.BulkheadConfiguration{
+			BulkheadPrimaryRelPath:         "kubepods",
+			BulkheadReclaimRelPaths:        []string{"sandboxes"},
+			BulkheadReclaimNumaPrefixes:    []string{"sandboxes/reclaimed-"},
+			BulkheadReclaimSiblingRelPaths: []string{"system"},
+			EnableBulkheadReclaimSiblings:  true,
+			BulkheadSystemRelPath:          "system",
+			TopologyConvergenceBudget:      bulkheadconfig.DefaultConvergenceBudget(),
+			TopologyDrainSelection:         bulkheadconfig.DefaultDrainSelectionPolicy(),
+			AdmissionSafeDuration:          5 * time.Second,
+		},
+		cgroup: cg,
+	}
+
+	_, err := p.Apply(context.Background(), bulkheadapi.HandlerContext{
+		CPUSetAdjustmentHandlerCtx: cpusetutil.CPUSetAdjustmentHandlerCtx{
+			MetaServer: emptyLifecycleMetaServer(),
+			Topology: &machine.CPUTopology{CPUDetails: machine.CPUDetails{
+				0: {NUMANodeID: 0}, 1: {NUMANodeID: 0}, 2: {NUMANodeID: 0}, 3: {NUMANodeID: 0},
+			}},
+		},
+		DesiredView: &model.DesiredView{CPUSetPartitionView: model.CPUSetPartitionView{
+			NonReclaimPool:   machine.NewCPUSet(0, 1),
+			ReclaimEffective: machine.NewCPUSet(2, 3),
+			ReclaimEffectivePerNUMA: map[int]machine.CPUSet{
+				0: machine.NewCPUSet(2, 3),
+			},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	if listCalls < 2 {
+		t.Fatalf("expected stale replan to re-discover root children, listCalls=%d", listCalls)
+	}
+	if cg.existing["transient-job-999"] {
+		t.Fatalf("vanished auto-discovered sibling transient-job-999 must not be recreated")
+	}
+	for _, rel := range cg.ensureDirCalls {
+		if rel != "system" {
+			t.Fatalf("EnsureDir called for non-configured sibling %q; calls=%v", rel, cg.ensureDirCalls)
+		}
+	}
+	if !cg.existing["system"] {
+		t.Fatalf("configured sibling system was not materialized")
+	}
+	if got := cg.cpus["system"].String(); got != "2-3" {
+		t.Fatalf("system cpuset = %q, want 2-3", got)
+	}
+	if got := cg.cpus["tiger"].String(); got != "2-3" {
+		t.Fatalf("tiger cpuset = %q, want 2-3", got)
+	}
+}
+
+// Disabled reset on cgroup v1 widens auto-discovered top-level siblings back to
+// the full machine cpuset without recreating vanished transient siblings.
+func TestCPUSetTopologyPluginDisabledResetTopLevelDiscoveredSiblings(t *testing.T) {
+	t.Parallel()
+
+	p, cg, in, _ := newDisabledTransitionTestPlugin(
+		t,
+		cgroupclient.CgroupVersionV1,
+		"bulkhead-disabled-top-level-pod",
+		"bulkhead-disabled-top-level-container",
+	)
+	p.cfg.BulkheadReclaimSiblingRelPaths = nil
+	cg.existing["tiger"] = true
+	cg.existing["kubedaemonsets"] = true
+	cg.cpus["tiger"] = machine.NewCPUSet(2, 3)
+	cg.cpus["kubedaemonsets"] = machine.NewCPUSet(2, 3)
+	cg.statErrors = map[string]error{"transient-job-vanished": os.ErrNotExist}
+	cg.children[""] = append(cg.children[""], "tiger", "kubedaemonsets", "transient-job-vanished")
+
+	if err := p.CPUSetAdjustmentDisabledHandler(context.Background(), in); err != nil {
+		t.Fatalf("CPUSetAdjustmentDisabledHandler: %v", err)
+	}
+	for _, rel := range []string{"tiger", "kubedaemonsets"} {
+		if got := cg.writes[rel]; got != "0-3" {
+			t.Fatalf("sibling %q cpuset after disabled reset = %q, want 0-3; writes=%#v", rel, got, cg.writes)
+		}
+	}
+	if cg.existing["transient-job-vanished"] {
+		t.Fatalf("vanished sibling must not be recreated during disabled reset")
+	}
+	if len(cg.ensureDirCalls) != 0 {
+		t.Fatalf("auto-discovered siblings must not invoke EnsureDir during disabled reset, got %v", cg.ensureDirCalls)
+	}
+}
+
+func TestCPUSetTopologyPluginEnableThenDisableRestoresReclaimSiblingDescendants(t *testing.T) {
+	t.Parallel()
+
+	const (
+		podUID      = "bulkhead-host-desc-pod"
+		containerID = "bulkhead-host-desc-container"
+	)
+	containerRel := "kubepods/burstable/pod-uid/container-id"
+	pauseRel := "kubepods/burstable/pod-uid/pause"
+	registerRelativeCgroupPathHandlerForTest(t, cgcommon.RelativeCgroupPathHandler{
+		Name: "bulkhead-host-desc-" + podUID,
+		Handler: func(gotPodUID, gotContainerID string) (string, bool, error) {
+			if gotPodUID == podUID && gotContainerID == containerID {
+				return containerRel, false, nil
+			}
+			return "", true, nil
+		},
+	})
+
+	cg := &fakeCgroupClient{
+		version: cgroupclient.CgroupVersionV1,
+		existing: map[string]bool{
+			"kubepods":                   true,
+			"kubepods/burstable":         true,
+			"kubepods/burstable/pod-uid": true,
+			containerRel:                 true,
+			pauseRel:                     true,
+			"sandboxes":                  true,
+			"sandboxes/reclaimed-0":      true,
+			"tiger":                      true,
+			"tiger/service":              true,
+			"tiger/service/worker":       true,
+		},
+		cpus: map[string]machine.CPUSet{
+			"kubepods":                   machine.NewCPUSet(0, 1, 2, 3),
+			"kubepods/burstable":         machine.NewCPUSet(0, 1, 2, 3),
+			"kubepods/burstable/pod-uid": machine.NewCPUSet(0, 1),
+			containerRel:                 machine.NewCPUSet(0, 1),
+			pauseRel:                     machine.NewCPUSet(0, 1),
+			"sandboxes":                  machine.NewCPUSet(0, 1, 2, 3),
+			"sandboxes/reclaimed-0":      machine.NewCPUSet(0, 1, 2, 3),
+			"tiger":                      machine.NewCPUSet(0, 1, 2, 3),
+			"tiger/service":              machine.NewCPUSet(0, 1, 2, 3),
+			"tiger/service/worker":       machine.NewCPUSet(0, 1, 2, 3),
+		},
+		children: map[string][]string{
+			"":                           {"kubepods", "sandboxes", "tiger"},
+			"kubepods":                   {"burstable"},
+			"kubepods/burstable":         {"pod-uid"},
+			"kubepods/burstable/pod-uid": {"container-id", "pause"},
+			"sandboxes":                  {"reclaimed-0"},
+			"tiger":                      {"service"},
+			"tiger/service":              {"worker"},
+		},
+	}
+
+	topo := &machine.CPUTopology{
+		NumCPUs: 4, NumCores: 4, NumSockets: 1, NumNUMANodes: 1,
+		CPUDetails: machine.CPUDetails{
+			0: {NUMANodeID: 0}, 1: {NUMANodeID: 0}, 2: {NUMANodeID: 0}, 3: {NUMANodeID: 0},
+		},
+	}
+	pod := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{UID: types.UID(podUID), Name: "protected-pod"},
+		Status: v1.PodStatus{
+			QOSClass: v1.PodQOSBurstable,
+			ContainerStatuses: []v1.ContainerStatus{
+				{Name: "app", ContainerID: "containerd://" + containerID},
+			},
+		},
+	}
+	metaServer := &metaserver.MetaServer{
+		MetaAgent: &agent.MetaAgent{
+			PodFetcher: &strictSnapshotFetcher{
+				pods:         []*v1.Pod{pod},
+				containerIDs: map[string]string{podUID + "/app": containerID},
+			},
+		},
+	}
+	desired := &model.DesiredView{
+		CPUSetPartitionView: model.CPUSetPartitionView{
+			NonReclaimPool:   machine.NewCPUSet(0, 1),
+			ReclaimEffective: machine.NewCPUSet(2, 3),
+			ReclaimEffectivePerNUMA: map[int]machine.CPUSet{
+				0: machine.NewCPUSet(2, 3),
+			},
+			ContainerCPUSetByPod: map[string]map[string]machine.CPUSet{
+				podUID: {"app": machine.NewCPUSet(0, 1)},
+			},
+		},
+	}
+	p := &CPUSetTopologyPlugin{
+		cfg: bulkheadconfig.BulkheadConfiguration{
+			BulkheadPrimaryRelPath:        "kubepods",
+			BulkheadReclaimRelPaths:       []string{"sandboxes"},
+			BulkheadReclaimNumaPrefixes:   []string{"sandboxes/reclaimed-"},
+			EnableBulkheadReclaimSiblings: true,
+			TopologyConvergenceBudget:     bulkheadconfig.DefaultConvergenceBudget(),
+			TopologyDrainSelection:        bulkheadconfig.DefaultDrainSelectionPolicy(),
+			AdmissionSafeDuration:         5 * time.Second,
+		},
+		cgroup: cg,
+	}
+
+	in := bulkheadapi.HandlerContext{
+		CPUSetAdjustmentHandlerCtx: cpusetutil.CPUSetAdjustmentHandlerCtx{
+			MetaServer: metaServer,
+			Topology:   topo,
+		},
+		DesiredView: desired,
+	}
+	if _, err := p.Apply(context.Background(), in); err != nil {
+		t.Fatalf("Apply (enable): %v", err)
+	}
+	for _, rel := range []string{"tiger", "tiger/service", "tiger/service/worker"} {
+		if got := cg.cpus[rel].String(); got != "2-3" {
+			t.Fatalf("after enable %q cpuset = %q, want 2-3", rel, got)
+		}
+	}
+
+	// Clear recorded writes before verifying disabled reset leaves K8s leaves untouched.
+	cg.writes = map[string]string{}
+	if err := p.CPUSetAdjustmentDisabledHandler(context.Background(), in); err != nil {
+		t.Fatalf("CPUSetAdjustmentDisabledHandler: %v", err)
+	}
+	for _, rel := range []string{"tiger", "tiger/service", "tiger/service/worker"} {
+		if got := cg.cpus[rel].String(); got != "0-3" {
+			t.Fatalf("after disable %q cpuset = %q, want 0-3", rel, got)
+		}
+	}
+	for _, rel := range []string{containerRel, pauseRel} {
+		if got, written := cg.writes[rel]; written {
+			t.Fatalf("disabled reset must not write K8s leaf %q, wrote %q", rel, got)
+		}
+		if got := cg.cpus[rel].String(); got != "0-1" {
+			t.Fatalf("after disable K8s leaf %q cpuset = %q, want 0-1", rel, got)
+		}
+	}
+}
+
+func TestCollectReclaimSiblingSafeWidenRelsStopsOnCancelOrDeadline(t *testing.T) {
+	t.Parallel()
+
+	dag, err := topology.BuildDAG([]topology.NodeSpec{
+		{
+			Rel:         "tiger",
+			Role:        topology.TopoNodeRoleReclaimSibling,
+			Domain:      topology.DomainReclaim,
+			CPUs:        machine.NewCPUSet(0, 1, 2, 3),
+			TrustAnchor: true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("BuildDAG: %v", err)
+	}
+
+	t.Run("context canceled mid traversal", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithCancel(context.Background())
+		var listCalls []string
+		cg := &fakeCgroupClient{
+			children: map[string][]string{
+				"tiger":       {"svc-a", "svc-b"},
+				"tiger/svc-a": {"worker"},
+				"tiger/svc-b": {"worker"},
+			},
+			listChildrenHook: func(_ context.Context, rel string) ([]string, error) {
+				listCalls = append(listCalls, rel)
+				if rel == "tiger" {
+					cancel()
+				}
+				return map[string][]string{
+					"tiger":       {"svc-a", "svc-b"},
+					"tiger/svc-a": {"worker"},
+					"tiger/svc-b": {"worker"},
+				}[rel], nil
+			},
+		}
+		p := &CPUSetTopologyPlugin{cgroup: cg}
+		safeWiden := map[string]struct{}{}
+		err := p.collectReclaimSiblingSafeWidenRels(ctx, time.Time{}, dag, nil, nil, nil, nil, nil, safeWiden)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled", err)
+		}
+		if len(listCalls) != 1 || listCalls[0] != "tiger" {
+			t.Fatalf("ListChildren calls = %v, want only [tiger]", listCalls)
+		}
+		if len(safeWiden) != 0 {
+			t.Fatalf("safeWiden = %v, want empty after cancellation", safeWiden)
+		}
+	})
+
+	t.Run("deadline already expired", func(t *testing.T) {
+		t.Parallel()
+		now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+		listCalls := 0
+		cg := &fakeCgroupClient{
+			listChildrenHook: func(_ context.Context, rel string) ([]string, error) {
+				listCalls++
+				return nil, nil
+			},
+		}
+		p := &CPUSetTopologyPlugin{
+			cgroup: cg,
+			now:    func() time.Time { return now },
+		}
+		safeWiden := map[string]struct{}{}
+		err := p.collectReclaimSiblingSafeWidenRels(context.Background(), now, dag, nil, nil, nil, nil, nil, safeWiden)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("err = %v, want context.DeadlineExceeded", err)
+		}
+		if listCalls != 0 {
+			t.Fatalf("ListChildren calls = %d, want 0 when deadline expired", listCalls)
+		}
+	})
 }
 
 func TestCPUSetTopologyPluginAdmissionDeadlineStartsBeforeSiblingDiscovery(t *testing.T) {
