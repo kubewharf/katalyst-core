@@ -93,11 +93,38 @@ func validateReclaimNUMAPresence(
 	return nil
 }
 
+// defaultShareReturnableCPUSet returns the subset of candidateReclaim CPUs that
+// may be returned to the default share pool when disabled reclaim restores the
+// committed reclaim identity.
+func (p *DynamicPolicy) defaultShareReturnableCPUSet(
+	candidate state.PodEntries,
+	machineState state.NUMANodeMap,
+	residualFloor machine.CPUSet,
+	candidateReclaim machine.CPUSet,
+) machine.CPUSet {
+	returnable := candidateReclaim.Clone()
+	if p != nil && p.machine.machineInfo != nil && p.machine.machineInfo.CPUTopology != nil {
+		returnable = returnable.Intersection(
+			p.buildDefaultShareEligibleCPUSet(candidate, machineState, residualFloor))
+	}
+	for poolName, containerEntries := range candidate {
+		if poolName == commonstate.PoolNameShare || poolName == commonstate.PoolNameReclaim || !containerEntries.IsPoolEntry() {
+			continue
+		}
+		if poolEntry := containerEntries.GetPoolEntry(); poolEntry != nil {
+			returnable = returnable.Difference(poolEntry.AllocationResult)
+		}
+	}
+	return returnable.Difference(unionIsolatedCPUSet(dedicatedCPUSetFromPodEntries(candidate)))
+}
+
 // preserveCommittedReclaimPool freezes the last successful reclaim identity in
 // a new candidate. Disabled reclaim may stop service and expansion, but it must
 // not erase or relocate the cpuset that still backs existing offline workloads.
-func preserveCommittedReclaimPool(
+func (p *DynamicPolicy) preserveCommittedReclaimPool(
 	candidate, committed state.PodEntries,
+	machineState state.NUMANodeMap,
+	residualFloor machine.CPUSet,
 	allowSharedOverlap bool,
 ) error {
 	committedEntry := committed[commonstate.PoolNameReclaim][commonstate.FakedContainerName]
@@ -108,11 +135,15 @@ func preserveCommittedReclaimPool(
 	if !allowSharedOverlap && candidateEntry != nil {
 		shareEntry := candidate[commonstate.PoolNameShare][commonstate.FakedContainerName]
 		if shareEntry != nil {
+			returnable := p.defaultShareReturnableCPUSet(
+				candidate, machineState, residualFloor, candidateEntry.AllocationResult)
+			originalReturnable := p.defaultShareReturnableCPUSet(
+				candidate, machineState, residualFloor, candidateEntry.OriginalAllocationResult)
 			shareEntry.AllocationResult = shareEntry.AllocationResult.
-				Union(candidateEntry.AllocationResult).
+				Union(returnable).
 				Difference(committedEntry.AllocationResult)
 			shareEntry.OriginalAllocationResult = shareEntry.OriginalAllocationResult.
-				Union(candidateEntry.OriginalAllocationResult).
+				Union(originalReturnable).
 				Difference(committedEntry.OriginalAllocationResult)
 		}
 	}

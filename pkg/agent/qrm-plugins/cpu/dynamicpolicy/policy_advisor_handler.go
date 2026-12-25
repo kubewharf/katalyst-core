@@ -2355,8 +2355,9 @@ func (p *DynamicPolicy) pendingAdvisorStateMatchesCommitted(pending *pendingAdvi
 	candidate := pending.entries
 	if pending.dynamicConfig != nil && !pending.dynamicConfig.EnableReclaim {
 		candidate = pending.entries.Clone()
-		if preserveCommittedReclaimPool(
-			candidate, p.state.GetPodEntries(), pending.allowOverlap) != nil {
+		if p.preserveCommittedReclaimPool(
+			candidate, p.state.GetPodEntries(), p.state.GetMachineState(),
+			pending.residualFloor, pending.allowOverlap) != nil {
 			return false
 		}
 		if p.machine.machineInfo != nil && p.machine.machineInfo.CPUTopology != nil {

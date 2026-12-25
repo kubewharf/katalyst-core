@@ -505,3 +505,119 @@ func TestAllocateAdvisorSourceBlocksForCarveExcludesFrozenReclaim(t *testing.T) 
 	require.NoError(t, err)
 	require.True(t, blockCPUSet["source"].Intersection(frozen).IsEmpty(), "source=%s", blockCPUSet["source"])
 }
+
+func TestFrozenReclaimPrecommitWithExclusiveDedicatedLegacyOverlap(t *testing.T) {
+	t.Parallel()
+
+	// 96 CPUs across 2 NUMAs: NUMA0=0-23,48-71, NUMA1=24-47,72-95.
+	topology, err := machine.GenerateDummyCPUTopology(96, 2, 2)
+	require.NoError(t, err)
+	p, err := getTestDynamicPolicyWithoutInitialization(topology, t.TempDir())
+	require.NoError(t, err)
+
+	dynamicConf := p.config.dynamicConfig.GetDynamicConfiguration()
+	dynamicConf.EnableReclaim = false
+	dynamicConf.FillDefaultSharePoolWithNonReclaimCPUs = false
+
+	reserved := machine.NewCPUSet(24, 72)
+	p.config.reservedCPUs = reserved
+
+	numa0 := topology.CPUDetails.CPUsInNUMANodes(0)
+	numa1 := topology.CPUDetails.CPUsInNUMANodes(1)
+	dedicatedCPUs := numa0.Difference(machine.NewCPUSet(22, 23, 70, 71)) // leave leftover cores on exclusive NUMA 0
+	exclusiveLeftover := machine.NewCPUSet(22, 70)
+	frozenReclaim := machine.NewCPUSet(26, 74)
+	candidateReclaimNUMA1 := machine.NewCPUSet(28, 76)
+	wantShare := numa1.Difference(reserved).Difference(frozenReclaim)
+
+	committed := state.PodEntries{
+		"dedicated-pod": {
+			"main": {
+				AllocationMeta: commonstate.AllocationMeta{
+					PodUid:        "dedicated-pod",
+					ContainerName: "main",
+					QoSLevel:      consts.PodAnnotationQoSLevelDedicatedCores,
+					OwnerPoolName: commonstate.PoolNameDedicated,
+					Annotations: map[string]string{
+						consts.PodAnnotationMemoryEnhancementNumaBinding:   consts.PodAnnotationMemoryEnhancementNumaBindingEnable,
+						consts.PodAnnotationMemoryEnhancementNumaExclusive: consts.PodAnnotationMemoryEnhancementNumaExclusiveEnable,
+					},
+				},
+				AllocationResult:         dedicatedCPUs.Clone(),
+				OriginalAllocationResult: dedicatedCPUs.Clone(),
+			},
+		},
+		"shared-pod": {
+			"main": {
+				AllocationMeta: commonstate.AllocationMeta{
+					PodUid:        "shared-pod",
+					ContainerName: "main",
+					QoSLevel:      consts.PodAnnotationQoSLevelSharedCores,
+					OwnerPoolName: commonstate.PoolNameShare,
+				},
+				AllocationResult:         wantShare.Clone(),
+				OriginalAllocationResult: wantShare.Clone(),
+			},
+		},
+		commonstate.PoolNameReclaim: {
+			commonstate.FakedContainerName: {
+				AllocationMeta:           commonstate.GenerateGenericPoolAllocationMeta(commonstate.PoolNameReclaim),
+				AllocationResult:         frozenReclaim.Clone(),
+				OriginalAllocationResult: frozenReclaim.Clone(),
+			},
+		},
+		commonstate.PoolNameShare: {
+			commonstate.FakedContainerName: {
+				AllocationMeta:           commonstate.GenerateGenericPoolAllocationMeta(commonstate.PoolNameShare),
+				AllocationResult:         wantShare.Clone(),
+				OriginalAllocationResult: wantShare.Clone(),
+			},
+		},
+	}
+	require.NoError(t, p.normalizePendingCPUPartition(committed))
+	machineState, err := generateMachineStateFromPodEntries(topology, committed, p.state.GetMachineState())
+	require.NoError(t, err)
+	require.NoError(t, p.state.Commit(state.StateUpdate{
+		PodEntries:   committed,
+		MachineState: machineState,
+	}, state.CommitOptions{}))
+
+	// Simulate legacy overlap candidate where reclaim overlaps dedicated CPUs and
+	// leftover CPUs on exclusive NUMA 0, plus a different share-eligible core on NUMA 1.
+	candidateReclaim := machine.NewCPUSet(0, 1).Union(exclusiveLeftover).Union(candidateReclaimNUMA1)
+	candidateShare := wantShare.Difference(candidateReclaimNUMA1)
+	candidate := committed.Clone()
+	candidate[commonstate.PoolNameReclaim][commonstate.FakedContainerName].AllocationResult = candidateReclaim.Clone()
+	candidate[commonstate.PoolNameReclaim][commonstate.FakedContainerName].OriginalAllocationResult = candidateReclaim.Clone()
+	candidate[commonstate.PoolNameShare][commonstate.FakedContainerName].AllocationResult = candidateShare.Clone()
+	candidate[commonstate.PoolNameShare][commonstate.FakedContainerName].OriginalAllocationResult = candidateShare.Clone()
+	candidate["shared-pod"]["main"].AllocationResult = candidateShare.Clone()
+	candidate["shared-pod"]["main"].OriginalAllocationResult = candidateShare.Clone()
+
+	prepared, err := p.preparePendingCPUPartition(pendingCPUPartition{
+		expectedRevision:             p.state.GetRevision(),
+		entries:                      candidate,
+		allowOverlap:                 false,
+		disableDedicated:             false,
+		source:                       "advisor apply",
+		dynamicConfig:                dynamicConf,
+		validateDefaultShareResidual: true,
+	})
+	require.NoError(t, err)
+
+	gotReclaim := prepared.entries[commonstate.PoolNameReclaim][commonstate.FakedContainerName].AllocationResult
+	gotShare := prepared.entries[commonstate.PoolNameShare][commonstate.FakedContainerName].AllocationResult
+	require.True(t, gotReclaim.Equals(frozenReclaim), "reclaim=%s want=%s", gotReclaim, frozenReclaim)
+	require.True(t, gotShare.Equals(wantShare), "share=%s want=%s", gotShare, wantShare)
+	require.True(t, gotShare.Intersection(dedicatedCPUs).IsEmpty(), "share overlaps dedicated: %s", gotShare.Intersection(dedicatedCPUs))
+	require.True(t, gotShare.Intersection(numa0).IsEmpty(), "share overlaps exclusive NUMA 0: %s", gotShare.Intersection(numa0))
+	require.True(t, prepared.entries["shared-pod"]["main"].AllocationResult.Equals(wantShare))
+
+	require.True(t, p.pendingAdvisorStateMatchesCommitted(&pendingAdvisorState{
+		preCommitRevision: p.state.GetRevision(),
+		entries:           candidate,
+		allowOverlap:      false,
+		disableDedicated:  false,
+		dynamicConfig:     dynamicConf,
+	}))
+}
