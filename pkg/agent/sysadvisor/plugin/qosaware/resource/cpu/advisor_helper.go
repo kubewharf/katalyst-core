@@ -30,6 +30,7 @@ import (
 	"github.com/kubewharf/katalyst-core/pkg/agent/qrm-plugins/commonstate"
 	"github.com/kubewharf/katalyst-core/pkg/agent/qrm-plugins/cpu/dynamicpolicy/state"
 	"github.com/kubewharf/katalyst-core/pkg/agent/sysadvisor/plugin/qosaware/resource/cpu/assembler/headroomassembler"
+	"github.com/kubewharf/katalyst-core/pkg/agent/sysadvisor/plugin/qosaware/resource/cpu/assembler/headroomassembler/decorator"
 	"github.com/kubewharf/katalyst-core/pkg/agent/sysadvisor/plugin/qosaware/resource/cpu/assembler/provisionassembler"
 	"github.com/kubewharf/katalyst-core/pkg/agent/sysadvisor/plugin/qosaware/resource/cpu/cputypes"
 	"github.com/kubewharf/katalyst-core/pkg/agent/sysadvisor/plugin/qosaware/resource/cpu/region"
@@ -144,6 +145,22 @@ func (cra *cpuResourceAdvisor) initializeProvisionAssembler() error {
 	// construction: those arrive per-cycle inside ProvisionContext.Snapshot, built
 	// by assembleProvision. The initializer only captures long-lived dependencies.
 	cra.provisionAssembler = initializer(cra.conf, cra.extraConf, cra.metaCache, cra.metaServer, cra.emitter)
+
+	return nil
+}
+
+func (cra *cpuResourceAdvisor) decorateHeadroomAssembler() error {
+	decorateName := decorator.GetEnabledPlugin()
+	if len(decorateName) > 0 {
+		initializers := decorator.GetRegisteredInitializers()
+		decoratorInitializer, ok := initializers[decorateName]
+		if !ok {
+			return fmt.Errorf("unsupported headroom assembler decorator %v", decorateName)
+		}
+
+		general.Infof("cpu headroom assembler: decorated by %q", decorateName)
+		cra.headroomAssembler = decoratorInitializer(cra.headroomAssembler, cra.conf, cra.extraConf, cra.metaCache, cra.metaServer, cra.emitter)
+	}
 
 	return nil
 }
