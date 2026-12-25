@@ -2192,18 +2192,14 @@ func (p *CPUSetTopologyPlugin) PeriodicalHandler(
 		if err := p.cgroup.ApplySchedLoadBalance(ctx, "", schedLoadBalance); err != nil {
 			return fmt.Errorf("apply root cpuset.sched_load_balance=%t: %w", schedLoadBalance, err)
 		}
+	} else {
+		flag := cgcommon.CPUSetPartitionFlagMember
 		if enabled {
-			p.observeSchedDomainIsolation(ctx, in, cgVersion)
+			flag = cgcommon.CPUSetPartitionFlagRoot
 		}
-		return nil
-	}
-
-	flag := cgcommon.CPUSetPartitionFlagMember
-	if enabled {
-		flag = cgcommon.CPUSetPartitionFlagRoot
-	}
-	if err := p.applyBulkheadPartitionFlag(ctx, flag); err != nil {
-		return err
+		if err := p.applyBulkheadPartitionFlag(ctx, flag); err != nil {
+			return err
+		}
 	}
 	if enabled {
 		p.observeSchedDomainIsolation(ctx, in, cgVersion)
