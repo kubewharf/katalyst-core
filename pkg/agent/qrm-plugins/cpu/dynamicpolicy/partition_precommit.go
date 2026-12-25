@@ -105,14 +105,22 @@ func (p *DynamicPolicy) preparePendingCPUPartition(
 	if p.machine.machineInfo != nil {
 		topology = p.machine.machineInfo.CPUTopology
 	}
+	var baseMachineState state.NUMANodeMap
+	if pending.baseMachineState == nil {
+		baseMachineState = p.state.GetMachineState()
+	} else {
+		baseMachineState = pending.baseMachineState.Clone()
+	}
 	replacementBaseline := pending.entries
 	if !pending.dynamicConfig.EnableReclaim {
 		replacementBaseline = pending.entries.Clone()
-		if err := preserveCommittedReclaimPool(candidate, currentEntries, pending.allowOverlap); err != nil {
+		if err := p.preserveCommittedReclaimPool(
+			candidate, currentEntries, baseMachineState, pending.residualFloor, pending.allowOverlap); err != nil {
 			return nil, p.wrapPartitionPrecommitError(
 				pending.source, pending.expectedRevision, "preserve disabled reclaim identity", err)
 		}
-		if err := preserveCommittedReclaimPool(replacementBaseline, currentEntries, pending.allowOverlap); err != nil {
+		if err := p.preserveCommittedReclaimPool(
+			replacementBaseline, currentEntries, baseMachineState, pending.residualFloor, pending.allowOverlap); err != nil {
 			return nil, p.wrapPartitionPrecommitError(
 				pending.source, pending.expectedRevision, "preserve disabled reclaim baseline", err)
 		}
@@ -189,12 +197,6 @@ func (p *DynamicPolicy) preparePendingCPUPartition(
 				return nil, p.wrapPartitionPrecommitError(
 					pending.source, pending.expectedRevision, "revalidate steady reclaim after hooks", err)
 			}
-		}
-		baseMachineState := pending.baseMachineState
-		if baseMachineState == nil {
-			baseMachineState = p.state.GetMachineState()
-		} else {
-			baseMachineState = baseMachineState.Clone()
 		}
 		var err error
 		machineState, err = generateMachineStateFromPodEntries(

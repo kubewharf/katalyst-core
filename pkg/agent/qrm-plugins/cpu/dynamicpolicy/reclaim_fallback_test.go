@@ -22,6 +22,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/kubewharf/katalyst-api/pkg/consts"
+	"github.com/kubewharf/katalyst-core/pkg/agent/qrm-plugins/commonstate"
+	"github.com/kubewharf/katalyst-core/pkg/agent/qrm-plugins/cpu/dynamicpolicy/state"
 	"github.com/kubewharf/katalyst-core/pkg/config/agent/dynamic"
 	"github.com/kubewharf/katalyst-core/pkg/util/machine"
 )
@@ -204,4 +207,160 @@ func TestDynamicConfigPointerSwapDoesNotMutateCapturedSnapshot(t *testing.T) {
 	// The mode derived from the captured pointer is immutable for the attempt.
 	mode := reclaimFallbackMode{enableReclaim: captured.EnableReclaim, allowSharedOverlap: false, disableDedicatedOverlap: true}
 	assert.True(t, mode.strict())
+}
+
+func TestPreserveCommittedReclaimPoolFiltersIneligibleShareCPUs(t *testing.T) {
+	t.Parallel()
+
+	dedicatedMeta := commonstate.AllocationMeta{
+		PodUid:        "dedicated-pod",
+		ContainerName: "main",
+		QoSLevel:      consts.PodAnnotationQoSLevelDedicatedCores,
+		OwnerPoolName: commonstate.PoolNameDedicated,
+		Annotations: map[string]string{
+			consts.PodAnnotationMemoryEnhancementNumaBinding:   consts.PodAnnotationMemoryEnhancementNumaBindingEnable,
+			consts.PodAnnotationMemoryEnhancementNumaExclusive: consts.PodAnnotationMemoryEnhancementNumaExclusiveEnable,
+		},
+	}
+
+	t.Run("with_topology", func(t *testing.T) {
+		t.Parallel()
+		topo := mustTopology180(t) // NUMA0=0-89, NUMA1=90-179
+		p, err := getTestDynamicPolicyWithoutInitialization(topo, t.TempDir())
+		require.NoError(t, err)
+		p.config.reservedCPUs = machine.NewCPUSet(90, 91)
+
+		dedicatedCPUs := machine.NewCPUSet(0, 1, 2, 3)
+		exclusiveLeftover := machine.NewCPUSet(4, 5) // unallocated leftover on exclusive NUMA 0
+		reserved := machine.NewCPUSet(90, 91)
+		residualFloor := machine.NewCPUSet(92, 93)
+		namedPoolCPUs := machine.NewCPUSet(94, 95)
+		committedReclaim := machine.NewCPUSet(96, 97)
+		initialShare := machine.NewCPUSet(96, 97, 98, 99) // overlaps committedReclaim so difference is also verified
+		eligibleReclaim := machine.NewCPUSet(100, 101)
+
+		committed := state.PodEntries{
+			commonstate.PoolNameReclaim: {
+				commonstate.FakedContainerName: {
+					AllocationMeta:           commonstate.GenerateGenericPoolAllocationMeta(commonstate.PoolNameReclaim),
+					AllocationResult:         committedReclaim.Clone(),
+					OriginalAllocationResult: committedReclaim.Clone(),
+				},
+			},
+		}
+
+		candidateReclaim := dedicatedCPUs.Intersection(machine.NewCPUSet(0, 1)).
+			Union(exclusiveLeftover).
+			Union(reserved).
+			Union(residualFloor).
+			Union(namedPoolCPUs).
+			Union(eligibleReclaim)
+		candidate := state.PodEntries{
+			"dedicated-pod": {
+				"main": {
+					AllocationMeta:           dedicatedMeta,
+					AllocationResult:         dedicatedCPUs.Clone(),
+					OriginalAllocationResult: dedicatedCPUs.Clone(),
+					TopologyAwareAssignments: map[int]machine.CPUSet{0: dedicatedCPUs.Clone()},
+				},
+			},
+			"named": {
+				commonstate.FakedContainerName: {
+					AllocationMeta:           commonstate.GenerateGenericPoolAllocationMeta("named"),
+					AllocationResult:         namedPoolCPUs.Clone(),
+					OriginalAllocationResult: namedPoolCPUs.Clone(),
+				},
+			},
+			commonstate.PoolNameReclaim: {
+				commonstate.FakedContainerName: {
+					AllocationMeta:           commonstate.GenerateGenericPoolAllocationMeta(commonstate.PoolNameReclaim),
+					AllocationResult:         candidateReclaim.Clone(),
+					OriginalAllocationResult: candidateReclaim.Clone(),
+				},
+			},
+			commonstate.PoolNameShare: {
+				commonstate.FakedContainerName: {
+					AllocationMeta:           commonstate.GenerateGenericPoolAllocationMeta(commonstate.PoolNameShare),
+					AllocationResult:         initialShare.Clone(),
+					OriginalAllocationResult: initialShare.Clone(),
+				},
+			},
+		}
+
+		require.NoError(t, p.preserveCommittedReclaimPool(candidate, committed, state.NUMANodeMap{}, residualFloor, false))
+
+		wantReclaim := committedReclaim
+		wantShare := machine.NewCPUSet(98, 99, 100, 101)
+		assert.True(t, candidate[commonstate.PoolNameReclaim][commonstate.FakedContainerName].AllocationResult.Equals(wantReclaim))
+		gotShare := candidate[commonstate.PoolNameShare][commonstate.FakedContainerName]
+		assert.True(t, gotShare.AllocationResult.Equals(wantShare), "share=%s want=%s", gotShare.AllocationResult, wantShare)
+		assert.True(t, gotShare.OriginalAllocationResult.Equals(wantShare), "origShare=%s want=%s", gotShare.OriginalAllocationResult, wantShare)
+		assert.True(t, gotShare.AllocationResult.Intersection(dedicatedCPUs).IsEmpty())
+		assert.True(t, gotShare.AllocationResult.Intersection(exclusiveLeftover).IsEmpty())
+		assert.True(t, gotShare.AllocationResult.Intersection(reserved).IsEmpty())
+		assert.True(t, gotShare.AllocationResult.Intersection(residualFloor).IsEmpty())
+		assert.True(t, gotShare.AllocationResult.Intersection(namedPoolCPUs).IsEmpty())
+		assert.True(t, gotShare.AllocationResult.Intersection(committedReclaim).IsEmpty())
+	})
+
+	t.Run("nil_topology", func(t *testing.T) {
+		t.Parallel()
+		p := &DynamicPolicy{}
+
+		dedicatedCPUs := machine.NewCPUSet(0, 1)
+		namedPoolCPUs := machine.NewCPUSet(94, 95)
+		committedReclaim := machine.NewCPUSet(96, 97)
+		initialShare := machine.NewCPUSet(96, 97, 98, 99)
+		eligibleReclaim := machine.NewCPUSet(100, 101)
+
+		committed := state.PodEntries{
+			commonstate.PoolNameReclaim: {
+				commonstate.FakedContainerName: {
+					AllocationMeta:           commonstate.GenerateGenericPoolAllocationMeta(commonstate.PoolNameReclaim),
+					AllocationResult:         committedReclaim.Clone(),
+					OriginalAllocationResult: committedReclaim.Clone(),
+				},
+			},
+		}
+
+		candidateReclaim := dedicatedCPUs.Union(namedPoolCPUs).Union(eligibleReclaim)
+		candidate := state.PodEntries{
+			"dedicated-pod": {
+				"main": {
+					AllocationMeta:           dedicatedMeta,
+					AllocationResult:         dedicatedCPUs.Clone(),
+					OriginalAllocationResult: dedicatedCPUs.Clone(),
+				},
+			},
+			"named": {
+				commonstate.FakedContainerName: {
+					AllocationMeta:           commonstate.GenerateGenericPoolAllocationMeta("named"),
+					AllocationResult:         namedPoolCPUs.Clone(),
+					OriginalAllocationResult: namedPoolCPUs.Clone(),
+				},
+			},
+			commonstate.PoolNameReclaim: {
+				commonstate.FakedContainerName: {
+					AllocationMeta:           commonstate.GenerateGenericPoolAllocationMeta(commonstate.PoolNameReclaim),
+					AllocationResult:         candidateReclaim.Clone(),
+					OriginalAllocationResult: candidateReclaim.Clone(),
+				},
+			},
+			commonstate.PoolNameShare: {
+				commonstate.FakedContainerName: {
+					AllocationMeta:           commonstate.GenerateGenericPoolAllocationMeta(commonstate.PoolNameShare),
+					AllocationResult:         initialShare.Clone(),
+					OriginalAllocationResult: initialShare.Clone(),
+				},
+			},
+		}
+
+		require.NoError(t, p.preserveCommittedReclaimPool(candidate, committed, state.NUMANodeMap{}, machine.NewCPUSet(), false))
+
+		wantShare := machine.NewCPUSet(98, 99, 100, 101)
+		assert.True(t, candidate[commonstate.PoolNameReclaim][commonstate.FakedContainerName].AllocationResult.Equals(committedReclaim))
+		gotShare := candidate[commonstate.PoolNameShare][commonstate.FakedContainerName]
+		assert.True(t, gotShare.AllocationResult.Equals(wantShare), "share=%s want=%s", gotShare.AllocationResult, wantShare)
+		assert.True(t, gotShare.OriginalAllocationResult.Equals(wantShare), "origShare=%s want=%s", gotShare.OriginalAllocationResult, wantShare)
+	})
 }
