@@ -2098,6 +2098,7 @@ func (p *CPUSetTopologyPlugin) resetCPUSetTopology(
 	// ReclaimEffective, while keeping K8s pod/container classification intact.
 	if err := p.collectReclaimSiblingSafeWidenRels(
 		ctx,
+		adjustmentBudget.RemainingConvergenceBudget().Deadline,
 		dag,
 		expected,
 		protectedLeaves,
@@ -2444,6 +2445,7 @@ func (p *CPUSetTopologyPlugin) classifyFreshPodsForReset(
 
 func (p *CPUSetTopologyPlugin) collectReclaimSiblingSafeWidenRels(
 	ctx context.Context,
+	deadline time.Time,
 	dag *topology.TopoDAG,
 	expected map[string]machine.CPUSet,
 	protectedLeaves map[string]struct{},
@@ -2453,6 +2455,19 @@ func (p *CPUSetTopologyPlugin) collectReclaimSiblingSafeWidenRels(
 	safeWiden map[string]struct{},
 ) error {
 	if dag == nil {
+		return nil
+	}
+	nowFn := p.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	checkCancelled := func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if !deadline.IsZero() && !nowFn().Before(deadline) {
+			return context.DeadlineExceeded
+		}
 		return nil
 	}
 	nodes := dag.Nodes()
@@ -2480,6 +2495,9 @@ func (p *CPUSetTopologyPlugin) collectReclaimSiblingSafeWidenRels(
 	visited := map[string]struct{}{}
 	var walk func(parent string) error
 	walk = func(parent string) error {
+		if err := checkCancelled(); err != nil {
+			return err
+		}
 		if _, seen := visited[parent]; seen {
 			return nil
 		}
@@ -2493,6 +2511,9 @@ func (p *CPUSetTopologyPlugin) collectReclaimSiblingSafeWidenRels(
 			return fmt.Errorf("list reclaim sibling %q children: %w", parent, err)
 		}
 		for _, child := range children {
+			if err := checkCancelled(); err != nil {
+				return err
+			}
 			childRel := path.Clean(strings.Trim(path.Join(parent, child), "/"))
 			if childRel == "" || childRel == "." {
 				continue

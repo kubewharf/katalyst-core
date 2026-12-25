@@ -2966,6 +2966,81 @@ func TestCPUSetTopologyPluginEnableThenDisableRestoresReclaimSiblingDescendants(
 	}
 }
 
+func TestCollectReclaimSiblingSafeWidenRelsStopsOnCancelOrDeadline(t *testing.T) {
+	t.Parallel()
+
+	dag, err := topology.BuildDAG([]topology.NodeSpec{
+		{
+			Rel:         "tiger",
+			Role:        topology.TopoNodeRoleReclaimSibling,
+			Domain:      topology.DomainReclaim,
+			CPUs:        machine.NewCPUSet(0, 1, 2, 3),
+			TrustAnchor: true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("BuildDAG: %v", err)
+	}
+
+	t.Run("context cancelled mid traversal", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		var listCalls []string
+		cg := &fakeCgroupClient{
+			children: map[string][]string{
+				"tiger":       {"svc-a", "svc-b"},
+				"tiger/svc-a": {"worker"},
+				"tiger/svc-b": {"worker"},
+			},
+			listChildrenHook: func(_ context.Context, rel string) ([]string, error) {
+				listCalls = append(listCalls, rel)
+				if rel == "tiger" {
+					cancel()
+				}
+				return map[string][]string{
+					"tiger":       {"svc-a", "svc-b"},
+					"tiger/svc-a": {"worker"},
+					"tiger/svc-b": {"worker"},
+				}[rel], nil
+			},
+		}
+		p := &CPUSetTopologyPlugin{cgroup: cg}
+		safeWiden := map[string]struct{}{}
+		err := p.collectReclaimSiblingSafeWidenRels(ctx, time.Time{}, dag, nil, nil, nil, nil, nil, safeWiden)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled", err)
+		}
+		if len(listCalls) != 1 || listCalls[0] != "tiger" {
+			t.Fatalf("ListChildren calls = %v, want only [tiger]", listCalls)
+		}
+		if len(safeWiden) != 0 {
+			t.Fatalf("safeWiden = %v, want empty after cancellation", safeWiden)
+		}
+	})
+
+	t.Run("deadline already expired", func(t *testing.T) {
+		now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+		listCalls := 0
+		cg := &fakeCgroupClient{
+			listChildrenHook: func(_ context.Context, rel string) ([]string, error) {
+				listCalls++
+				return nil, nil
+			},
+		}
+		p := &CPUSetTopologyPlugin{
+			cgroup: cg,
+			now:    func() time.Time { return now },
+		}
+		safeWiden := map[string]struct{}{}
+		err := p.collectReclaimSiblingSafeWidenRels(context.Background(), now, dag, nil, nil, nil, nil, nil, safeWiden)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("err = %v, want context.DeadlineExceeded", err)
+		}
+		if listCalls != 0 {
+			t.Fatalf("ListChildren calls = %d, want 0 when deadline expired", listCalls)
+		}
+	})
+}
+
 func TestCPUSetTopologyPluginAdmissionDeadlineStartsBeforeSiblingDiscovery(t *testing.T) {
 	t.Parallel()
 	// This test asserts a 250ms wall-clock deadline. Do not run it in parallel
