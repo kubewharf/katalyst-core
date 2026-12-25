@@ -1899,6 +1899,79 @@ func Test_GetNicQueue2Irq(t *testing.T) {
 	})
 }
 
+func Test_GetNicQueue2IrqHinic3(t *testing.T) {
+	t.Parallel()
+
+	interruptsInfo := []NicInterruptInfo{
+		{Irq: 581, QueueStr: "eth0_qp0"},
+		{Irq: 582, QueueStr: "eth0_qp1"},
+		{Irq: 583, QueueStr: "eth0_qp2"},
+		{Irq: 717, QueueStr: "eth1_qp0"},
+	}
+
+	tests := []struct {
+		name     string
+		queueNum int
+		want     map[int]int
+		wantErr  bool
+	}{
+		{
+			name:     "queues are matched as nicName_qp<queue>",
+			queueNum: 2,
+			want:     map[int]int{0: 581, 1: 582},
+		},
+		{
+			name:     "queue index beyond queue num is dropped",
+			queueNum: 3,
+			want:     map[int]int{0: 581, 1: 582, 2: 583},
+		},
+		{
+			name:     "partial match is an error",
+			queueNum: 4,
+			wantErr:  true,
+		},
+	}
+
+	for _, tt := range tests {
+		tt := tt
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			nicInfo := &NicBasicInfo{
+				InterfaceInfo: InterfaceInfo{IfIndex: 3, Name: "eth0"},
+				Driver:        NicDriverHinic3,
+				QueueNum:      tt.queueNum,
+			}
+
+			rxQueue2Irq, txQueue2Irq, err := GetNicQueue2Irq(nicInfo, interruptsInfo)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("expect error, got rxQueue2Irq %+v", rxQueue2Irq)
+				}
+				return
+			}
+
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			if len(rxQueue2Irq) != len(tt.want) {
+				t.Fatalf("rxQueue2Irq = %+v, want %+v", rxQueue2Irq, tt.want)
+			}
+			for queue, irq := range tt.want {
+				if got := rxQueue2Irq[queue]; got != irq {
+					t.Fatalf("queue %d: irq = %d, want %d", queue, got, irq)
+				}
+			}
+
+			// one qp irq serves both directions, so there is no separate tx mapping
+			if len(txQueue2Irq) != 0 {
+				t.Fatalf("txQueue2Irq = %+v, want empty", txQueue2Irq)
+			}
+		})
+	}
+}
+
 func Test_GetIrqsAffinityCPUs(t *testing.T) {
 	PatchConvey("Test GetIrqsAffinityCPUs", t, func() {
 		PatchConvey("Scenario 1: Successfully obtain CPU affinity for multiple interrupts", func() {

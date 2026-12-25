@@ -46,6 +46,7 @@ const (
 	NicDriverI40E      = "i40e"
 	NicDriverIXGBE     = "ixgbe"
 	NicDriverGVE       = "gve"
+	NicDriverHinic3    = "hinic3"
 	NicDriverUnknown   = "unknownNicDriver"
 )
 
