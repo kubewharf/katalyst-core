@@ -78,10 +78,13 @@ type CPUSetTopologyPlugin struct {
 	// cgroup hierarchies. Production constructors leave it nil and use
 	// resolveContainerRelPathFromID directly through resolveContainerRelSafe.
 	resolveContainerRel func(podUID, containerID string) (string, error)
-	now                 func() time.Time
-	pendingProtections  map[string]pendingPodProtection
-	modeGateMu          sync.Mutex
-	modeGate            *topology.ModeGate
+	// readSchedStat is an optional test override for reading /proc/schedstat.
+	// Production instances leave it nil and read defaultProcSchedStatPath.
+	readSchedStat      func() ([]byte, error)
+	now                func() time.Time
+	pendingProtections map[string]pendingPodProtection
+	modeGateMu         sync.Mutex
+	modeGate           *topology.ModeGate
 
 	// resetComplete records whether the authoritative disabled reset has run
 	// since the plugin last observed a genuine enabled->disabled transition or a
@@ -2206,19 +2209,25 @@ func (p *CPUSetTopologyPlugin) PeriodicalHandler(
 	if enabled && in.EffectiveEnabled != nil && in.AppliedView == nil {
 		return nil
 	}
-	if p.cgroup.Version(ctx) == cgroupclient.CgroupVersionV1 {
+	cgVersion := p.cgroup.Version(ctx)
+	if cgVersion == cgroupclient.CgroupVersionV1 {
 		schedLoadBalance := !enabled
 		if err := p.cgroup.ApplySchedLoadBalance(ctx, "", schedLoadBalance); err != nil {
 			return fmt.Errorf("apply root cpuset.sched_load_balance=%t: %w", schedLoadBalance, err)
 		}
-		return nil
+	} else {
+		flag := cgcommon.CPUSetPartitionFlagMember
+		if enabled {
+			flag = cgcommon.CPUSetPartitionFlagRoot
+		}
+		if err := p.applyBulkheadPartitionFlag(ctx, flag); err != nil {
+			return err
+		}
 	}
-
-	flag := cgcommon.CPUSetPartitionFlagMember
 	if enabled {
-		flag = cgcommon.CPUSetPartitionFlagRoot
+		p.observeSchedDomainIsolation(ctx, in, cgVersion)
 	}
-	return p.applyBulkheadPartitionFlag(ctx, flag)
+	return nil
 }
 
 func (p *CPUSetTopologyPlugin) applyBulkheadPartitionFlag(ctx context.Context, flag cgcommon.CPUSetPartitionFlag) error {
