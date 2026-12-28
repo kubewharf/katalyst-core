@@ -115,6 +115,50 @@ func TestSetMemCompact(t *testing.T) {
 	SetMemCompact(conf, metrics.DummyMetrics{}, dynamicConf, metrics.DummyMetrics{}, metaServer)
 }
 
+func TestClampFragScoreWatermark(t *testing.T) {
+	for _, tc := range []struct {
+		in   int
+		want int
+	}{
+		{in: 0, want: 60},
+		{in: 59, want: 60},
+		{in: 60, want: 60},
+		{in: 80, want: 80},
+		{in: 99, want: 99},
+		{in: 100, want: fragScoreDisable},
+		{in: 101, want: fragScoreDisable},
+	} {
+		assert.Equal(t, tc.want, clampFragScoreWatermark(tc.in))
+	}
+}
+
+func TestSetMemCompactDisabledByScore(t *testing.T) {
+	metaServer, err := makeMetaServer()
+	require.NoError(t, err)
+
+	previousDelay := GetDelayTimes()
+	t.Cleanup(func() { SetDelayTimes(previousDelay) })
+
+	for _, tc := range []struct {
+		name      string
+		score     int
+		wantDelay int
+	}{
+		{name: "threshold below sentinel", score: 99, wantDelay: 0},
+		{name: "disable sentinel", score: 100, wantDelay: 1},
+		{name: "threshold above sentinel", score: 101, wantDelay: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Enabled scores consume the delay counter on this path without
+			// touching host sysctls; sentinel scores return before the counter.
+			SetDelayTimes(1)
+			conf, dynamicConf := makeFragMemCoreConf(true, tc.score)
+			SetMemCompact(conf, nil, dynamicConf, metrics.DummyMetrics{}, metaServer)
+			require.Equal(t, tc.wantDelay, GetDelayTimes())
+		})
+	}
+}
+
 func TestSetMemTHP(t *testing.T) {
 	t.Parallel()
 

@@ -18,7 +18,10 @@ package fragmem
 
 const (
 	fragScoreMin      = 60.0
-	fragScoreMax      = 95.0
+	fragScoreMax      = 100.0
+	// fragScoreMax is also the disable sentinel: memFragScoreAsync values that
+	// clamp to it (~100) disable user-space memory compaction.
+	fragScoreDisable  = 100
 	minFragScoreGap   = 8
 	delayCompactTimes = 10
 	sleepCompactTime  = 10
