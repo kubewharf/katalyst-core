@@ -165,8 +165,8 @@ func TestSetMemCompactDisabledByScore(t *testing.T) {
 		{name: "disable sentinel", score: 100, wantDelay: 1},
 		{name: "threshold above sentinel", score: 101, wantDelay: 1},
 	} {
+		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
-			tc := tc
 			t.Parallel()
 			isolateCompactDelay(t)
 
