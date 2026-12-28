@@ -61,7 +61,7 @@ func (o *MemoryAdvisorOptions) AddFlags(fs *pflag.FlagSet) {
 		"memory advisor plugins to use.")
 	fs.Var(&o.MinCriticalWatermark, "memory-advisor-min-critical-watermark", "min watermark to trigger reclaim")
 	fs.Var(&o.ReclaimedMemoryLimitMargin, "memory-advisor-reclaimed-memory-limit-margin",
-		"growth margin above active per-NUMA reclaimed memory usage; overrides the max ratio cap, bounded by NUMA total; 0 preserves existing behavior")
+		"growth margin above active per-NUMA reclaimed memory usage; overrides the max ratio cap, bounded by NUMA free-memory hard floor max(zone.Min, 0.25*zone.Low) and NUMA total; 0 preserves existing behavior")
 	o.MemoryAdvisorPluginsOptions.AddFlags(fs)
 }
 

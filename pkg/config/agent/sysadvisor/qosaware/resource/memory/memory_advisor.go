@@ -29,7 +29,9 @@ type MemoryAdvisorConfiguration struct {
 	MemoryAdvisorPlugins []types.MemoryAdvisorPluginName
 	MinCriticalWatermark int64
 	// ReclaimedMemoryLimitMargin reserves bytes above active per-NUMA reclaimed
-	// usage. Zero preserves the original memory limit calculation.
+	// usage, bounded so NUMA free memory is not budgeted below
+	// max(zone.Min, 0.25*zone.Low) and the limit does not exceed NUMA total.
+	// Zero preserves the original memory limit calculation.
 	ReclaimedMemoryLimitMargin int64
 	*plugins.MemoryAdvisorPluginsConfiguration
 }
