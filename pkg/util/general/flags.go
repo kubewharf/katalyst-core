@@ -37,18 +37,30 @@ func (r *ResourceList) String() string {
 }
 
 func (r *ResourceList) Set(value string) error {
+	updates := ResourceList{}
 	for _, s := range strings.Split(value, ",") {
-		if len(s) == 0 {
+		if strings.TrimSpace(s) == "" {
 			continue
 		}
-		arr := strings.SplitN(s, "=", 2)
-		if len(arr) == 2 {
-			parseQuantity, err := resource.ParseQuantity(arr[1])
-			if err != nil {
-				return err
-			}
-			(*r)[v1.ResourceName(strings.TrimSpace(arr[0]))] = parseQuantity
+		name, raw, ok := strings.Cut(s, "=")
+		name = strings.TrimSpace(name)
+		if !ok || name == "" {
+			return fmt.Errorf("invalid resource entry %q: expected name=quantity", s)
 		}
+		quantity, err := resource.ParseQuantity(raw)
+		if err != nil {
+			return err
+		}
+		updates[v1.ResourceName(name)] = quantity
+	}
+
+	// Apply the flag only after every entry has been parsed.
+	if len(updates) > 0 && *r == nil {
+		*r = updates
+		return nil
+	}
+	for name, quantity := range updates {
+		(*r)[name] = quantity
 	}
 	return nil
 }

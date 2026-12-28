@@ -19,6 +19,7 @@ package general
 import (
 	"testing"
 
+	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/assert"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -59,6 +60,42 @@ func TestResourceList_Set(t *testing.T) {
 			assert.Equal(t, tt.wantResource, r)
 		})
 	}
+}
+
+func TestResourceListRejectsMalformedEntries(t *testing.T) {
+	t.Parallel()
+
+	for _, value := range []string{"memory=2Gi,cpu:1", "=1", "  =1", "cpu=1,memory=bad"} {
+		value := value
+		t.Run(value, func(t *testing.T) {
+			t.Parallel()
+
+			resources := ResourceList{
+				v1.ResourceCPU:    resource.MustParse("4"),
+				v1.ResourceMemory: resource.MustParse("5Gi"),
+			}
+			fs := pflag.NewFlagSet("test", pflag.ContinueOnError)
+			fs.Var(&resources, "reserved-resource-for-allocate", "")
+
+			err := fs.Parse([]string{"--reserved-resource-for-allocate=" + value})
+			assert.Error(t, err)
+			assert.Equal(t, "cpu=4,memory=5Gi", resources.String())
+		})
+	}
+}
+
+func TestResourceListMergesRepeatedFlags(t *testing.T) {
+	t.Parallel()
+
+	var resources ResourceList
+	fs := pflag.NewFlagSet("test", pflag.ContinueOnError)
+	fs.Var(&resources, "reserved-resource-for-allocate", "")
+	err := fs.Parse([]string{
+		"--reserved-resource-for-allocate=cpu=4,memory=5Gi",
+		"--reserved-resource-for-allocate=,cpu=1,cpu=250m,",
+	})
+	assert.NoError(t, err)
+	assert.Equal(t, "cpu=250m,memory=5Gi", resources.String())
 }
 
 func TestResourceList_String(t *testing.T) {
