@@ -39,7 +39,6 @@ import (
 	"k8s.io/utils/ptr"
 
 	apiconsts "github.com/kubewharf/katalyst-api/pkg/consts"
-
 	"github.com/kubewharf/katalyst-core/pkg/agent/qrm-plugins/advisorsvc"
 	"github.com/kubewharf/katalyst-core/pkg/agent/qrm-plugins/commonstate"
 	cpuconsts "github.com/kubewharf/katalyst-core/pkg/agent/qrm-plugins/cpu/consts"

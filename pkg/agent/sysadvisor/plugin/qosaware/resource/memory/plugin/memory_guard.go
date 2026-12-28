@@ -133,6 +133,11 @@ func (mg *memoryGuard) Reconcile(status *types.MemoryPressureStatus) error {
 	dynamicConfig := mg.conf.GetDynamicConfiguration()
 	if !dynamicConfig.MemoryGuardConfiguration.Enable {
 		mg.reclaimMemoryLimit.Store(int64(reclaimMemoryUnlimited))
+		limits := make(map[int]int64, len(mg.numaBindingRelativeRootCgroupPaths))
+		for numaID := range mg.numaBindingRelativeRootCgroupPaths {
+			limits[numaID] = reclaimMemoryUnlimited
+		}
+		mg.numaBindingReclaimMemoryLimit.Store(limits)
 		mg.reconcileStatus.Store(reconcileStatusSucceeded)
 		general.InfoS("memory guard is disabled")
 		return nil

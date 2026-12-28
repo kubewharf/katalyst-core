@@ -53,7 +53,10 @@ type MalachiteMetricConfiguration struct{}
 
 type CgroupMetricConfiguration struct{}
 
-type KubeletMetricConfiguration struct{}
+type KubeletMetricConfiguration struct {
+	KubeletSummaryTimeout time.Duration
+	KubeletSummaryFull    bool
+}
 
 type RodanMetricConfiguration struct {
 	RodanServerPort int

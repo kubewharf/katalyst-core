@@ -18,6 +18,7 @@ package podkiller
 
 import (
 	"context"
+	stderrors "errors"
 	"fmt"
 	"math"
 	"strconv"
@@ -96,9 +97,27 @@ func (s *SynchronizedPodKiller) EvictPod(rp *rule.RuledEvictPod) error {
 		return fmt.Errorf("getGracefulDeletionPeriod for pod: %s/%s failed with error: %v", rp.Pod.Namespace, rp.Pod.Name, err)
 	}
 
-	err = s.killer.Evict(context.Background(), rp.Pod, gracePeriod, rp.Reason, rp.EvictionPluginName)
+	ctx := context.Background()
+	killer := s.killer
+	if router, ok := killer.(*ruleBasedKiller); ok {
+		killer, err = router.selectKiller(rp.Pod)
+		if err != nil {
+			return err
+		}
+	}
+	target := rp.Pod
+	if fixed, ok := killer.(FixedSourceKiller); ok {
+		target, err = fixed.ResolveEvictionTarget(ctx, rp.Pod.DeepCopy())
+		if err != nil {
+			return err
+		}
+		if target == nil || target.UID != rp.Pod.UID || target.Name != rp.Pod.Name || target.Namespace != rp.Pod.Namespace {
+			return fmt.Errorf("fixed-source eviction target identity changed")
+		}
+	}
+	err = killer.Evict(ctx, target, gracePeriod, rp.Reason, rp.EvictionPluginName)
 	if err != nil {
-		return fmt.Errorf("evict pod: %s/%s failed with error: %v", rp.Pod.Namespace, rp.Pod.Name, err)
+		return fmt.Errorf("evict pod: %s/%s failed with error: %w", rp.Pod.Namespace, rp.Pod.Name, err)
 	}
 
 	return nil
@@ -147,6 +166,8 @@ type evictPodInfo struct {
 	Pod    *v1.Pod
 	Reason string
 	Plugin string
+	// Only fixed-source backends are bound here; ordinary backends are selected by the worker.
+	Killer FixedSourceKiller
 }
 
 func getEvictPodInfo(rp *rule.RuledEvictPod) *evictPodInfo {
@@ -204,29 +225,54 @@ func (a *AsynchronizedPodKiller) EvictPod(rp *rule.RuledEvictPod) error {
 		return fmt.Errorf("getGracefulDeletionPeriod for pod: %s/%s failed with error: %v", rp.Pod.Namespace, rp.Pod.Name, err)
 	}
 	podKey := podKeyFunc(rp.Pod.Namespace, rp.Pod.Name, string(rp.Pod.UID))
+	info := getEvictPodInfo(rp)
+	selected := false
+	for {
+		a.Lock()
+		if a.processingPods[podKey] != nil {
+			var minOne int64 = math.MaxInt64
+			for recordedGracePeriod, recorded := range a.processingPods[podKey] {
+				// A shorter grace request must not replace an already bound backend.
+				if recorded.Killer != nil {
+					info.Killer = recorded.Killer
+					info.Pod = recorded.Pod
+				}
+				if recordedGracePeriod < minOne {
+					minOne = recordedGracePeriod
+				}
+			}
 
-	a.Lock()
-	if a.processingPods[podKey] != nil {
-		var minOne int64 = math.MaxInt64
-		for recordedGracePeriod := range a.processingPods[podKey] {
-			if recordedGracePeriod < minOne {
-				minOne = recordedGracePeriod
+			if gracePeriod >= minOne {
+				a.Unlock()
+				klog.Infof("[asynchronous] pod: %s/%s is being processed with smaller grace period, skip it", rp.Pod.Namespace, rp.Pod.Name)
+				return nil
 			}
 		}
 
-		if gracePeriod >= minOne {
+		if info.Killer == nil && !selected {
+			// Rules may call external code. Select outside the queue lock, then
+			// recheck deduplication and any binding committed while selecting.
 			a.Unlock()
-			klog.Infof("[asynchronous] pod: %s/%s is being processed with smaller grace period, skip it", rp.Pod.Namespace, rp.Pod.Name)
-			return nil
+			killer := a.killer
+			if router, ok := killer.(*ruleBasedKiller); ok {
+				killer, err = router.selectKiller(info.Pod)
+			}
+			info.Killer, _ = killer.(FixedSourceKiller)
+			selected = true
+			continue
 		}
-	}
+		if info.Killer == nil && err != nil {
+			a.Unlock()
+			return err
+		}
+		if a.processingPods[podKey] == nil {
+			a.processingPods[podKey] = make(map[int64]*evictPodInfo)
+		}
 
-	if a.processingPods[podKey] == nil {
-		a.processingPods[podKey] = make(map[int64]*evictPodInfo)
+		a.processingPods[podKey][gracePeriod] = info
+		a.Unlock()
+		break
 	}
-
-	a.processingPods[podKey][gracePeriod] = getEvictPodInfo(rp)
-	a.Unlock()
 
 	a.queue.AddRateLimited(evictionKeyFunc(podKey, gracePeriod))
 	return nil
@@ -274,16 +320,13 @@ func (a *AsynchronizedPodKiller) processNextItem() bool {
 		// Run the syncHandler, passing it the namespace/name string of the
 		// ExecDeploy resource to be synced.
 		if err, requeue := a.sync(key); err != nil {
-			// Put the item back on the workqueue to handle any transient errors.
-			klog.Warningf("[asynchronous] error syncing '%s': %s, requeuing", key, err.Error())
-
 			if requeue {
 				a.queue.AddRateLimited(key)
 			} else {
 				a.queue.Forget(obj)
 			}
 
-			return fmt.Errorf("error syncing '%s': %s, requeuing", key, err.Error())
+			return fmt.Errorf("error syncing %q (requeue=%t): %w", key, requeue, err)
 		}
 		// Finally, if no error occurs we Forget this item so it does not
 		// get queued again until another change happens.
@@ -316,6 +359,27 @@ func (a *AsynchronizedPodKiller) sync(key string) (retError error, requeue bool)
 			a.Unlock()
 		}
 	}()
+
+	a.RLock()
+	info := a.processingPods[podKey][gracePeriodSeconds]
+	a.RUnlock()
+	if info == nil {
+		return fmt.Errorf("[asynchronous] evict pod can't be found by podKey: %s and gracePeriodSeconds: %d", podKey, gracePeriodSeconds), false
+	}
+	if info.Killer != nil {
+		ctx := context.Background()
+		pod, err := info.Killer.ResolveEvictionTarget(ctx, info.Pod.DeepCopy())
+		if err != nil {
+			return err, !stderrors.Is(err, ErrEvictionRejected)
+		}
+		if pod == nil || pod.UID != info.Pod.UID || pod.Name != info.Pod.Name || pod.Namespace != info.Pod.Namespace {
+			return fmt.Errorf("fixed-source eviction target identity changed"), true
+		}
+		err = info.Killer.Evict(ctx, pod, gracePeriodSeconds, info.Reason, info.Plugin)
+		var outcome evictionOutcomeUnknown
+		unknown := stderrors.As(err, &outcome) && outcome.EvictionOutcomeUnknown()
+		return err, err != nil && !stderrors.Is(err, ErrEvictionRejected) && !unknown
+	}
 
 	// todo: actually, this function is safe enough without comparing with pod uid
 	//  if the same pod is created just after the last one exists

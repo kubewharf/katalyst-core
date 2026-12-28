@@ -17,6 +17,7 @@ limitations under the License.
 package metaserver
 
 import (
+	"fmt"
 	"time"
 
 	cliflag "k8s.io/component-base/cli/flag"
@@ -44,8 +45,11 @@ type MetricFetcherOptions struct {
 type (
 	MalachiteOptions struct{}
 	CgroupOptions    struct{}
-	KubeletOptions   struct{}
-	RodanOptions     struct {
+	KubeletOptions   struct {
+		SummaryTimeout time.Duration
+		SummaryFull    bool
+	}
+	RodanOptions struct {
 		ServerPort int
 	}
 )
@@ -64,7 +68,7 @@ func NewMetricFetcherOptions() *MetricFetcherOptions {
 
 		MalachiteOptions: &MalachiteOptions{},
 		CgroupOptions:    &CgroupOptions{},
-		KubeletOptions:   &KubeletOptions{},
+		KubeletOptions:   &KubeletOptions{SummaryTimeout: 10 * time.Second, SummaryFull: true},
 		RodanOptions: &RodanOptions{
 			ServerPort: defaultRodanServerPort,
 		},
@@ -85,12 +89,24 @@ func (o *MetricFetcherOptions) AddFlags(fss *cliflag.NamedFlagSets) {
 	fs.StringToIntVar(&o.ProvisionerIntervalSecs, "metric-provisioner-intervals", o.ProvisionerIntervalSecs,
 		"The metric provisioner collecting intervals for each individual provisioner")
 
+	fs.BoolVar(&o.KubeletOptions.SummaryFull, "kubelet-summary-full", o.KubeletOptions.SummaryFull,
+		"Collect full Summary including filesystems, volumes and container logs; set false only when these metrics are not needed")
+	fs.DurationVar(&o.KubeletOptions.SummaryTimeout, "kubelet-summary-timeout", o.KubeletOptions.SummaryTimeout,
+		"Request timeout for both full and CPU/memory Summary")
+
 	fs.IntVar(&o.RodanOptions.ServerPort, "rodan-server-port", o.RodanOptions.ServerPort,
 		"The rodan metric provisioner server port")
 }
 
 // ApplyTo fills up config with options
 func (o *MetricFetcherOptions) ApplyTo(c *metaserver.MetricConfiguration) error {
+	if o.KubeletOptions.SummaryTimeout <= 0 {
+		return fmt.Errorf("kubelet Summary timeout must be positive")
+	}
+	c.KubeletMetricConfiguration = &metaserver.KubeletMetricConfiguration{
+		KubeletSummaryTimeout: o.KubeletOptions.SummaryTimeout,
+		KubeletSummaryFull:    o.KubeletOptions.SummaryFull,
+	}
 	c.MetricInsurancePeriod = o.MetricInsurancePeriod
 	c.MetricProvisions = o.MetricProvisions
 

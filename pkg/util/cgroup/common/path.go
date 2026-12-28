@@ -406,9 +406,33 @@ func getContainerDefaultRelativeAbsCgroupPath(podUID, containerId string) (strin
 }
 
 func resolveContainerAbsCgroupPath(handlers []AbsoluteCgroupPathHandler, subsys, podUID, containerId string) (string, error) {
+	// Resolve source ownership before filesystem or CRI fallback probes. An
+	// owning handler's failure must not route the object to another runtime.
+	for _, handler := range handlers {
+		if !handler.SourceBound {
+			continue
+		}
+		if handler.Handler == nil {
+			return "", fmt.Errorf("source-bound absolute cgroup path Handler for %s is nil", handler.Name)
+		}
+		cgroupPath, skip, err := handler.Handler(subsys, podUID, containerId)
+		if skip && err == nil {
+			continue
+		}
+		if err != nil {
+			return "", fmt.Errorf("get absolute cgroup path by source-bound Handler %s: %w", handler.Name, err)
+		}
+		if cgroupPath == "" {
+			return "", fmt.Errorf("source-bound absolute cgroup path Handler %s returned an empty path", handler.Name)
+		}
+		return cgroupPath, nil
+	}
 	var operationalErrors []error
 	attempted := false
 	for _, handler := range handlers {
+		if handler.SourceBound {
+			continue
+		}
 		if handler.Handler == nil {
 			operationalErrors = append(operationalErrors,
 				fmt.Errorf("absolute cgroup path Handler for %s is nil", handler.Name))
@@ -447,9 +471,31 @@ func GetContainerAbsCgroupPath(subsys, podUID, containerId string) (string, erro
 }
 
 func resolveContainerRelativeCgroupPath(handlers []RelativeCgroupPathHandler, podUID, containerId string) (string, error) {
+	for _, handler := range handlers {
+		if !handler.SourceBound {
+			continue
+		}
+		if handler.Handler == nil {
+			return "", fmt.Errorf("source-bound relative cgroup path Handler for %s is nil", handler.Name)
+		}
+		cgroupPath, skip, err := handler.Handler(podUID, containerId)
+		if skip && err == nil {
+			continue
+		}
+		if err != nil {
+			return "", fmt.Errorf("get relative cgroup path by source-bound Handler %s: %w", handler.Name, err)
+		}
+		if cgroupPath == "" {
+			return "", fmt.Errorf("source-bound relative cgroup path Handler %s returned an empty path", handler.Name)
+		}
+		return cgroupPath, nil
+	}
 	var operationalErrors []error
 	attempted := false
 	for _, handler := range handlers {
+		if handler.SourceBound {
+			continue
+		}
 		if handler.Handler == nil {
 			operationalErrors = append(operationalErrors,
 				fmt.Errorf("relative cgroup path Handler for %s is nil", handler.Name))

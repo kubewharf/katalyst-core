@@ -17,6 +17,8 @@ limitations under the License.
 package options
 
 import (
+	"time"
+
 	"k8s.io/apimachinery/pkg/util/errors"
 	cliflag "k8s.io/component-base/cli/flag"
 
@@ -30,6 +32,7 @@ import (
 	"github.com/kubewharf/katalyst-core/cmd/katalyst-agent/app/options/reporter"
 	"github.com/kubewharf/katalyst-core/cmd/katalyst-agent/app/options/sysadvisor"
 	"github.com/kubewharf/katalyst-core/pkg/config"
+	evictionconfig "github.com/kubewharf/katalyst-core/pkg/config/agent/dynamic/adminqos/eviction"
 )
 
 // Options holds the configurations for collector agent.
@@ -116,7 +119,17 @@ func (o *Options) ApplyTo(c *config.Configuration) error {
 	errList = append(errList, o.MetaServerOptions.ApplyTo(c.MetaServerConfiguration))
 	errList = append(errList, o.QRMAdvisorOptions.ApplyTo(c.QRMAdvisorConfiguration))
 	errList = append(errList, o.genericEvictionOptions.ApplyTo(c.GenericEvictionConfiguration))
-	errList = append(errList, o.evictionOptions.ApplyTo(c.EvictionConfiguration))
+	if err := o.evictionOptions.ApplyTo(c.EvictionConfiguration); err != nil {
+		errList = append(errList, err)
+	} else if conf := c.GetDynamicConfiguration(); conf.SystemEvictionPolicy != nil {
+		policy, _ := evictionconfig.ParseSystemEvictionPolicy(*conf.SystemEvictionPolicy)
+		for _, source := range policy.Sources() {
+			if source == evictionconfig.SystemEvictionTriggerHostMemoryPSI {
+				errList = append(errList, c.HostMemoryPSI.ValidateSamplingPeriod(time.Duration(c.SystemPressureSyncPeriod)*time.Second))
+				break
+			}
+		}
+	}
 	errList = append(errList, o.genericReporterOptions.ApplyTo(c.GenericReporterConfiguration))
 	errList = append(errList, o.reporterPluginsOptions.ApplyTo(c.ReporterPluginsConfiguration))
 	errList = append(errList, o.genericSysAdvisorOptions.ApplyTo(c.GenericSysAdvisorConfiguration))

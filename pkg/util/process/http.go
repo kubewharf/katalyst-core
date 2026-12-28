@@ -305,11 +305,16 @@ func GetAndUnmarshal(url string, v interface{}) error {
 var getAndUnmarshalHTTPClient = NewDefaultHTTPClient()
 
 func GetAndUnmarshalWithContext(ctx context.Context, url string, v interface{}) error {
+	return GetAndUnmarshalWithClient(ctx, getAndUnmarshalHTTPClient, url, v)
+}
+
+// GetAndUnmarshalWithClient reuses response validation with a caller-owned client.
+func GetAndUnmarshalWithClient(ctx context.Context, client *http.Client, url string, v interface{}) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return err
 	}
-	resp, err := getAndUnmarshalHTTPClient.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return err
 	}

@@ -39,7 +39,7 @@ type MalachiteCgroupInfo struct {
 }
 
 type NetClsCg struct {
-	NetData NetClsCgData `json:"Net"`
+	NetData *NetClsCgData `json:"Net"`
 }
 
 type CPUStats struct {

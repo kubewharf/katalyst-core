@@ -271,9 +271,9 @@ func (m *MalachiteMetricsProvisioner) processContainerNetRelevantRate(podUID, co
 		netData *types.NetClsCgData
 	)
 
-	if cgStats.V1 != nil {
+	if cgStats.CgroupType == "V1" && cgStats.V1 != nil {
 		netData = cgStats.V1.NetCls
-	} else if cgStats.V2 != nil {
+	} else if cgStats.CgroupType == "V2" && cgStats.V2 != nil {
 		netData = cgStats.V2.NetCls
 	} else {
 		return

@@ -101,6 +101,7 @@ const (
 )
 
 const (
+	ProcZoneInfoPath     = "/proc/zoneinfo"
 	SystemNodeDir        = "/sys/devices/system/node/"
 	SystemCpuDir         = "/sys/devices/system/cpu/"
 	SystemL3CacheSubPath = "cache/index3/id"

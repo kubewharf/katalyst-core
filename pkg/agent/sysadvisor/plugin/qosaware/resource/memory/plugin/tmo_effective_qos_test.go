@@ -19,6 +19,7 @@ package plugin
 import (
 	"context"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -44,6 +45,9 @@ import (
 	"github.com/kubewharf/katalyst-core/pkg/util/metric"
 	"github.com/kubewharf/katalyst-core/pkg/util/native"
 )
+
+// transparentMemoryOffloadingTestMutex serializes tests that patch process-wide functions.
+var transparentMemoryOffloadingTestMutex sync.Mutex
 
 func TestTMOEffectiveQoSLevel(t *testing.T) {
 	t.Parallel()

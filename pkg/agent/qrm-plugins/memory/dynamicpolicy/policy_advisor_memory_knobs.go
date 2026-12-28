@@ -82,10 +82,9 @@ func (p *DynamicPolicy) queueAdvisorMemoryKnobs(rel string, values map[string]st
 		}
 		update.limit = strconv.FormatInt(limit, 10)
 		if limit == -1 {
-			if !p.cgroupOps.isCgroup2UnifiedMode() {
-				return fmt.Errorf("unlimited advisor memory limit is unsupported in cgroup v1")
+			if p.cgroupOps.isCgroup2UnifiedMode() {
+				update.limit = "max"
 			}
-			update.limit = "max"
 		}
 	}
 	if update.high == "" && update.limit == "" {
@@ -141,7 +140,7 @@ func (p *DynamicPolicy) queueAdvisorMemoryKnobs(rel string, values map[string]st
 				p.advisorMemoryKnobsLock.Unlock()
 			}()
 			err := p.applyAdvisorMemoryKnobs(ctx, stopCh, rel, &next, emitter)
-			if physicalErr := utilerrors.FilterOut(err, advisorMemoryKnobCancelled); physicalErr != nil {
+			if physicalErr := utilerrors.FilterOut(err, advisorMemoryKnobCancelled, os.IsNotExist); physicalErr != nil {
 				_ = emitter.StoreInt64(failureMetric, 1, metrics.MetricTypeNameRaw, failureTags...)
 				general.ErrorS(physicalErr, "apply advisor memory knobs failed", "cgroupPath", rel)
 			}

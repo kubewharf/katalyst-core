@@ -23,6 +23,7 @@ import (
 
 	corev1helpers "k8s.io/component-helpers/scheduling/corev1"
 	"k8s.io/klog/v2"
+	"k8s.io/kubernetes/pkg/apis/core/v1/helper/qos"
 
 	"github.com/kubewharf/katalyst-core/pkg/util/general"
 )
@@ -33,6 +34,12 @@ var (
 		apiconsts.PodAnnotationQoSLevelSharedCores:    1,
 		apiconsts.PodAnnotationQoSLevelDedicatedCores: 2,
 		apiconsts.PodAnnotationQoSLevelSystemCores:    3,
+	}
+
+	podNativeQoSRank = map[v1.PodQOSClass]int{
+		v1.PodQOSBestEffort: 0,
+		v1.PodQOSBurstable:  1,
+		v1.PodQOSGuaranteed: 2,
 	}
 
 	podSaleModeRank = map[string]int{
@@ -149,6 +156,14 @@ func PodQoSCmpFunc(i1, i2 interface{}) int {
 	return cmpRank(getPodQoSRank(p1), getPodQoSRank(p2))
 }
 
+// PodNativeQoSCmpFunc uses requests/limits instead of Status, which may be absent
+// on workload projections. Smaller ranks are evicted first.
+func PodNativeQoSCmpFunc(i1, i2 interface{}) int {
+	p1, p2 := i1.(*v1.Pod), i2.(*v1.Pod)
+
+	return cmpRank(getPodNativeQoSRank(p1), getPodNativeQoSRank(p2))
+}
+
 // PodSaleModeCmpFunc sorts pods by eviction sale mode priority.
 func PodSaleModeCmpFunc(i1, i2 interface{}) int {
 	p1, p2 := i1.(*v1.Pod), i2.(*v1.Pod)
@@ -186,6 +201,18 @@ func getPodQoSRank(pod *v1.Pod) int {
 	}
 
 	return len(podQoSRank)
+}
+
+func getPodNativeQoSRank(pod *v1.Pod) int {
+	if pod == nil || len(pod.Spec.Containers) == 0 {
+		return len(podNativeQoSRank)
+	}
+
+	if rank, ok := podNativeQoSRank[qos.GetPodQOS(pod)]; ok {
+		return rank
+	}
+
+	return len(podNativeQoSRank)
 }
 
 func getPodSaleModeRank(pod *v1.Pod, annotationKey string) int {

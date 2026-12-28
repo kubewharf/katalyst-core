@@ -18,7 +18,7 @@ package memory
 
 import (
 	"context"
-	"sync"
+	"os"
 	"testing"
 	"time"
 
@@ -63,8 +63,6 @@ var (
 
 	highPriority int32 = 100000
 	lowPriority  int32 = 50000
-
-	hostZoneInfoFileMu sync.Mutex
 )
 
 func makeConf() *config.Configuration {
@@ -93,17 +91,22 @@ func makeSystemPressureEvictionPlugin(conf *config.Configuration) (*SystemPressu
 	if err != nil {
 		return nil, err
 	}
-
 	metaServer := makeMetaServer()
-	metaServer.KatalystMachineInfo = &machine.KatalystMachineInfo{
-		CPUTopology: cpuTopology,
-	}
+	metaServer.KatalystMachineInfo = &machine.KatalystMachineInfo{CPUTopology: cpuTopology}
 	metaServer.MetricsFetcher = metric.NewFakeMetricsFetcher(metrics.DummyMetrics{})
 
 	plugin := NewSystemPressureEvictionPlugin(nil, nil, metaServer, metrics.DummyMetrics{}, conf)
 	res := plugin.(*SystemPressureEvictionPlugin)
+	// Tests that select a NUMA supply their own zoneinfo instead of using the host.
+	res.zoneInfoFile = os.DevNull
+	setWatermarkTestSample(res, uint64(systemTotal), uint64(systemTotal), int64(scaleFactor))
+	setKswapdTestSample(res, 0, time.Now())
 
 	return res, nil
+}
+
+func setKswapdTestSample(p *SystemPressureEvictionPlugin, counter uint64, at time.Time) {
+	p.readKswapdSteal = func() (uint64, time.Time, error) { return counter, at, nil }
 }
 
 func TestNewSystemPressureEvictionPlugin(t *testing.T) {
@@ -135,8 +138,6 @@ func TestSystemPressureEvictionPlugin_ThresholdMet(t *testing.T) {
 	assert.NotNil(t, fakeMetricsFetcher)
 
 	start := time.Now()
-	fakeMetricsFetcher.SetNodeMetric(consts.MetricMemTotalSystem, utilMetric.MetricData{Value: float64(systemTotal), Time: &start})
-	fakeMetricsFetcher.SetNodeMetric(consts.MetricMemScaleFactorSystem, utilMetric.MetricData{Value: float64(scaleFactor), Time: &start})
 
 	tests := []struct {
 		name                      string
@@ -203,8 +204,8 @@ func TestSystemPressureEvictionPlugin_ThresholdMet(t *testing.T) {
 	}
 	for _, tt := range tests {
 		now := start.Add(time.Duration(tt.round) * plugin.syncPeriod)
-		fakeMetricsFetcher.SetNodeMetric(consts.MetricMemFreeSystem, utilMetric.MetricData{Value: tt.systemFree, Time: &now})
-		fakeMetricsFetcher.SetNodeMetric(consts.MetricMemKswapdstealSystem, utilMetric.MetricData{Value: tt.systemKswapSteal, Time: &now})
+		setWatermarkTestSample(plugin, uint64(tt.systemFree), uint64(systemTotal), int64(scaleFactor))
+		setKswapdTestSample(plugin, uint64(tt.systemKswapSteal), now)
 
 		plugin.detectSystemPressures(context.TODO())
 		metResp, err := plugin.ThresholdMet(context.TODO(), &pluginapi.GetThresholdMetRequest{})
@@ -218,21 +219,13 @@ func TestSystemPressureEvictionPlugin_ThresholdMet(t *testing.T) {
 			assert.Equal(t, tt.wantCondition, metResp.Condition)
 		}
 
-		assert.Equal(t, tt.wantIsUnderSystemPressure, plugin.isUnderSystemPressure)
-		assert.Equal(t, tt.wantSystemAction, plugin.systemAction)
+		assert.Equal(t, tt.wantIsUnderSystemPressure, plugin.evictionTriggered || plugin.reclaimedEvictionTriggered)
+		assert.Equal(t, tt.wantSystemAction, plugin.evictionAction())
 	}
 }
 
 func TestSystemPressureEvictionPlugin_GetTopEvictionPods(t *testing.T) {
 	t.Parallel()
-
-	hostZoneInfoFileMu.Lock()
-	original := hostZoneInfoFile
-	hostZoneInfoFile = "test"
-	defer func() {
-		hostZoneInfoFile = original
-		hostZoneInfoFileMu.Unlock()
-	}()
 
 	plugin, err := makeSystemPressureEvictionPlugin(makeConf())
 	assert.NoError(t, err)
@@ -278,29 +271,10 @@ func TestSystemPressureEvictionPlugin_GetTopEvictionPods(t *testing.T) {
 		},
 	}
 
-	bePodUsageNuma := []map[int]float64{
-		{
-			0: 1 * 1024 * 1024 * 1024,
-			1: 9 * 1024 * 1024 * 1024,
-			2: 1 * 1024,
-			3: 1 * 1024,
-		},
-		{
-			0: 4 * 1024 * 1024 * 1024,
-			1: 1 * 1024 * 1024 * 1024,
-			2: 1 * 1024,
-			3: 1 * 1024,
-		},
-	}
-
 	now := time.Now()
 	for i, pod := range bePods {
-		for numaID, usage := range bePodUsageNuma[i] {
-			fakeMetricsFetcher.SetContainerNumaMetric(string(pod.UID), pod.Spec.Containers[0].Name, numaID, consts.MetricsMemTotalPerNumaContainer, utilMetric.MetricData{Value: usage, Time: &now})
-		}
-	}
-	for numaID, numaTotal := range numaTotalMap {
-		fakeMetricsFetcher.SetNumaMetric(numaID, consts.MetricMemTotalNuma, utilMetric.MetricData{Value: numaTotal, Time: &now})
+		usage := float64((10 - 5*i) * 1024 * 1024 * 1024)
+		fakeMetricsFetcher.SetContainerMetric(string(pod.UID), pod.Spec.Containers[0].Name, consts.MetricMemUsageContainer, utilMetric.MetricData{Value: usage, Time: &now})
 	}
 
 	tests := []struct {
@@ -341,8 +315,10 @@ func TestSystemPressureEvictionPlugin_GetTopEvictionPods(t *testing.T) {
 	}
 
 	for _, tt := range tests {
-		plugin.isUnderSystemPressure = tt.isUnderSystemPressure
-		plugin.systemAction = tt.systemAction
+		plugin.detectionConfig = plugin.dynamicConfig.GetDynamicConfiguration()
+		plugin.detectionTime = time.Now()
+		plugin.evictionTriggered = tt.isUnderSystemPressure && tt.systemAction == actionEviction
+		plugin.reclaimedEvictionTriggered = tt.isUnderSystemPressure && tt.systemAction == actionReclaimedEviction
 		plugin.lastEvictionTime = tt.lastEvictionTime
 		resp, err := plugin.GetTopEvictionPods(context.TODO(), &pluginapi.GetTopEvictionPodsRequest{
 			ActivePods:    bePods,

@@ -35,6 +35,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/events"
+	"k8s.io/kubernetes/pkg/apis/core/v1/helper/qos"
 	clocks "k8s.io/utils/clock"
 
 	"github.com/kubewharf/katalyst-api/pkg/apis/node/v1alpha1"
@@ -84,6 +85,7 @@ const (
 
 	MetricsPodLabelPrefix      = "pod"
 	MetricsPodAnnotationPrefix = "pod_anno"
+	metricsTagKeyNativeQoS     = "native_qos"
 
 	evictionManagerHealthCheckName = "eviction_manager_sync"
 	reportTaintHealthCheckName     = "eviction_manager_report_taint"
@@ -106,8 +108,9 @@ type EvictionManger struct {
 	conf          *pkgconfig.Configuration
 	genericClient *client.GenericClientSet
 
-	endpointLock  sync.RWMutex
-	conditionLock sync.RWMutex
+	endpointLock   sync.RWMutex
+	conditionLock  sync.RWMutex
+	collectionLock sync.Mutex
 
 	// clock is an interface that provides time related functionality in a way that makes it
 	// easy to test the code.
@@ -373,7 +376,7 @@ func (m *EvictionManger) sync(ctx context.Context) {
 	general.Infof(" currently, there are %v active pods", len(activePods))
 	_ = m.emitter.StoreInt64(MetricsNameRunningPodCNT, int64(len(activePods)), metrics.MetricTypeNameRaw)
 
-	pods := native.FilterOutSkipEvictionPods(activePods, m.conf.EvictionSkippedAnnotationKeys, m.conf.EvictionSkippedLabelKeys)
+	pods := m.filterEvictionCandidates(activePods)
 	general.Infof(" currently, there are %v candidate pods", len(pods))
 	_ = m.emitter.StoreInt64(MetricsNameCandidatePodCNT, int64(len(pods)), metrics.MetricTypeNameRaw)
 
@@ -397,45 +400,76 @@ func (m *EvictionManger) sync(ctx context.Context) {
 	}
 }
 
+func (m *EvictionManger) filterEvictionCandidates(pods []*v1.Pod) []*v1.Pod {
+	pods = native.FilterOutSkipEvictionPods(pods, m.conf.EvictionSkippedAnnotationKeys, m.conf.EvictionSkippedLabelKeys)
+	return m.killStrategy.FilterPods(pods)
+}
+
 func (m *EvictionManger) collectEvictionResult(ctx context.Context, pods []*v1.Pod) (*evictionRespCollector, error) {
+	// Only one collection owns a round; endpoint lifecycle never waits on RPCs.
+	m.collectionLock.Lock()
+	defer m.collectionLock.Unlock()
 	dynamicConfig := m.conf.GetDynamicConfiguration()
 	collector := newEvictionRespCollector(dynamicConfig.DryRun, m.conf, m.emitter)
 	var errList []error
 
 	m.endpointLock.RLock()
-	for pluginName, ep := range m.endpoints {
-		_ = m.emitter.StoreInt64(MetricsNameEvictionPluginCalled, 1, metrics.MetricTypeNameCount,
-			metrics.MetricTag{Key: "name", Val: pluginName})
-
-		getEvictResp, err := ep.GetEvictPods(ctx, &pluginapi.GetEvictPodsRequest{
-			ActivePods: pods,
-		})
-		if err != nil {
-			general.Errorf(" calling GetEvictPods of plugin: %s failed with error: %v", pluginName, err)
-			errList = append(errList, err)
-		} else if getEvictResp == nil {
-			general.Errorf(" calling GetEvictPods of plugin: %s and getting nil resp", pluginName)
-		} else {
-			general.Infof(" GetEvictPods of plugin: %s with %d pods to evict", pluginName, len(getEvictResp.EvictPods))
-			collector.collectEvictPods(dynamicConfig.DryRun, pluginName, getEvictResp)
-		}
-
-		metResp, err := ep.ThresholdMet(ctx, &pluginapi.GetThresholdMetRequest{
-			ActivePods: pods,
-		})
-		if err != nil {
-			general.Errorf(" calling ThresholdMet of plugin: %s failed with error: %v", pluginName, err)
-			errList = append(errList, err)
-			continue
-		} else if metResp == nil {
-			general.Errorf(" calling ThresholdMet of plugin: %s and getting nil resp", pluginName)
-			continue
-		}
-
-		collector.collectMetThreshold(dynamicConfig.DryRun, pluginName, metResp)
+	endpoints := make(map[string]endpointpkg.Endpoint, len(m.endpoints))
+	for name, ep := range m.endpoints {
+		endpoints[name] = ep
 	}
 	m.endpointLock.RUnlock()
+	type pluginResult struct {
+		name                   string
+		evict                  *pluginapi.GetEvictPodsResponse
+		threshold              *pluginapi.ThresholdMetResponse
+		evictErr, thresholdErr error
+	}
+	// Concurrency is bounded by the already registered endpoint set. Each
+	// endpoint has one worker and retains its existing RPC deadlines/order.
+	results := make(chan pluginResult, len(endpoints))
+	var workers sync.WaitGroup
+	for name, ep := range endpoints {
+		if ep == nil {
+			continue
+		}
+		workers.Add(1)
+		go func(name string, ep endpointpkg.Endpoint) {
+			defer workers.Done()
+			_ = m.emitter.StoreInt64(MetricsNameEvictionPluginCalled, 1, metrics.MetricTypeNameCount,
+				metrics.MetricTag{Key: "name", Val: name})
+			evict, evictErr := ep.GetEvictPods(ctx, &pluginapi.GetEvictPodsRequest{ActivePods: pods})
+			threshold, thresholdErr := ep.ThresholdMet(ctx, &pluginapi.GetThresholdMetRequest{ActivePods: pods})
+			results <- pluginResult{name: name, evict: evict, threshold: threshold, evictErr: evictErr, thresholdErr: thresholdErr}
+		}(name, ep)
+	}
+	workers.Wait()
+	close(results)
+	for result := range results {
+		pluginName, ep := result.name, endpoints[result.name]
+		m.endpointLock.RLock()
+		current := m.endpoints[pluginName] == ep
+		m.endpointLock.RUnlock()
+		if !current || ep.IsStopped() || ctx.Err() != nil {
+			continue
+		}
+		if result.evictErr != nil {
+			general.Errorf("calling GetEvictPods of plugin: %s failed with error: %v", pluginName, result.evictErr)
+			errList = append(errList, result.evictErr)
+		} else if result.evict != nil {
+			collector.collectEvictPods(dynamicConfig.DryRun, pluginName, result.evict)
+		}
+		if result.thresholdErr != nil {
+			general.Errorf("calling ThresholdMet of plugin: %s failed with error: %v", pluginName, result.thresholdErr)
+			errList = append(errList, result.thresholdErr)
+		} else if result.threshold != nil {
+			collector.collectMetThreshold(dynamicConfig.DryRun, pluginName, result.threshold)
+		}
+	}
 
+	if ctx.Err() != nil || m.conf.GetDynamicConfiguration() != dynamicConfig {
+		return newEvictionRespCollector(m.conf.GetDynamicConfiguration().DryRun, m.conf, m.emitter), ctx.Err()
+	}
 	// track when a threshold was first observed
 	now := m.clock.Now()
 	thresholdsFirstObservedAt := thresholdsFirstObservedAt(collector.currentMetThresholds, m.thresholdsFirstObservedAt, now)
@@ -464,18 +498,21 @@ func (m *EvictionManger) collectEvictionResult(ctx context.Context, pods []*v1.P
 		}
 
 		m.endpointLock.RLock()
-		if m.endpoints[pluginName] == nil {
-			general.Errorf(" pluginName points to nil endpoint, can't handle threshold from it")
+		ep := m.endpoints[pluginName]
+		currentEndpoint := ep != nil && ep == endpoints[pluginName]
+		m.endpointLock.RUnlock()
+		if !currentEndpoint || ep.IsStopped() {
+			continue
 		}
 
 		activePods := pods
 		candidateEvictionRecords := make([]*pluginapi.EvictionRecord, 0, len(threshold.CandidatePods))
 		if len(threshold.CandidatePods) > 0 {
-			// use candidate pods as active pods if they are not empty
-			activePods = threshold.CandidatePods
+			// Candidate overrides must not restore protected pods or occupy TopN.
+			activePods = m.filterEvictionCandidates(threshold.CandidatePods)
 
-			// get eviction records for all candidate pods
-			for _, pod := range threshold.CandidatePods {
+			// get eviction records only for the filtered candidates
+			for _, pod := range activePods {
 				if r, ok := records[string(pod.UID)]; ok {
 					candidateEvictionRecords = append(candidateEvictionRecords, r)
 				}
@@ -489,13 +526,18 @@ func (m *EvictionManger) collectEvictionResult(ctx context.Context, pods []*v1.P
 			forceEvict = true
 		}
 
-		resp, err := m.endpoints[pluginName].GetTopEvictionPods(context.Background(), &pluginapi.GetTopEvictionPodsRequest{
+		resp, err := ep.GetTopEvictionPods(ctx, &pluginapi.GetTopEvictionPodsRequest{
 			ActivePods:               activePods,
 			TopN:                     topN,
 			EvictionScope:            threshold.EvictionScope,
 			CandidateEvictionRecords: candidateEvictionRecords,
 		})
+		m.endpointLock.RLock()
+		currentEndpoint = m.endpoints[pluginName] == ep
 		m.endpointLock.RUnlock()
+		if !currentEndpoint || ep.IsStopped() || ctx.Err() != nil || m.conf.GetDynamicConfiguration() != dynamicConfig {
+			continue
+		}
 		if err != nil {
 			general.Errorf(" calling GetTopEvictionPods of plugin: %s failed with error: %v", pluginName, err)
 			errList = append(errList, err)
@@ -923,6 +965,7 @@ func metricsPodToEvict(emitter metrics.MetricEmitter, qosConfig *generic.QoSConf
 		{Key: "victim_ns", Val: pod.Namespace},
 		{Key: "victim_name", Val: pod.Name},
 		{Key: "qos", Val: podQosLevel},
+		{Key: metricsTagKeyNativeQoS, Val: string(qos.GetPodQOS(pod))},
 		{Key: "priority", Val: genPodPriorityMetricValue(pod)},
 	}
 	if pod.Labels != nil {

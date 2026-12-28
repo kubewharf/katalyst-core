@@ -341,11 +341,13 @@ func TestAdvisorMemoryKnobsCompletionCleanup(t *testing.T) {
 type memoryKnobFailureEmitter struct {
 	metrics.DummyMetrics
 	keys []string
+	vals []int64
 	tags [][]metrics.MetricTag
 }
 
-func (e *memoryKnobFailureEmitter) StoreInt64(key string, _ int64, _ metrics.MetricTypeName, tags ...metrics.MetricTag) error {
+func (e *memoryKnobFailureEmitter) StoreInt64(key string, val int64, _ metrics.MetricTypeName, tags ...metrics.MetricTag) error {
 	e.keys = append(e.keys, key)
+	e.vals = append(e.vals, val)
 	e.tags = append(e.tags, append([]metrics.MetricTag(nil), tags...))
 	return nil
 }
@@ -536,9 +538,79 @@ func TestAdvisorMemoryKnobsErrorCancelAndSentinels(t *testing.T) {
 	require.NoError(t, p.queueAdvisorMemoryKnobs("/pool", memoryKnobValues("-1", "-1"), metrics.DummyMetrics{}))
 	require.Equal(t, &advisorMemoryKnobs{high: "max", limit: "max"}, p.advisorMemoryKnobs["/pool"])
 	p.cgroupOps.isCgroup2UnifiedMode = func() bool { return false }
-	require.Error(t, p.queueAdvisorMemoryKnobs("/pool", memoryKnobValues("", "-1"), metrics.DummyMetrics{}))
+	require.NoError(t, p.queueAdvisorMemoryKnobs("/v1-unlimited", memoryKnobValues("", "-1"), metrics.DummyMetrics{}))
+	require.Equal(t, &advisorMemoryKnobs{limit: "-1"}, p.advisorMemoryKnobs["/v1-unlimited"])
+	v1Emitter := &memoryKnobFailureEmitter{}
+	var v1Writes []string
+	p.cgroupOps.writeMemoryKnob = func(_ string, file, value string) error {
+		v1Writes = append(v1Writes, file+"="+value)
+		return nil
+	}
+	require.NoError(t, p.applyAdvisorMemoryKnobs(context.Background(), p.stopCh, "/v1-unlimited", &advisorMemoryKnobs{limit: "-1"}, v1Emitter))
+	require.Equal(t, []string{"memory.limit_in_bytes=-1"}, v1Writes)
+	require.Equal(t, []string{pluginutil.MetricNameMemoryHandleAdvisorMemoryLimit}, v1Emitter.keys)
+	require.Equal(t, []int64{-1}, v1Emitter.vals)
 	require.NoError(t, p.queueAdvisorMemoryKnobs("/v1", memoryKnobValues("4096", "0"), metrics.DummyMetrics{}))
 	require.Equal(t, &advisorMemoryKnobs{limit: "0"}, p.advisorMemoryKnobs["/v1"])
+}
+
+func TestAdvisorMemoryKnobsIgnoreNotExistFailureMetric(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name        string
+		container   bool
+		statErr     error
+		highErr     error
+		limitErr    error
+		wantFailure bool
+	}{
+		{name: "extra stat ENOENT", statErr: os.ErrNotExist},
+		{name: "extra write ENOENT", highErr: os.ErrNotExist},
+		{name: "container stat ENOENT", container: true, statErr: os.ErrNotExist},
+		{name: "container write ENOENT", container: true, highErr: os.ErrNotExist},
+		{name: "mixed EPERM and ENOENT still emits failure", highErr: errors.New("EPERM"), limitErr: os.ErrNotExist, wantFailure: true},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			original, err := os.Stat(t.TempDir())
+			require.NoError(t, err)
+			p := &DynamicPolicy{stopCh: make(chan struct{}), cgroupOps: &cgroupOps{
+				isCgroup2UnifiedMode: func() bool { return true },
+				statMemoryCgroup: func(string) (os.FileInfo, error) {
+					if tc.statErr != nil {
+						return nil, tc.statErr
+					}
+					return original, nil
+				},
+				writeMemoryKnob: func(_ string, file, _ string) error {
+					if file == "memory.high" {
+						return tc.highErr
+					}
+					return tc.limitErr
+				},
+			}}
+			var work *asyncworker.Work
+			p.addAsyncWorkFn = func(w *asyncworker.Work, _ asyncworker.DuplicateWorkPolicy) error { work = w; return nil }
+			emitter := &memoryKnobFailureEmitter{}
+			var tags []metrics.MetricTag
+			wantMetric := pluginutil.MetricNameMemoryHandleAdvisorExtraEntryFailed
+			if tc.container {
+				tags = metrics.ConvertMapToTags(map[string]string{"entryName": "pod", "subEntryName": "main"})
+				wantMetric = pluginutil.MetricNameMemoryHandleAdvisorContainerEntryFailed
+			}
+			require.NoError(t, p.queueAdvisorMemoryKnobs("/sandboxes", memoryKnobValues("4096", "8192"), emitter, tags...))
+			err = work.Fn.(func(context.Context) error)(context.Background())
+			require.ErrorIs(t, err, os.ErrNotExist)
+			if tc.wantFailure {
+				require.ErrorContains(t, err, "EPERM")
+				require.Equal(t, []string{wantMetric}, emitter.keys)
+			} else {
+				require.Empty(t, emitter.keys)
+			}
+			require.Empty(t, p.advisorMemoryKnobs)
+		})
+	}
 }
 
 // Both scalar wire keys use one handler. Without a cgroup path high remains a
