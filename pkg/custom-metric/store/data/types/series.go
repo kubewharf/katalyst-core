@@ -18,9 +18,10 @@ package types
 
 import (
 	"bytes"
-	"math/big"
 
 	"k8s.io/apimachinery/pkg/api/resource"
+
+	"github.com/kubewharf/katalyst-core/pkg/util/native"
 )
 
 type SeriesItem struct {
@@ -45,7 +46,7 @@ func (i *SeriesItem) DeepCopy() Item {
 }
 
 func (i *SeriesItem) GetQuantity() resource.Quantity {
-	return resource.MustParse(big.NewFloat(i.Value).String())
+	return native.GetFloat64Quantity(i.Value)
 }
 
 func (i *SeriesItem) GetTimestamp() int64 { return i.Timestamp }
