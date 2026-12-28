@@ -116,6 +116,8 @@ func TestCheckMapEqual(t *testing.T) {
 	as := require.New(t)
 	as.Equal(true, CheckMapEqual(map[string]string{"labelA": "a"}, map[string]string{"labelA": "a"}))
 	as.Equal(false, CheckMapEqual(map[string]string{"labelB": "a"}, map[string]string{"labelA": "a"}))
+	as.True(CheckMapEqual(map[string]string{"labelA": ""}, map[string]string{"labelA": ""}))
+	as.False(CheckMapEqual(map[string]string{"labelA": ""}, map[string]string{"labelB": ""}))
 }
 
 func TestUIntPointerToFloat64(t *testing.T) {

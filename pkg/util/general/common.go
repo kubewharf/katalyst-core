@@ -282,7 +282,7 @@ func CheckMapEqual(pre, cur map[string]string) bool {
 	}
 
 	for key, value := range pre {
-		if value != cur[key] {
+		if curValue, ok := cur[key]; !ok || value != curValue {
 			return false
 		}
 	}
