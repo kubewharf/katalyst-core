@@ -21,6 +21,7 @@ package manager
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -38,13 +39,27 @@ func StatMemoryCgroupWithRelativePath(rel string) (os.FileInfo, error) {
 
 // WriteMemoryKnobWithRelativePath writes value to file under the memory cgroup
 // directory for rel, verifies directory identity across the write, and checks
-// readback (tolerating kernel downward page-size rounding for non-negative integers).
+// readback (tolerating kernel downward page-size rounding for non-negative
+// integers and cgroup v1 unlimited readback).
 // The caller's bounded worker owns this write until the syscall really returns.
 func WriteMemoryKnobWithRelativePath(rel, file, value string) error {
 	dir := common.GetAbsCgroupPath(common.CgroupSubsysMemory, rel)
 	before, err := os.Stat(dir)
 	if err != nil {
 		return err
+	}
+	pageSize := int64(os.Getpagesize())
+	if file == common.CgroupMemoryLimitFileV1 && value == "-1" {
+		if existing, err := cgroups.ReadFile(dir, file); err == nil && memoryKnobMatchesValue(file, value, strings.TrimSpace(existing), pageSize) {
+			after, err := os.Stat(dir)
+			if err != nil {
+				return err
+			}
+			if !os.SameFile(before, after) {
+				return fmt.Errorf("%w: %s", common.ErrCgroupIdentityChanged, dir)
+			}
+			return nil
+		}
 	}
 	if err, _, _ := common.InstrumentedWriteFileIfChange(dir, file, value); err != nil {
 		return err
@@ -61,14 +76,29 @@ func WriteMemoryKnobWithRelativePath(rel, file, value string) error {
 		return fmt.Errorf("%w: %s", common.ErrCgroupIdentityChanged, dir)
 	}
 	actual = strings.TrimSpace(actual)
-	if actual == value {
-		return nil
-	}
-	// The kernel rounds byte limits down to its page size.
-	want, wantErr := strconv.ParseInt(value, 10, 64)
-	got, gotErr := strconv.ParseInt(actual, 10, 64)
-	if wantErr == nil && gotErr == nil && want >= 0 && got == want/int64(os.Getpagesize())*int64(os.Getpagesize()) {
+	if memoryKnobMatchesValue(file, value, actual, pageSize) {
 		return nil
 	}
 	return fmt.Errorf("memory knob %s readback %q does not match %q", filepath.Join(dir, file), actual, value)
+}
+
+func memoryKnobMatchesValue(file, wantRaw, gotRaw string, pageSize int64) bool {
+	if gotRaw == wantRaw {
+		return true
+	}
+	want, wantErr := strconv.ParseInt(wantRaw, 10, 64)
+	got, gotErr := strconv.ParseInt(gotRaw, 10, 64)
+	if wantErr != nil || gotErr != nil || pageSize <= 0 {
+		return false
+	}
+	// The kernel rounds byte limits down to its page size.
+	if want >= 0 && got == want/pageSize*pageSize {
+		return true
+	}
+	// In cgroup v1, writing "-1" to memory.limit_in_bytes sets PAGE_COUNTER_MAX,
+	// which reads back as page-aligned math.MaxInt64 (or math.MaxInt64).
+	if file == common.CgroupMemoryLimitFileV1 && want == -1 && got >= math.MaxInt64/pageSize*pageSize {
+		return true
+	}
+	return false
 }
