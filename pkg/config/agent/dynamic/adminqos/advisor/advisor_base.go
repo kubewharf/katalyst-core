@@ -20,17 +20,20 @@ import "github.com/kubewharf/katalyst-core/pkg/config/agent/dynamic/crd"
 
 type AdvisorConfiguration struct {
 	*MemoryGuardConfiguration
+	*CgroupMemoryLimitConfiguration
 	*CPUProvisionConfiguration
 }
 
 func NewAdvisorConfiguration() *AdvisorConfiguration {
 	return &AdvisorConfiguration{
-		MemoryGuardConfiguration:  NewMemoryGuardConfiguration(),
-		CPUProvisionConfiguration: NewCPUProvisionConfiguration(),
+		MemoryGuardConfiguration:       NewMemoryGuardConfiguration(),
+		CgroupMemoryLimitConfiguration: NewCgroupMemoryLimitConfiguration(),
+		CPUProvisionConfiguration:      NewCPUProvisionConfiguration(),
 	}
 }
 
 func (c *AdvisorConfiguration) ApplyConfiguration(conf *crd.DynamicConfigCRD) {
 	c.MemoryGuardConfiguration.ApplyConfiguration(conf)
+	c.CgroupMemoryLimitConfiguration.ApplyConfiguration(conf)
 	c.CPUProvisionConfiguration.ApplyConfiguration(conf)
 }

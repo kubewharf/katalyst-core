@@ -25,24 +25,28 @@ import (
 
 type AdvisorOptions struct {
 	*MemoryGuardOptions
+	*CgroupMemoryLimitOptions
 	*CPUProvisionOptions
 }
 
 func NewAdvisorOptions() *AdvisorOptions {
 	return &AdvisorOptions{
-		MemoryGuardOptions:  NewMemoryGuardOptions(),
-		CPUProvisionOptions: NewCPUProvisionOptions(),
+		MemoryGuardOptions:       NewMemoryGuardOptions(),
+		CgroupMemoryLimitOptions: NewCgroupMemoryLimitOptions(),
+		CPUProvisionOptions:      NewCPUProvisionOptions(),
 	}
 }
 
 func (o *AdvisorOptions) AddFlags(fss *cliflag.NamedFlagSets) {
 	o.MemoryGuardOptions.AddFlags(fss)
+	o.CgroupMemoryLimitOptions.AddFlags(fss)
 	o.CPUProvisionOptions.AddFlags(fss)
 }
 
 func (o *AdvisorOptions) ApplyTo(c *advisor.AdvisorConfiguration) error {
 	var errList []error
 	errList = append(errList, o.MemoryGuardOptions.ApplyTo(c.MemoryGuardConfiguration))
+	errList = append(errList, o.CgroupMemoryLimitOptions.ApplyTo(c.CgroupMemoryLimitConfiguration))
 	errList = append(errList, o.CPUProvisionOptions.ApplyTo(c.CPUProvisionConfiguration))
 	return errors.NewAggregate(errList)
 }
