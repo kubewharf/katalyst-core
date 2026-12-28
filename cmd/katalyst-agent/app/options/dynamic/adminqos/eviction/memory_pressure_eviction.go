@@ -17,6 +17,10 @@ limitations under the License.
 package eviction
 
 import (
+	"fmt"
+	"math"
+	"time"
+
 	"k8s.io/apimachinery/pkg/api/resource"
 	cliflag "k8s.io/component-base/cli/flag"
 
@@ -31,6 +35,11 @@ type MemoryPressureEvictionOptions struct {
 	NumaFreeBelowWatermarkTimesThreshold          int
 	NumaFreeBelowWatermarkTimesReclaimedThreshold int
 	NumaFreeConstraintFastEvictionWaitCycle       int
+	NumaSafeAvailableEvictionGateEnabled          bool
+	NumaSafeReclaimableFactor                     float64
+	NumaSafeAvailableConsecutiveTimes             int
+	NumaSafeAvailableFastSamplePeriod             time.Duration
+	NumaSafeAvailableNormalSamplePeriod           time.Duration
 	SystemFreeMemoryThresholdMinimum              string
 	SystemKswapdRateThreshold                     int
 	SystemKswapdRateExceedDurationThreshold       int
@@ -53,6 +62,11 @@ func NewMemoryPressureEvictionOptions() *MemoryPressureEvictionOptions {
 		NumaFreeBelowWatermarkTimesThreshold:          eviction.DefaultNumaFreeBelowWatermarkTimesThreshold,
 		NumaFreeBelowWatermarkTimesReclaimedThreshold: eviction.DefaultNumaFreeBelowWatermarkTimesReclaimedThreshold,
 		NumaFreeConstraintFastEvictionWaitCycle:       eviction.DefaultNumaFreeConstraintFastEvictionWaitCycle,
+		NumaSafeAvailableEvictionGateEnabled:          eviction.DefaultNumaSafeAvailableEvictionGateEnabled,
+		NumaSafeReclaimableFactor:                     eviction.DefaultNumaSafeReclaimableFactor,
+		NumaSafeAvailableConsecutiveTimes:             eviction.DefaultNumaSafeAvailableConsecutiveTimes,
+		NumaSafeAvailableFastSamplePeriod:             eviction.DefaultNumaSafeAvailableFastSamplePeriod,
+		NumaSafeAvailableNormalSamplePeriod:           eviction.DefaultNumaSafeAvailableNormalSamplePeriod,
 		SystemFreeMemoryThresholdMinimum:              eviction.DefaultSystemFreeMemoryThresholdMinimum,
 		SystemKswapdRateThreshold:                     eviction.DefaultSystemKswapdRateThreshold,
 		SystemKswapdRateExceedDurationThreshold:       eviction.DefaultSystemKswapdRateExceedDurationThreshold,
@@ -81,6 +95,16 @@ func (o *MemoryPressureEvictionOptions) AddFlags(fss *cliflag.NamedFlagSets) {
 		"the threshold for the number of times NUMA's free memory of the reclaimed instance falls below the watermark.")
 	fs.IntVar(&o.NumaFreeConstraintFastEvictionWaitCycle, "eviction-numa-free-constrained-fast-eviction-wait-cycle", o.NumaFreeConstraintFastEvictionWaitCycle,
 		"the waiting cycle when memory is tight and fast eviction is needed.")
+	fs.BoolVar(&o.NumaSafeAvailableEvictionGateEnabled, "eviction-numa-safe-available-gate-enabled", o.NumaSafeAvailableEvictionGateEnabled,
+		"whether to gate NUMA low-watermark eviction on binding-domain available memory")
+	fs.Float64Var(&o.NumaSafeReclaimableFactor, "eviction-numa-safe-reclaimable-factor", o.NumaSafeReclaimableFactor,
+		"fraction of reclaimable pages counted as domain available memory, in [0,1]")
+	fs.IntVar(&o.NumaSafeAvailableConsecutiveTimes, "eviction-numa-safe-available-consecutive-times", o.NumaSafeAvailableConsecutiveTimes,
+		"consecutive local pressure samples required for reclaimed eviction with the domain gate enabled")
+	fs.DurationVar(&o.NumaSafeAvailableFastSamplePeriod, "eviction-numa-safe-available-fast-sample-period", o.NumaSafeAvailableFastSamplePeriod,
+		"NUMA memory sampling period while under pressure")
+	fs.DurationVar(&o.NumaSafeAvailableNormalSamplePeriod, "eviction-numa-safe-available-normal-sample-period", o.NumaSafeAvailableNormalSamplePeriod,
+		"NUMA memory sampling period in steady state")
 	fs.StringVar(&o.SystemFreeMemoryThresholdMinimum, "eviction-system-free-memory-threshold-minimum", o.SystemFreeMemoryThresholdMinimum,
 		"the minimum of free memory threshold,it should be a string can be parsed to a quantity, e.g. 10Gi,20Ki")
 	fs.IntVar(&o.SystemKswapdRateThreshold, "eviction-system-kswapd-rate-threshold", o.SystemKswapdRateThreshold,
@@ -107,6 +131,21 @@ func (o *MemoryPressureEvictionOptions) AddFlags(fss *cliflag.NamedFlagSets) {
 
 // ApplyTo applies MemoryPressureEvictionOptions to MemoryPressureEvictionConfiguration
 func (o *MemoryPressureEvictionOptions) ApplyTo(c *eviction.MemoryPressureEvictionConfiguration) error {
+	if math.IsNaN(o.NumaSafeReclaimableFactor) || math.IsInf(o.NumaSafeReclaimableFactor, 0) ||
+		o.NumaSafeReclaimableFactor < 0 || o.NumaSafeReclaimableFactor > 1 {
+		return fmt.Errorf("eviction-numa-safe-reclaimable-factor must be finite and in [0,1]")
+	}
+	if o.NumaSafeAvailableConsecutiveTimes < 1 {
+		return fmt.Errorf("eviction-numa-safe-available-consecutive-times must be at least 1")
+	}
+	if o.NumaSafeAvailableFastSamplePeriod <= 0 || o.NumaSafeAvailableNormalSamplePeriod <= 0 {
+		return fmt.Errorf("NUMA safe available sampling periods must be positive")
+	}
+	c.NumaSafeAvailableEvictionGateEnabled = o.NumaSafeAvailableEvictionGateEnabled
+	c.NumaSafeReclaimableFactor = o.NumaSafeReclaimableFactor
+	c.NumaSafeAvailableConsecutiveTimes = o.NumaSafeAvailableConsecutiveTimes
+	c.NumaSafeAvailableFastSamplePeriod = o.NumaSafeAvailableFastSamplePeriod
+	c.NumaSafeAvailableNormalSamplePeriod = o.NumaSafeAvailableNormalSamplePeriod
 	c.EnableNumaLevelEviction = o.EnableNumaLevelEviction
 	c.EnableSystemLevelEviction = o.EnableSystemLevelEviction
 	c.NumaVictimMinimumUtilizationThreshold = o.NumaVictimMinimumUtilizationThreshold

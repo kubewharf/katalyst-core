@@ -40,6 +40,18 @@ func (sc *StopControl) Stop() {
 	sc.stopTime = time.Now()
 }
 
+// Reset starts a new lifecycle without replacing the control while readers
+// may still be checking the previous lifecycle's stopped state.
+func (sc *StopControl) Reset() {
+	if sc == nil {
+		return
+	}
+
+	sc.Lock()
+	defer sc.Unlock()
+	sc.stopTime = time.Time{}
+}
+
 func (sc *StopControl) IsStopped() bool {
 	if sc == nil {
 		return true

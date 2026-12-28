@@ -19,11 +19,13 @@ package qos
 import (
 	"fmt"
 	"strconv"
+	"strings"
 
 	v1 "k8s.io/api/core/v1"
 
 	apiconsts "github.com/kubewharf/katalyst-api/pkg/consts"
 	"github.com/kubewharf/katalyst-core/pkg/config/generic"
+	"github.com/kubewharf/katalyst-core/pkg/util/machine"
 )
 
 func ParseMemoryEnhancement(qosConf *generic.QoSConfiguration, pod *v1.Pod) map[string]string {
@@ -130,4 +132,31 @@ func GetActualNUMABindingResult(qosConf *generic.QoSConfiguration, pod *v1.Pod) 
 	}
 
 	return -1, nil
+}
+
+// GetActualNUMABindingResultSet reads the allocated NUMA IDs, including multi-NUMA
+// bindings. The annotation contains comma-separated non-negative IDs, not ranges.
+// Missing results or "-1" mean unbound only when the Pod does not request binding.
+// Topology membership is checked by the caller; invalid input returns no partial set.
+func GetActualNUMABindingResultSet(qosConf *generic.QoSConfiguration, pod *v1.Pod) (machine.CPUSet, error) {
+	empty := machine.NewCPUSet()
+	if pod == nil {
+		return empty, fmt.Errorf("pod cannot be nil")
+	}
+	result, present := pod.Annotations[apiconsts.PodAnnotationNUMABindResultKey]
+	if !present || result == "-1" {
+		if IsPodNumaBinding(qosConf, pod) {
+			return empty, fmt.Errorf("numa binding result not found")
+		}
+		return empty, nil
+	}
+	binding := machine.NewCPUSet()
+	for _, entry := range strings.Split(result, ",") {
+		numaID, err := strconv.Atoi(entry)
+		if err != nil || numaID < 0 {
+			return empty, fmt.Errorf("invalid numa binding result %q", result)
+		}
+		binding.Add(numaID)
+	}
+	return binding, nil
 }

@@ -355,9 +355,12 @@ func (m *EvictionManger) Run(ctx context.Context) {
 		general.HealthzCheckStateNotReady, reportTaintToleration)
 	m.podKiller.Start(ctx)
 	m.podNotifier.Start(ctx)
+	m.endpointLock.RLock()
 	for _, endpoint := range m.endpoints {
 		endpoint.Start()
 	}
+	m.endpointLock.RUnlock()
+	defer m.stopEndpoints()
 	m.cred.Run(ctx)
 	m.auth.Run(ctx)
 	go m.recordManager.Run(ctx)
@@ -371,6 +374,18 @@ func (m *EvictionManger) Run(ctx context.Context) {
 	go wait.UntilWithContext(ctx, m.reportConditionsAsNodeTaints, time.Second*5)
 	go wait.UntilWithContext(ctx, m.reportConditionsAsCNRTaints, time.Second*5)
 	<-ctx.Done()
+}
+
+func (m *EvictionManger) stopEndpoints() {
+	m.endpointLock.RLock()
+	endpoints := make([]endpointpkg.Endpoint, 0, len(m.endpoints))
+	for _, ep := range m.endpoints {
+		endpoints = append(endpoints, ep)
+	}
+	m.endpointLock.RUnlock()
+	for _, ep := range endpoints {
+		ep.Stop()
+	}
 }
 
 func (m *EvictionManger) sync(ctx context.Context) {

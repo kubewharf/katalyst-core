@@ -18,6 +18,7 @@ package eviction
 
 import (
 	"math"
+	"time"
 
 	"github.com/kubewharf/katalyst-core/pkg/config/agent/dynamic/crd"
 	"github.com/kubewharf/katalyst-core/pkg/consts"
@@ -55,6 +56,16 @@ const (
 	DefaultEnableRssOveruseDetection = false
 	// DefaultRSSOveruseRateThreshold is the default threshold for the rate of rss
 	DefaultRSSOveruseRateThreshold = 1.05
+	// DefaultNumaSafeAvailableEvictionGateEnabled keeps the cross-NUMA safe available gate off by default.
+	DefaultNumaSafeAvailableEvictionGateEnabled = false
+	// DefaultNumaSafeReclaimableFactor discounts reclaimable pages when estimating domain available memory.
+	DefaultNumaSafeReclaimableFactor = 0.5
+	// DefaultNumaSafeAvailableConsecutiveTimes is the default local pressure threshold with the domain gate.
+	DefaultNumaSafeAvailableConsecutiveTimes = 3
+	// DefaultNumaSafeAvailableFastSamplePeriod is the sampling period while a NUMA node is under pressure.
+	DefaultNumaSafeAvailableFastSamplePeriod = time.Second
+	// DefaultNumaSafeAvailableNormalSamplePeriod is the sampling period in steady state.
+	DefaultNumaSafeAvailableNormalSamplePeriod = 5 * time.Second
 )
 
 var (
@@ -117,10 +128,26 @@ type MemoryPressureEvictionConfiguration struct {
 	// closed regardless of EnableReclaimedMemorySafeZoneGate, and an invalid
 	// (NaN / Inf / out-of-range) value fails closed to 0.0.
 	ReclaimedMemoryUsageRatioThreshold float64
+	// NumaSafeAvailableEvictionGateEnabled gates regular low-watermark actions on NUMA domain available memory.
+	NumaSafeAvailableEvictionGateEnabled bool
+	// NumaSafeReclaimableFactor is the fraction of reclaimable pages available to a domain.
+	NumaSafeReclaimableFactor float64
+	// NumaSafeAvailableConsecutiveTimes overrides the local reclaimed-eviction threshold with the gate enabled.
+	NumaSafeAvailableConsecutiveTimes int
+	// NumaSafeAvailableFastSamplePeriod is the sampling period while under pressure.
+	NumaSafeAvailableFastSamplePeriod time.Duration
+	// NumaSafeAvailableNormalSamplePeriod is the sampling period in steady state.
+	NumaSafeAvailableNormalSamplePeriod time.Duration
 }
 
 func NewMemoryPressureEvictionPluginConfiguration() *MemoryPressureEvictionConfiguration {
-	return &MemoryPressureEvictionConfiguration{}
+	return &MemoryPressureEvictionConfiguration{
+		NumaSafeAvailableEvictionGateEnabled: DefaultNumaSafeAvailableEvictionGateEnabled,
+		NumaSafeReclaimableFactor:            DefaultNumaSafeReclaimableFactor,
+		NumaSafeAvailableConsecutiveTimes:    DefaultNumaSafeAvailableConsecutiveTimes,
+		NumaSafeAvailableFastSamplePeriod:    DefaultNumaSafeAvailableFastSamplePeriod,
+		NumaSafeAvailableNormalSamplePeriod:  DefaultNumaSafeAvailableNormalSamplePeriod,
+	}
 }
 
 // ApplyConfiguration applies dynamic.DynamicConfigCRD to MemoryPressureEvictionConfiguration
@@ -150,6 +177,26 @@ func (c *MemoryPressureEvictionConfiguration) ApplyConfiguration(conf *crd.Dynam
 
 		if config.NumaFreeConstraintFastEvictionWaitCycle != nil {
 			c.NumaFreeConstraintFastEvictionWaitCycle = *(config.NumaFreeConstraintFastEvictionWaitCycle)
+		}
+
+		if config.NumaSafeAvailableEvictionGateEnabled != nil {
+			c.NumaSafeAvailableEvictionGateEnabled = *(config.NumaSafeAvailableEvictionGateEnabled)
+		}
+
+		if factor := config.NumaSafeReclaimableFactor; factor != nil && *factor >= 0 && *factor <= 1 {
+			c.NumaSafeReclaimableFactor = *factor
+		}
+
+		if config.NumaSafeAvailableConsecutiveTimes != nil && *(config.NumaSafeAvailableConsecutiveTimes) >= 1 {
+			c.NumaSafeAvailableConsecutiveTimes = *(config.NumaSafeAvailableConsecutiveTimes)
+		}
+
+		if config.NumaSafeAvailableFastSamplePeriod != nil && config.NumaSafeAvailableFastSamplePeriod.Duration > 0 {
+			c.NumaSafeAvailableFastSamplePeriod = config.NumaSafeAvailableFastSamplePeriod.Duration
+		}
+
+		if config.NumaSafeAvailableNormalSamplePeriod != nil && config.NumaSafeAvailableNormalSamplePeriod.Duration > 0 {
+			c.NumaSafeAvailableNormalSamplePeriod = config.NumaSafeAvailableNormalSamplePeriod.Duration
 		}
 
 		if config.SystemFreeMemoryThresholdMinimum != nil {
