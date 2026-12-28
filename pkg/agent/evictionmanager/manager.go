@@ -122,7 +122,8 @@ type EvictionManger struct {
 	// metaGetter is used to collect metadata universal metaServer.
 	metaGetter *metaserver.MetaServer
 	// emitter is used to emit metrics.
-	emitter metrics.MetricEmitter
+	emitter        metrics.MetricEmitter
+	nodeMetricTags *nodeMetricTags
 
 	// endpoints cache registered eviction plugin endpoints.
 	endpoints map[string]endpointpkg.Endpoint
@@ -239,6 +240,10 @@ func initializeRuleBasedKiller(
 func NewEvictionManager(genericClient *client.GenericClientSet, recorder events.EventRecorder,
 	metaServer *metaserver.MetaServer, emitter metrics.MetricEmitter, conf *pkgconfig.Configuration,
 ) (*EvictionManger, error) {
+	nodeTags, err := newNodeMetricTags(conf.GenericEvictionConfiguration, metaServer.NodeFetcher, conf.NodeName)
+	if err != nil {
+		return nil, err
+	}
 	queue := rule.NewFIFOEvictionQueue(conf.EvictionBurst)
 
 	killer, err := initializeRuleBasedKiller(podkiller.GetRegisteredKillerInitializers(), podkiller.GetRegisteredKillerRuleInitializers(),
@@ -282,6 +287,7 @@ func NewEvictionManager(genericClient *client.GenericClientSet, recorder events.
 
 		metaGetter:                metaServer,
 		emitter:                   emitter,
+		nodeMetricTags:            nodeTags,
 		podKiller:                 podKiller,
 		podNotifier:               podNotifier,
 		cnrTaintReporter:          cnrTaintReporter,
@@ -330,6 +336,15 @@ func (m *EvictionManger) getEvictionPlugins(genericClient *client.GenericClientS
 }
 
 func (m *EvictionManger) Run(ctx context.Context) {
+	if m.nodeMetricTags != nil {
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			m.nodeMetricTags.Run(ctx)
+		}()
+		defer wg.Wait()
+	}
 	general.Infof(" run with podKiller %v", m.podKiller.Name())
 	defer general.Infof(" started")
 	general.RegisterHeartbeatCheck(evictionManagerHealthCheckName, syncTolerationTurns*m.conf.EvictionManagerSyncPeriod,
@@ -388,7 +403,7 @@ func (m *EvictionManger) sync(ctx context.Context) {
 		errList = append(errList, notifyErr)
 	}
 
-	evictErr := m.doEvict(collector.getSoftEvictPods(), collector.getForceEvictPods())
+	evictErr := m.doEvict(collector.getSoftEvictPods(), collector.getForceEvictPods(), collector.nodeMetricTags...)
 	if evictErr != nil {
 		errList = append(errList, evictErr)
 	}
@@ -399,7 +414,7 @@ func (m *EvictionManger) sync(ctx context.Context) {
 
 func (m *EvictionManger) collectEvictionResult(ctx context.Context, pods []*v1.Pod) (*evictionRespCollector, error) {
 	dynamicConfig := m.conf.GetDynamicConfiguration()
-	collector := newEvictionRespCollector(dynamicConfig.DryRun, m.conf, m.emitter)
+	collector := newEvictionRespCollector(dynamicConfig.DryRun, m.conf, m.emitter, m.nodeMetricTags.snapshot()...)
 	var errList []error
 
 	m.endpointLock.RLock()
@@ -540,7 +555,7 @@ func (m *EvictionManger) doNotify(softEvictPods map[string]*rule.RuledEvictPod) 
 	return errors.NewAggregate(errList)
 }
 
-func (m *EvictionManger) doEvict(softEvictPods, forceEvictPods map[string]*rule.RuledEvictPod) error {
+func (m *EvictionManger) doEvict(softEvictPods, forceEvictPods map[string]*rule.RuledEvictPod, nodeTags ...metrics.MetricTag) error {
 	softEvictPods = filterOutCandidatePodsWithForcePods(softEvictPods, forceEvictPods)
 	bestSuitedCandidate := m.getEvictPodFromCandidates(softEvictPods)
 	if bestSuitedCandidate != nil && bestSuitedCandidate.Pod != nil {
@@ -565,10 +580,10 @@ func (m *EvictionManger) doEvict(softEvictPods, forceEvictPods map[string]*rule.
 	}
 
 	general.Infof(" evict %d pods in evictionmanager", len(rpList))
-	_ = m.emitter.StoreInt64(MetricsNameVictimPodCNT, int64(len(rpList)), metrics.MetricTypeNameRaw,
-		metrics.MetricTag{Key: "type", Val: "total"})
+	totalTags := append([]metrics.MetricTag{{Key: "type", Val: "total"}}, nodeTags...)
+	_ = m.emitter.StoreInt64(MetricsNameVictimPodCNT, int64(len(rpList)), metrics.MetricTypeNameRaw, totalTags...)
 	metricPodsToEvict(m.emitter, rpList, m.conf.GenericConfiguration.QoSConfiguration,
-		m.conf.GenericEvictionConfiguration.PodMetricLabels, m.conf.GenericEvictionConfiguration.PodMetricAnnotations)
+		m.conf.GenericEvictionConfiguration.PodMetricLabels, m.conf.GenericEvictionConfiguration.PodMetricAnnotations, nodeTags...)
 	return nil
 }
 
@@ -888,7 +903,7 @@ func logConfirmedThresholdMet(thresholds map[string]*pluginapi.ThresholdMetRespo
 }
 
 func metricPodsToEvict(emitter metrics.MetricEmitter, rpList rule.RuledEvictPodList, qosConfig *generic.QoSConfiguration,
-	podMetricLabels, podMetricAnnotations sets.String,
+	podMetricLabels, podMetricAnnotations sets.String, nodeTags ...metrics.MetricTag,
 ) {
 	if emitter == nil {
 		general.Errorf(" metricPodsToEvict got nil emitter")
@@ -897,13 +912,13 @@ func metricPodsToEvict(emitter metrics.MetricEmitter, rpList rule.RuledEvictPodL
 
 	for _, rp := range rpList {
 		if rp != nil && rp.EvictionPluginName != "" {
-			metricsPodToEvict(emitter, qosConfig, rp.EvictionPluginName, rp.Pod, false, podMetricLabels, podMetricAnnotations)
+			metricsPodToEvict(emitter, qosConfig, rp.EvictionPluginName, rp.Pod, false, podMetricLabels, podMetricAnnotations, nodeTags...)
 		}
 	}
 }
 
 func metricsPodToEvict(emitter metrics.MetricEmitter, qosConfig *generic.QoSConfiguration, pluginName string, pod *v1.Pod,
-	dryRun bool, podMetricLabels, podMetricAnnotations sets.String,
+	dryRun bool, podMetricLabels, podMetricAnnotations sets.String, nodeTags ...metrics.MetricTag,
 ) {
 	podQosLevel := "unknown"
 	if qosConfig != nil {
@@ -948,6 +963,7 @@ func metricsPodToEvict(emitter metrics.MetricEmitter, qosConfig *generic.QoSConf
 			Val: metricValue,
 		})
 	}
+	metricTags = append(metricTags, nodeTags...)
 	_ = emitter.StoreInt64(metricKey, 1, metrics.MetricTypeNameRaw, metricTags...)
 }
 
