@@ -536,7 +536,15 @@ func projectDrainRel(
 			safeTarget = required
 		}
 	}
-	final := finalCPUSetForRel(rel, in.DAG, input.ParentByRel, in.DynamicByRel, in.DesiredByRel)
+	var final machine.CPUSet
+	if node == nil {
+		final = unmanagedDescendantFinalCPUs(
+			rel, in.DAG, input.ParentByRel, in.DynamicByRel,
+			in.DesiredByRel, semanticTargetsForPlan(in),
+		)
+	} else {
+		final = finalCPUSetForRel(rel, in.DAG, input.ParentByRel, in.DynamicByRel, in.DesiredByRel)
+	}
 	if node == nil && input.LeavingByDomain[domain].IsEmpty() && safeTarget.IsEmpty() {
 		safeTarget = safeTarget.Union(entry.CPUs.Intersection(final))
 	}

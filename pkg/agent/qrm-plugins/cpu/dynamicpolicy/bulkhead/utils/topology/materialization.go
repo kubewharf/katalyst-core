@@ -244,7 +244,11 @@ func snapshotWithDormantOwnershipOverlay(
 			} else if _, expanded := snapshot.Children[rel]; expanded &&
 				entry.Activity.TasksEmpty && entry.Activity.CgroupProcsEmpty {
 				// Direct ancestor occupancy must be proved empty before excluding
-				// an inactive child's containment. Preserve all other observed CPUs.
+				// an inactive child's containment. Preserve all other observed CPUs,
+				// but never promote future target CPUs into current semantic
+				// ownership: dormant-only containment CPUs must stay excluded so
+				// cross-domain transfers still produce transfer edges and require
+				// release witnesses.
 				excluded := machine.NewCPUSet()
 				for root := range dormant {
 					if root != rel && isRelAtOrUnder(root, rel) {
@@ -257,7 +261,7 @@ func snapshotWithDormantOwnershipOverlay(
 						excluded = excluded.Difference(childEntry.CPUs)
 					}
 				}
-				filtered.OwnershipByRel[rel] = entry.CPUs.Difference(excluded.Difference(target))
+				filtered.OwnershipByRel[rel] = entry.CPUs.Difference(excluded)
 			}
 		}
 		filtered.DomainUnion[domain] = filtered.DomainUnion[domain].Union(entry.CPUs)
