@@ -78,10 +78,13 @@ type CPUSetTopologyPlugin struct {
 	// cgroup hierarchies. Production constructors leave it nil and use
 	// resolveContainerRelPathFromID directly through resolveContainerRelSafe.
 	resolveContainerRel func(podUID, containerID string) (string, error)
-	now                 func() time.Time
-	pendingProtections  map[string]pendingPodProtection
-	modeGateMu          sync.Mutex
-	modeGate            *topology.ModeGate
+	// readSchedStat is an optional test override for reading /proc/schedstat.
+	// Production instances leave it nil and read defaultProcSchedStatPath.
+	readSchedStat      func() ([]byte, error)
+	now                func() time.Time
+	pendingProtections map[string]pendingPodProtection
+	modeGateMu         sync.Mutex
+	modeGate           *topology.ModeGate
 
 	// resetComplete records whether the authoritative disabled reset has run
 	// since the plugin last observed a genuine enabled->disabled transition or a
@@ -996,7 +999,12 @@ func (p *CPUSetTopologyPlugin) adjustOnceWithResult(
 			return fmt.Errorf("build shadow bulkhead topology dag: %w", err)
 		}
 	}
-	if err := p.ensureBulkheadReclaimSiblingDirs(ctx, siblings); err != nil {
+	configuredSiblingsToEnsure := p.mergeBulkheadReclaimSiblings(
+		nil,
+		configuredSiblings,
+		desiredCPUSetPartitionView(in.DesiredView),
+	)
+	if err := p.ensureBulkheadReclaimSiblingDirs(ctx, configuredSiblingsToEnsure); err != nil {
 		return fmt.Errorf("ensure bulkhead reclaim sibling cgroups: %w", err)
 	}
 	if in.Mode.OrFullDefault() == cpusetutil.CPUSetAdjustmentModeAdmission {
@@ -1931,7 +1939,12 @@ func (p *CPUSetTopologyPlugin) buildDisabledResetDAG(
 	)
 	general.InfofV(2, "bulkhead: reclaim sibling resolution (disabled-reset) configured=%v discovered=%v merged=%v system_rel=%q",
 		configuredSiblingsReset, discoveredSiblings, siblings, p.cfg.BulkheadSystemRelPath)
-	if err := p.ensureBulkheadReclaimSiblingDirs(ctx, siblings); err != nil {
+	configuredSiblingsToEnsure := p.mergeBulkheadReclaimSiblings(
+		nil,
+		configuredSiblingsReset,
+		desiredCPUSetPartitionView(in.DesiredView),
+	)
+	if err := p.ensureBulkheadReclaimSiblingDirs(ctx, configuredSiblingsToEnsure); err != nil {
 		return nil, fmt.Errorf("ensure bulkhead reclaim sibling cgroups: %w", err)
 	}
 
@@ -2066,26 +2079,49 @@ func (p *CPUSetTopologyPlugin) resetCPUSetTopology(
 	// protected leaf. No second GetPodList is issued here, so the build and the
 	// classification always observe the same pod generation.
 	p.classifyFreshPodsForReset(expectedRes.FreshPodsByUID, protectedLeaves, safeWiden)
-	// Union the protected-leaf ancestor closure into the fresh-pod safeWiden set,
-	// then drop any protected leaf itself (defense in depth).
+	// Union the protected-leaf ancestor closure into the fresh-pod safeWiden set.
 	for rel := range safeWidenRelsForReset(protectedLeaves) {
 		safeWiden[rel] = struct{}{}
 	}
-	for rel := range protectedLeaves {
-		delete(safeWiden, path.Clean(rel))
+	k8sClassifiedDirs := make(map[string]struct{}, len(safeWiden))
+	for rel := range safeWiden {
+		k8sClassifiedDirs[rel] = struct{}{}
 	}
 
+	pendingPodDirs := p.pendingPodDirRels(expectedRes)
 	var traversalBoundaries map[string]struct{}
 	if p.ShouldReconcileWhenDisabled(ctx, in) {
 		traversalBoundaries = reclaimResetBoundaries(p.cfg, in.DesiredView)
 	}
+	// Restore descendants under discovered/configured reclaim siblings
+	// (outside primary/reclaim roots) that normal convergence narrowed to
+	// ReclaimEffective, while keeping K8s pod/container classification intact.
+	if err := p.collectReclaimSiblingSafeWidenRels(
+		ctx,
+		adjustmentBudget.RemainingConvergenceBudget().Deadline,
+		dag,
+		expected,
+		protectedLeaves,
+		pendingPodDirs,
+		k8sClassifiedDirs,
+		traversalBoundaries,
+		safeWiden,
+	); err != nil {
+		emitBulkheadPruneResult(in.Emitter, "skipped", "dag_error")
+		return topology.ConvergenceResult{}, fmt.Errorf("collect reclaim sibling safe widen rels: %w", err)
+	}
+	// Defense in depth: never widen any protected leaf itself.
+	for rel := range protectedLeaves {
+		delete(safeWiden, path.Clean(rel))
+	}
+
 	res, err := (topology.TopologyCoordinator{}).Converge(ctx, topology.CoordinatorInput{
 		DAG:                 dag,
 		Cgroup:              p.cgroup,
 		Mode:                topology.ResetModeGuardWithGate(p.sharedModeGate()),
 		ExpectedCPUSetByRel: expected,
 		ProtectedLeafByRel:  protectedLeaves,
-		PendingPodDirs:      p.pendingPodDirRels(expectedRes),
+		PendingPodDirs:      pendingPodDirs,
 		SafeWidenRels:       safeWiden,
 		TraversalBoundaries: traversalBoundaries,
 		Budget:              adjustmentBudget.RemainingConvergenceBudget(),
@@ -2173,19 +2209,25 @@ func (p *CPUSetTopologyPlugin) PeriodicalHandler(
 	if enabled && in.EffectiveEnabled != nil && in.AppliedView == nil {
 		return nil
 	}
-	if p.cgroup.Version(ctx) == cgroupclient.CgroupVersionV1 {
+	cgVersion := p.cgroup.Version(ctx)
+	if cgVersion == cgroupclient.CgroupVersionV1 {
 		schedLoadBalance := !enabled
 		if err := p.cgroup.ApplySchedLoadBalance(ctx, "", schedLoadBalance); err != nil {
 			return fmt.Errorf("apply root cpuset.sched_load_balance=%t: %w", schedLoadBalance, err)
 		}
-		return nil
+	} else {
+		flag := cgcommon.CPUSetPartitionFlagMember
+		if enabled {
+			flag = cgcommon.CPUSetPartitionFlagRoot
+		}
+		if err := p.applyBulkheadPartitionFlag(ctx, flag); err != nil {
+			return err
+		}
 	}
-
-	flag := cgcommon.CPUSetPartitionFlagMember
 	if enabled {
-		flag = cgcommon.CPUSetPartitionFlagRoot
+		p.observeSchedDomainIsolation(ctx, in, cgVersion)
 	}
-	return p.applyBulkheadPartitionFlag(ctx, flag)
+	return nil
 }
 
 func (p *CPUSetTopologyPlugin) applyBulkheadPartitionFlag(ctx context.Context, flag cgcommon.CPUSetPartitionFlag) error {
@@ -2399,6 +2441,128 @@ func (p *CPUSetTopologyPlugin) classifyFreshPodsForReset(
 			}
 		}
 	}
+}
+
+func (p *CPUSetTopologyPlugin) collectReclaimSiblingSafeWidenRels(
+	ctx context.Context,
+	deadline time.Time,
+	dag *topology.TopoDAG,
+	expected map[string]machine.CPUSet,
+	protectedLeaves map[string]struct{},
+	pendingPodDirs map[string]struct{},
+	k8sClassifiedDirs map[string]struct{},
+	traversalBoundaries map[string]struct{},
+	safeWiden map[string]struct{},
+) error {
+	if dag == nil {
+		return nil
+	}
+	nowFn := p.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	checkCanceled := func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if !deadline.IsZero() && !nowFn().Before(deadline) {
+			return context.DeadlineExceeded
+		}
+		return nil
+	}
+	nodes := dag.Nodes()
+	controlled := make(map[string]struct{}, len(nodes))
+	for _, n := range nodes {
+		if n == nil {
+			continue
+		}
+		if rel := strings.Trim(n.Rel, "/"); rel != "" {
+			controlled[path.Clean(rel)] = struct{}{}
+		}
+	}
+	var primaryRoots []string
+	if primary := strings.Trim(p.cfg.BulkheadPrimaryRelPath, "/"); primary != "" {
+		primaryRoots = []string{primary}
+	}
+	reclaimRoots := normalizedReclaimRoots(p.cfg.BulkheadReclaimRelPaths)
+	boundaryList := make([]string, 0, len(traversalBoundaries))
+	for rel := range traversalBoundaries {
+		if cleaned := strings.Trim(rel, "/"); cleaned != "" {
+			boundaryList = append(boundaryList, cleaned)
+		}
+	}
+
+	visited := map[string]struct{}{}
+	var walk func(parent string) error
+	walk = func(parent string) error {
+		if err := checkCanceled(); err != nil {
+			return err
+		}
+		if _, seen := visited[parent]; seen {
+			return nil
+		}
+		visited[parent] = struct{}{}
+
+		children, err := p.cgroup.ListChildren(ctx, parent)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOENT) {
+				return nil
+			}
+			return fmt.Errorf("list reclaim sibling %q children: %w", parent, err)
+		}
+		for _, child := range children {
+			if err := checkCanceled(); err != nil {
+				return err
+			}
+			childRel := path.Clean(strings.Trim(path.Join(parent, child), "/"))
+			if childRel == "" || childRel == "." {
+				continue
+			}
+			if _, ok := controlled[childRel]; ok {
+				continue
+			}
+			if _, ok := protectedLeaves[childRel]; ok {
+				continue
+			}
+			if _, ok := expected[childRel]; ok {
+				continue
+			}
+			if _, ok := pendingPodDirs[childRel]; ok {
+				continue
+			}
+			if _, ok := k8sClassifiedDirs[childRel]; ok {
+				continue
+			}
+			if len(boundaryList) > 0 && withinAnyRelRoot(childRel, boundaryList) {
+				continue
+			}
+			safeWiden[childRel] = struct{}{}
+			if err := walk(childRel); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	for _, node := range nodes {
+		if node == nil || node.Role != topology.TopoNodeRoleReclaimSibling {
+			continue
+		}
+		rel := strings.Trim(node.Rel, "/")
+		if rel == "" {
+			continue
+		}
+		if len(primaryRoots) > 0 && withinAnyRelRoot(rel, primaryRoots) {
+			continue
+		}
+		if len(reclaimRoots) > 0 && withinAnyRelRoot(rel, reclaimRoots) {
+			continue
+		}
+		if err := walk(rel); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func safeWidenRelsForReset(protectedLeaves map[string]struct{}) map[string]struct{} {
@@ -4121,8 +4285,10 @@ func formatCPUSetByRel(byRel map[string]machine.CPUSet) string {
 
 // reclaimSiblingExcludedSet is the single canonical rel set that must never be
 // projected as a reclaim sibling: the primary root, the reclaim roots, the
-// partition roots, and the materialized per-NUMA reclaim buckets for the current
-// view. Both sibling discovery and merge build from this one helper.
+// partition roots (including all of their strict ancestor directories so a
+// top-level parent of a nested primary/reclaim/partition root is never shrunk
+// to ReclaimEffective), and the materialized per-NUMA reclaim buckets for the
+// current view. Both sibling discovery and merge build from this one helper.
 func (p *CPUSetTopologyPlugin) reclaimSiblingExcludedSet(perNUMAReclaim map[int]machine.CPUSet) map[string]struct{} {
 	excluded := map[string]struct{}{}
 	add := func(rel string) {
@@ -4131,12 +4297,17 @@ func (p *CPUSetTopologyPlugin) reclaimSiblingExcludedSet(perNUMAReclaim map[int]
 			excluded[rel] = struct{}{}
 		}
 	}
-	add(p.cfg.BulkheadPrimaryRelPath)
+	addWithAncestors := func(rel string) {
+		for rel = strings.Trim(rel, "/"); rel != "" && rel != "."; rel = path.Dir(rel) {
+			excluded[rel] = struct{}{}
+		}
+	}
+	addWithAncestors(p.cfg.BulkheadPrimaryRelPath)
 	for _, rel := range p.cfg.BulkheadReclaimRelPaths {
-		add(rel)
+		addWithAncestors(rel)
 	}
 	for _, rel := range p.cfg.BulkheadPartitionRelPaths {
-		add(rel)
+		addWithAncestors(rel)
 	}
 	for reclaimIdx := range p.cfg.BulkheadReclaimRelPaths {
 		for numaID := range perNUMAReclaim {
@@ -4168,22 +4339,23 @@ func (p *CPUSetTopologyPlugin) discoverBulkheadReclaimSiblings(ctx context.Conte
 		if parentRel == "." {
 			parentRel = ""
 		}
-		// Ownership condition: auto-discovered reclaim siblings must be cgroups
-		// that share a managed parent directory with the reclaim root. When the
-		// reclaim root itself sits at the cgroup root (parentRel == ""), its
-		// "siblings" are every top-level host/system cgroup (e.g. system, tiger,
-		// kubedaemonsets, k8s.io). Those are not reclaim-domain cgroups; scanning
-		// them would let cpuset_topology become a second owner that projects
-		// ReclaimEffective onto them. During shared ramp-up ReclaimEffective shrinks
-		// and an empty desired lands on a non-empty system cgroup, which the v1
-		// planner must reject. For a top-level reclaim root we therefore do NOT
-		// auto-discover siblings at all; operators must declare any reclaim sibling
-		// explicitly via BulkheadReclaimSiblingRelPaths. No host cgroup name is
-		// hardcoded.
-		if parentRel == "" {
-			general.InfofV(4, "bulkhead: reclaim rel %q is at the cgroup root, skipping auto-discovered reclaim siblings", reclaimRel)
-			continue
-		}
+		// Discover siblings even when the reclaim root sits at the cgroup root
+		// (parentRel == ""): on cgroup v1, disabling root cpuset.sched_load_balance
+		// cannot split sched_domains while any unmanaged top-level cgroup (e.g.
+		// system, tiger, kubedaemonsets, k8s.io, containerd-shim, transient
+		// cgroups) still spans both primary and reclaim CPUs. BulkheadSystemRelPath
+		// must also remain discoverable because system_service never calls
+		// ApplyCPUSet and relies on cpuset_topology to manage its cpuset and publish
+		// AppliedView.RelProofByRel.
+		//
+		// v1 non-empty safety is preserved upstream of the planner:
+		// DeriveShadowPartitionWithAppliedEnforcement returns HoldReasonFullPending
+		// (zero writes) when pending demand absorbs all reclaim CPUs, and
+		// normalizeReclaimParentContainsNUMABuckets widens siblings to the canonical
+		// reclaim union when the aggregate collapses while per-NUMA buckets stay
+		// non-empty. Auto-discovered siblings are not passed to EnsureDir so
+		// transient cgroups that vanish between discovery and snapshot are not
+		// recreated.
 		children, err := p.cgroup.ListChildren(ctx, parentRel)
 		if err != nil {
 			return nil, fmt.Errorf("list reclaim sibling parent %q: %w", parentRel, err)
@@ -4194,12 +4366,6 @@ func (p *CPUSetTopologyPlugin) discoverBulkheadReclaimSiblings(ctx context.Conte
 				continue
 			}
 			if _, skip := excluded[rel]; skip {
-				continue
-			}
-			// The system_service plugin owns cfg.BulkheadSystemRelPath; do not
-			// auto-discover it (or its subtree) as a reclaim sibling.
-			if p.isSystemServiceOwnedRel(rel) {
-				general.InfofV(4, "bulkhead: skipping system_service-owned rel %q from auto-discovered reclaim siblings", rel)
 				continue
 			}
 			if p.isConfiguredReclaimNUMARel(rel) {
@@ -4260,17 +4426,9 @@ func (p *CPUSetTopologyPlugin) mergeBulkheadReclaimSiblings(
 		out = append(out, rel)
 		return true
 	}
-	// Auto-discovered siblings must never include the system_service-owned
-	// subtree (cpuset_topology must not be a second owner of the system domain).
 	for _, rel := range discovered {
-		if p.isSystemServiceOwnedRel(rel) {
-			general.InfofV(4, "bulkhead: dropping auto-discovered system_service-owned rel %q from reclaim siblings", rel)
-			continue
-		}
 		add(rel)
 	}
-	// Explicitly configured siblings are an operator contract and are honored
-	// even when the rel coincides with the system rel path.
 	for _, rel := range configured {
 		add(rel)
 	}
@@ -4315,26 +4473,6 @@ func (p *CPUSetTopologyPlugin) isConfiguredReclaimNUMARel(rel string) bool {
 		}
 	}
 	return false
-}
-
-// isSystemServiceOwnedRel reports whether rel belongs to the cgroup subtree
-// owned by the independent system_service plugin (cfg.BulkheadSystemRelPath).
-// cpuset_topology must not become a second owner of that subtree: doing so
-// projects ReclaimEffective onto the system domain and, during shared ramp-up
-// when ReclaimEffective shrinks, emits an empty desired onto a non-empty system
-// cgroup that the v1 planner rejects. The exclusion applies to auto-discovered
-// siblings only; an operator who lists the rel explicitly in
-// BulkheadReclaimSiblingRelPaths has opted in and is honored by merge.
-func (p *CPUSetTopologyPlugin) isSystemServiceOwnedRel(rel string) bool {
-	systemRel := strings.Trim(p.cfg.BulkheadSystemRelPath, "/")
-	if systemRel == "" {
-		return false
-	}
-	rel = strings.Trim(rel, "/")
-	if rel == "" {
-		return false
-	}
-	return rel == systemRel || strings.HasPrefix(rel, systemRel+"/")
 }
 
 func topologyBudgetFromConfig(in bulkheadconfig.ConvergenceBudget) topology.ConvergenceBudget {
