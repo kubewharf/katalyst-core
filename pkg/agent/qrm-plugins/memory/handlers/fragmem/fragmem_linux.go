@@ -99,7 +99,7 @@ func memCompacWithBestEffort(fragScoreWatermark int, metaServer *metaserver.Meta
 		fragScore := int(score.Value)
 		general.Infof("NUMA fragScore info: node:%d, fragScore:%d, fragScoreGate:%d", numaID, fragScore, fragScoreWatermark)
 		// Step 1.1, if the fragScore exceeds the target, we will initiate memory compaction
-		if fragScore < int(fragScoreWatermark) {
+		if fragScore < fragScoreWatermark {
 			continue
 		}
 
@@ -125,7 +125,7 @@ func memCompacWithBestEffort(fragScoreWatermark int, metaServer *metaserver.Meta
 		newFragScore := int(newScore.Value)
 		general.Infof("Node fragScore new info: node:%d, fragScore:%d", numaID, newFragScore)
 		// compare the new and old fragScore to avoid ineffective compaction.
-		if newFragScore >= int(fragScoreWatermark-minFragScoreGap) {
+		if newFragScore >= fragScoreWatermark-minFragScoreGap {
 			general.Infof("Not so much memory fragmentation in this node, increase the scanning cycle")
 			SetDelayTimes(delayCompactTimes)
 		}
