@@ -1933,10 +1933,13 @@ func Test_GetNicQueue2IrqHISDK3(t *testing.T) {
 	}
 
 	tests := []struct {
-		name     string
-		queueNum int
-		want     map[int]int
-		wantErr  bool
+		name           string
+		queueNum       int
+		irqs           []int
+		interrupts     []NicInterruptInfo
+		want           map[int]int
+		wantErr        bool
+		wantErrMessage string
 	}{
 		{
 			name:     "queues are matched as nicName_qp<queue>",
@@ -1953,6 +1956,63 @@ func Test_GetNicQueue2IrqHISDK3(t *testing.T) {
 			queueNum: 4,
 			wantErr:  true,
 		},
+		{
+			name:     "conflicting IRQs without ownership are rejected",
+			queueNum: 2,
+			interrupts: []NicInterruptInfo{
+				{Irq: 581, QueueStr: "eth0_qp0"},
+				{Irq: 582, QueueStr: "eth0_qp1"},
+				{Irq: 901, QueueStr: "eth0_qp0"},
+				{Irq: 902, QueueStr: "eth0_qp1"},
+			},
+			wantErr:        true,
+			wantErrMessage: ": 3: eth0 queue 0 matches conflicting IRQs 581 and 901",
+		},
+		{
+			name:     "repeated identical IRQs without ownership are accepted",
+			queueNum: 2,
+			interrupts: []NicInterruptInfo{
+				{Irq: 581, QueueStr: "eth0_qp0"},
+				{Irq: 581, QueueStr: "eth0_qp0"},
+				{Irq: 582, QueueStr: "eth0_qp1"},
+			},
+			want: map[int]int{0: 581, 1: 582},
+		},
+		{
+			name:     "conflicting owned IRQs for the same queue are rejected",
+			queueNum: 2,
+			irqs:     []int{581, 582, 901},
+			interrupts: []NicInterruptInfo{
+				{Irq: 581, QueueStr: "eth0_qp0"},
+				{Irq: 582, QueueStr: "eth0_qp1"},
+				{Irq: 901, QueueStr: "eth0_qp0"},
+			},
+			wantErr:        true,
+			wantErrMessage: ": 3: eth0 queue 0 matches conflicting IRQs 581 and 901",
+		},
+		{
+			name:     "repeated identical owned IRQs are accepted",
+			queueNum: 2,
+			irqs:     []int{581, 582},
+			interrupts: []NicInterruptInfo{
+				{Irq: 581, QueueStr: "eth0_qp0"},
+				{Irq: 581, QueueStr: "eth0_qp0"},
+				{Irq: 582, QueueStr: "eth0_qp1"},
+			},
+			want: map[int]int{0: 581, 1: 582},
+		},
+		{
+			name:     "ownership selects the correct NIC despite identical queue names",
+			queueNum: 2,
+			irqs:     []int{901, 902},
+			interrupts: []NicInterruptInfo{
+				{Irq: 581, QueueStr: "eth0_qp0"},
+				{Irq: 582, QueueStr: "eth0_qp1"},
+				{Irq: 901, QueueStr: "eth0_qp0"},
+				{Irq: 902, QueueStr: "eth0_qp1"},
+			},
+			want: map[int]int{0: 901, 1: 902},
+		},
 	}
 
 	for _, tt := range tests {
@@ -1964,12 +2024,23 @@ func Test_GetNicQueue2IrqHISDK3(t *testing.T) {
 				InterfaceInfo: InterfaceInfo{IfIndex: 3, Name: "eth0"},
 				Driver:        NicDriverHISDK3,
 				QueueNum:      tt.queueNum,
+				Irqs:          tt.irqs,
 			}
 
-			rxQueue2Irq, txQueue2Irq, err := GetNicQueue2Irq(nicInfo, interruptsInfo)
+			input := tt.interrupts
+			if input == nil {
+				input = interruptsInfo
+			}
+			rxQueue2Irq, txQueue2Irq, err := GetNicQueue2Irq(nicInfo, input)
 			if tt.wantErr {
 				if err == nil {
 					t.Fatalf("expect error, got rxQueue2Irq %+v", rxQueue2Irq)
+				}
+				if rxQueue2Irq != nil {
+					t.Fatalf("expect nil mapping on error, got %+v", rxQueue2Irq)
+				}
+				if tt.wantErrMessage != "" && !strings.Contains(err.Error(), tt.wantErrMessage) {
+					t.Fatalf("error = %v, want message containing %q", err, tt.wantErrMessage)
 				}
 				return
 			}

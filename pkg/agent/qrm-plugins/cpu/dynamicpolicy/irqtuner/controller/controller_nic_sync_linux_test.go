@@ -47,7 +47,11 @@ func testPeriodicTuningRateLimitsNicSyncFailures(t *testing.T) {
 	}
 
 	for _, tt := range tests {
+		tt := tt
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			irqControllerTestMu.Lock()
+			defer irqControllerTestMu.Unlock()
 			PatchConvey("failed discovery observes the NIC sync interval", t, func() {
 				ic := &IrqTuningController{
 					agentConf:       agent.NewAgentConfiguration(),

@@ -821,7 +821,12 @@ func getNicQueue2IrqByNameInfix(nicInfo *NicBasicInfo, infix string, interruptsI
 			continue
 		}
 
-		if _, ok := queue2Irq[queue]; ok {
+		// Reject conflicting IRQs for one queue, regardless of ownership availability.
+		if existingIRQ, ok := queue2Irq[queue]; ok {
+			if existingIRQ != info.Irq {
+				return nil, fmt.Errorf("%s: %d: %s queue %d matches conflicting IRQs %d and %d",
+					nicInfo.NSName, nicInfo.IfIndex, nicInfo.Name, queue, existingIRQ, info.Irq)
+			}
 			continue
 		}
 		queue2Irq[queue] = info.Irq
