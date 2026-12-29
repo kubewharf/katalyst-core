@@ -32,6 +32,8 @@ func TestNumaMemCompactOptionsDefaultsAndFlags(t *testing.T) {
 	as := require.New(t)
 	options := NewNumaMemCompactOptions()
 	as.False(options.EnableNumaMemCompact)
+	as.False(options.EnableNumaMemCompactDropCache)
+	as.Equal(3, options.NumaMemCompactDropCacheValue)
 	as.True(options.EnablePeriodicNumaMemCompact)
 	as.Equal(1800*time.Second, options.NumaMemCompactInterval)
 	as.Equal(5.0, options.THPUnusableIndexDegradedThreshold)
@@ -40,11 +42,15 @@ func TestNumaMemCompactOptionsDefaultsAndFlags(t *testing.T) {
 	options.AddFlags(&fss)
 	fs := fss.FlagSet("memory_resource_plugin")
 	as.NotNil(fs.Lookup("qrm-memory-enable-numa-mem-compact"))
+	as.Equal("false", fs.Lookup("qrm-memory-enable-numa-mem-compact-drop-cache").DefValue)
+	as.Equal("3", fs.Lookup("qrm-memory-numa-mem-compact-drop-cache-value").DefValue)
 	as.NotNil(fs.Lookup("qrm-memory-enable-periodic-numa-mem-compact"))
 	as.NotNil(fs.Lookup("qrm-memory-numa-mem-compact-interval"))
 	as.NotNil(fs.Lookup("qrm-memory-numa-mem-compact-thp-unusable-index-degraded-threshold"))
 	as.NoError(fs.Parse([]string{
 		"--qrm-memory-enable-numa-mem-compact=true",
+		"--qrm-memory-enable-numa-mem-compact-drop-cache=true",
+		"--qrm-memory-numa-mem-compact-drop-cache-value=2",
 		"--qrm-memory-enable-periodic-numa-mem-compact=false",
 		"--qrm-memory-numa-mem-compact-interval=3600s",
 		"--qrm-memory-numa-mem-compact-thp-unusable-index-degraded-threshold=15.5",
@@ -53,9 +59,51 @@ func TestNumaMemCompactOptionsDefaultsAndFlags(t *testing.T) {
 	conf := dynamicqrm.NewNumaMemCompactConfiguration()
 	as.NoError(options.ApplyTo(conf))
 	as.True(conf.EnableNumaMemCompact)
+	as.True(conf.EnableNumaMemCompactDropCache)
+	as.Equal(2, conf.NumaMemCompactDropCacheValue)
 	as.False(conf.EnablePeriodicNumaMemCompact)
 	as.Equal(3600*time.Second, conf.NumaMemCompactInterval)
 	as.Equal(15.5, conf.THPUnusableIndexDegradedThreshold)
+}
+
+func TestNumaMemCompactOptionsDropCacheValue(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name      string
+		args      []string
+		wantValue int
+		wantError bool
+	}{
+		{name: "default", wantValue: 3},
+		{name: "page cache", args: []string{"--qrm-memory-numa-mem-compact-drop-cache-value=1"}, wantValue: 1},
+		{name: "slab", args: []string{"--qrm-memory-numa-mem-compact-drop-cache-value=2"}, wantValue: 2},
+		{name: "both", args: []string{"--qrm-memory-numa-mem-compact-drop-cache-value=3"}, wantValue: 3},
+		{name: "negative", args: []string{"--qrm-memory-numa-mem-compact-drop-cache-value=-1"}, wantError: true},
+		{name: "zero", args: []string{"--qrm-memory-numa-mem-compact-drop-cache-value=0"}, wantError: true},
+		{name: "above range", args: []string{"--qrm-memory-numa-mem-compact-drop-cache-value=4"}, wantError: true},
+		{name: "extra bits", args: []string{"--qrm-memory-numa-mem-compact-drop-cache-value=7"}, wantError: true},
+	} {
+		tt := tt
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			options := NewNumaMemCompactOptions()
+			options.EnableNumaMemCompact = true
+			fss := cliflag.NamedFlagSets{}
+			options.AddFlags(&fss)
+			require.NoError(t, fss.FlagSet("memory_resource_plugin").Parse(tt.args))
+			conf := dynamicqrm.NewNumaMemCompactConfiguration()
+			before := *conf
+			err := options.ApplyTo(conf)
+			if tt.wantError {
+				require.ErrorContains(t, err, "must be one of 1, 2, 3")
+				require.Equal(t, before, *conf, "invalid options must not partially modify the configuration")
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tt.wantValue, conf.NumaMemCompactDropCacheValue)
+		})
+	}
 }
 
 func TestNumaMemCompactOptionsClamp(t *testing.T) {
