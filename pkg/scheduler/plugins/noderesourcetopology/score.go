@@ -186,7 +186,9 @@ func podScopeScore(
 	resources := util.GetPodEffectiveRequest(pod)
 
 	NUMANodeList := TopologyZonesToNUMANodeList(zones)
-	finalScore := scoreForEachNUMANode(resources, NUMANodeList, scorerFn, resourceToWeightMap, nativeAlignedResources, false)
+	// native policy aligns every requested resource, so pass nil to score all of them;
+	// an empty non-nil set would make the score strategies skip every resource.
+	finalScore := scoreForEachNUMANode(resources, NUMANodeList, scorerFn, resourceToWeightMap, nil, false)
 	klog.V(5).InfoS("pod scope scoring final node score", "finalScore", finalScore)
 	return finalScore, nil
 }
