@@ -365,6 +365,81 @@ func TestScore(t *testing.T) {
 			}, map[string]string{}),
 		},
 		{
+			name:            "native pod + pod scope + MostAllocated strategy",
+			policy:          v1alpha1.TopologyPolicySingleNUMANodePodLevel,
+			strategy:        config.MostAllocated,
+			alignedResource: []string{"cpu", "memory"},
+			wantRes: map[string]int64{
+				"node-2numa-8c16g":                 100,
+				"node-2numa-4c8g":                  0,
+				"node-2numa-8c16g-with-allocation": 0,
+				"node-4numa-8c16g":                 0,
+			},
+			wantStatus: nil,
+			pod: makePodByResourceList(&v1.ResourceList{
+				v1.ResourceCPU:    resource.MustParse("4"),
+				v1.ResourceMemory: resource.MustParse("8Gi"),
+			}, map[string]string{}),
+		},
+		{
+			name:            "native pod + pod scope + LeastAllocated strategy",
+			policy:          v1alpha1.TopologyPolicySingleNUMANodePodLevel,
+			strategy:        config.LeastAllocated,
+			alignedResource: []string{"cpu", "memory"},
+			wantRes: map[string]int64{
+				"node-2numa-8c16g":                 50,
+				"node-2numa-4c8g":                  0,
+				"node-2numa-8c16g-with-allocation": 33,
+				"node-4numa-8c16g":                 0,
+			},
+			wantStatus: nil,
+			pod: makePodByResourceList(&v1.ResourceList{
+				v1.ResourceCPU:    resource.MustParse("2"),
+				v1.ResourceMemory: resource.MustParse("4Gi"),
+			}, map[string]string{}),
+		},
+		{
+			name:            "native pod + pod scope + BalancedAllocation strategy",
+			policy:          v1alpha1.TopologyPolicySingleNUMANodePodLevel,
+			strategy:        consts.BalancedAllocation,
+			alignedResource: []string{"cpu", "memory"},
+			wantRes: map[string]int64{
+				"node-2numa-8c16g":                 100,
+				"node-2numa-4c8g":                  100,
+				"node-2numa-8c16g-with-allocation": 100,
+				"node-4numa-8c16g":                 100,
+			},
+			wantStatus: nil,
+			pod: makePodByResourceList(&v1.ResourceList{
+				v1.ResourceCPU:    resource.MustParse("2"),
+				v1.ResourceMemory: resource.MustParse("4Gi"),
+			}, map[string]string{}),
+		},
+		{
+			name:            "native pod with multiple containers + pod scope + MostAllocated strategy",
+			policy:          v1alpha1.TopologyPolicySingleNUMANodePodLevel,
+			strategy:        config.MostAllocated,
+			alignedResource: []string{"cpu", "memory"},
+			wantRes: map[string]int64{
+				"node-2numa-8c16g":                 50,
+				"node-2numa-4c8g":                  100,
+				"node-2numa-8c16g-with-allocation": 66,
+				"node-4numa-8c16g":                 100,
+			},
+			wantStatus: nil,
+			// scored by the sum of all containers, i.e. 2c4g
+			pod: makePodByResourceLists([]v1.ResourceList{
+				{
+					v1.ResourceCPU:    resource.MustParse("1"),
+					v1.ResourceMemory: resource.MustParse("2Gi"),
+				},
+				{
+					v1.ResourceCPU:    resource.MustParse("1"),
+					v1.ResourceMemory: resource.MustParse("2Gi"),
+				},
+			}, map[string]string{}),
+		},
+		{
 			name:            "native pod + no single numa nodes",
 			policy:          v1alpha1.TopologyPolicyNumericContainerLevel,
 			strategy:        config.MostAllocated,
