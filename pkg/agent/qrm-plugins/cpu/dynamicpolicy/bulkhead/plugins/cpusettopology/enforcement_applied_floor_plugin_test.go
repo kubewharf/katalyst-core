@@ -814,3 +814,174 @@ func TestEnforcementAppliedFloorNilAppliedViewFailsClosed(t *testing.T) {
 			fx.whole.String(), leaf.String())
 	}
 }
+
+func TestAdmissionConvergesParentSafeOnReclaimRelocationWithDeferredLeaf(t *testing.T) {
+	t.Parallel()
+
+	fx := newEnforcementAppliedFloorFixture(t)
+	ctx := context.Background()
+	all := machine.MustParse("0-127")
+	oldReclaim := machine.MustParse("4,17,36,52,68,81,100,116")
+	newReclaim := machine.MustParse("4,16,36,52,68,80,100,116")
+	oldNonReclaim := all.Difference(oldReclaim)
+	newNonReclaim := all.Difference(newReclaim)
+	pendingCPUs := machine.MustParse("18,82")
+	const (
+		deferredPodUID = "deferred-snb"
+		deferredCID    = "deferred-cid"
+	)
+	deferredPodRel := "kubepods/pod" + deferredPodUID
+	deferredLeafRel := deferredPodRel + "/" + deferredCID
+	pendingPodRel := "kubepods/pod" + fx.podUID
+	deferredObserved := machine.MustParse("20-31,84-95")
+	deferredTarget := machine.NewCPUSet(17)
+	poolOwnerID := model.CPUSetPoolIdentity{Kind: model.CPUSetPoolKindShare, Name: "pool-numa1"}
+
+	fx.cg.existing[pendingPodRel] = true
+	fx.cg.existing[deferredPodRel] = true
+	fx.cg.existing[deferredLeafRel] = true
+	fx.cg.cpus["kubepods"] = oldNonReclaim.Clone()
+	fx.cg.cpus["kubepods/besteffort"] = oldNonReclaim.Clone()
+	fx.cg.cpus[pendingPodRel] = oldNonReclaim.Clone()
+	fx.cg.cpus[deferredPodRel] = oldNonReclaim.Clone()
+	fx.cg.cpus[deferredLeafRel] = deferredObserved.Clone()
+	fx.cg.cpus["reclaimed"] = oldReclaim.Clone()
+	fx.cg.cpus["reclaimed/reclaimed-0"] = machine.MustParse("4,68")
+	fx.cg.cpus["reclaimed/reclaimed-1"] = machine.MustParse("17,81")
+	fx.cg.cpus["reclaimed/reclaimed-2"] = machine.MustParse("36,100")
+	fx.cg.cpus["reclaimed/reclaimed-3"] = machine.MustParse("52,116")
+	fx.cg.mems["kubepods"] = "0-3"
+	fx.cg.mems["kubepods/besteffort"] = "0-3"
+	fx.cg.mems["reclaimed"] = "0-3"
+	fx.cg.mems["reclaimed/reclaimed-0"] = "0"
+	fx.cg.mems["reclaimed/reclaimed-1"] = "1"
+	fx.cg.mems["reclaimed/reclaimed-2"] = "2"
+	fx.cg.mems["reclaimed/reclaimed-3"] = "3"
+	fx.cg.mems[pendingPodRel] = "1"
+	fx.cg.mems[deferredPodRel] = "1"
+	fx.cg.mems[deferredLeafRel] = "1"
+	fx.cg.children["kubepods"] = []string{"besteffort", "pod" + fx.podUID, "pod" + deferredPodUID}
+	fx.cg.children["kubepods/besteffort"] = nil
+	fx.cg.children[deferredPodRel] = []string{deferredCID}
+
+	fx.fetcher.containerErr = nil
+	fx.fetcher.containerErrs = map[string]error{"main": metapod.ErrContainerNotFound}
+	fx.fetcher.containerIDs = map[string]string{"main": deferredCID}
+	fx.fetcher.pods[fx.podUID] = &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{UID: types.UID(fx.podUID)},
+		Spec:       v1.PodSpec{Containers: []v1.Container{{Name: "main"}}},
+	}
+	fx.fetcher.pods[deferredPodUID] = &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{UID: types.UID(deferredPodUID)},
+		Spec:       v1.PodSpec{Containers: []v1.Container{{Name: "main"}}},
+		Status: v1.PodStatus{ContainerStatuses: []v1.ContainerStatus{{
+			Name: "main", ContainerID: "containerd://" + deferredCID,
+			State: v1.ContainerState{Running: &v1.ContainerStateRunning{}},
+		}}},
+	}
+
+	state := cpustate.NewCPUPluginState(&machine.CPUTopology{CPUDetails: fx.details})
+	if err := state.SetAllocationInfo(deferredPodUID, "main", &cpustate.AllocationInfo{
+		AllocationMeta: commonstate.AllocationMeta{
+			PodUid: deferredPodUID, ContainerName: "main",
+			OwnerPoolName: poolOwnerID.Name, QoSLevel: apiconsts.PodAnnotationQoSLevelSharedCores,
+			Annotations: map[string]string{
+				apiconsts.PodAnnotationMemoryEnhancementNumaBinding: apiconsts.PodAnnotationMemoryEnhancementNumaBindingEnable,
+			},
+		},
+		AllocationResult: deferredTarget.Clone(),
+	}); err != nil {
+		t.Fatalf("seed deferred allocation: %v", err)
+	}
+
+	fx.desired.NonReclaimPool = newNonReclaim.Clone()
+	fx.desired.ReclaimEffective = newReclaim.Clone()
+	fx.desired.ReclaimEffectivePerNUMA = map[int]machine.CPUSet{
+		0: machine.MustParse("4,68"),
+		1: machine.MustParse("16,80"),
+		2: machine.MustParse("36,100"),
+		3: machine.MustParse("52,116"),
+	}
+	fx.desired.DesiredNonReclaimPool = newNonReclaim.Clone()
+	fx.desired.DesiredReclaimEffective = newReclaim.Clone()
+	fx.desired.DesiredReclaimEffectivePerNUMA = map[int]machine.CPUSet{
+		0: machine.MustParse("4,68"),
+		1: machine.MustParse("16,80"),
+		2: machine.MustParse("36,100"),
+		3: machine.MustParse("52,116"),
+	}
+	fx.desired.ContainerCPUSetByPod = map[string]map[string]machine.CPUSet{
+		fx.podUID:      {"main": pendingCPUs.Clone()},
+		deferredPodUID: {"main": deferredTarget.Clone()},
+	}
+	fx.desired.PoolOwners = map[model.CPUSetPoolIdentity]model.DesiredPoolOwner{
+		poolOwnerID: {
+			ExpectedCPUSet:        deferredTarget.Clone(),
+			ContainerCPUSetByName: map[string]machine.CPUSet{},
+		},
+	}
+
+	fx.applied.NonReclaimPool = oldNonReclaim.Clone()
+	fx.applied.ReclaimEffective = oldReclaim.Clone()
+	fx.applied.ReclaimEffectivePerNUMA = map[int]machine.CPUSet{
+		0: machine.MustParse("4,68"),
+		1: machine.MustParse("17,81"),
+		2: machine.MustParse("36,100"),
+		3: machine.MustParse("52,116"),
+	}
+	// Deferred leaf is absent from applied PoolProjection.CPUSetByIdentity,
+	// mirroring the post-deferred state before the second DNB admission.
+	fx.applied.PoolProjection = model.NewAppliedPoolProjection()
+
+	fx.plugin.resolveContainerRel = func(podUID, containerID string) (string, error) {
+		if podUID == deferredPodUID && containerID == deferredCID {
+			return deferredLeafRel, nil
+		}
+		return "", fmt.Errorf("unexpected resolver input pod=%q container=%q", podUID, containerID)
+	}
+
+	in := fx.handlerContext()
+	in.State = state
+	budget := topology.NewAdjustmentBudget(ctx, topologyBudgetFromConfig(fx.plugin.cfg.TopologyConvergenceBudget))
+	var admission topology.ConvergenceResult
+	err := fx.plugin.adjustOnceWithResult(ctx, in, budget, &admission, nil)
+	if err != nil {
+		t.Fatalf("admission on reclaim relocation failed: err=%v result=%+v", err, admission)
+	}
+	if !admission.ParentSafe {
+		t.Fatalf("expected ParentSafe=true, got result=%+v", admission)
+	}
+	if got := fx.cg.cpus["reclaimed/reclaimed-1"]; !got.Equals(machine.MustParse("16,80")) {
+		t.Fatalf("reclaimed-1=%s, want 16,80", got.String())
+	}
+	if got := fx.cg.cpus["kubepods"]; !got.Intersection(machine.MustParse("16,80")).IsEmpty() {
+		t.Fatalf("kubepods=%s must be disjoint from relocated reclaim 16,80", got.String())
+	}
+	if got := fx.cg.cpus["kubepods"]; !pendingCPUs.IsSubsetOf(got) {
+		t.Fatalf("kubepods=%s must cover pending %s", got.String(), pendingCPUs.String())
+	}
+
+	// Follow-up Full convergence widens kubepods onto the released 17,81 and
+	// converges the deferred leaf cleanly without stalling.
+	fullIn := fx.handlerContext()
+	fullIn.Mode = cpusetutil.CPUSetAdjustmentModePeriodic
+	fullIn.State = state
+	fullIn.ProjectPendingToDesiredNonReclaim = false
+	fullIn.AppliedView = &model.AppliedView{
+		CPUSetPartitionView: fx.desired.CPUSetPartitionView,
+		Level:               model.AppliedViewLevelParentSafe,
+	}
+	var fullResult topology.ConvergenceResult
+	if err := fx.plugin.adjustOnceWithResult(ctx, fullIn, budget, &fullResult, nil); err != nil {
+		t.Fatalf("follow-up full convergence failed: err=%v result=%+v", err, fullResult)
+	}
+	if !fullResult.Converged {
+		t.Fatalf("expected follow-up full convergence Converged=true, got %+v", fullResult)
+	}
+	if got := fx.cg.cpus["kubepods"]; !machine.MustParse("17-18,81-82").IsSubsetOf(got) {
+		t.Fatalf("follow-up kubepods=%s must cover 17-18,81-82", got.String())
+	}
+	if got := fx.cg.cpus[deferredLeafRel]; !got.Equals(deferredTarget) {
+		t.Fatalf("follow-up deferredLeaf=%s, want %s", got.String(), deferredTarget.String())
+	}
+}

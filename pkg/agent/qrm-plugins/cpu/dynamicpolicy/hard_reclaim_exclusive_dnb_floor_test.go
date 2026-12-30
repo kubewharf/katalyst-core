@@ -460,3 +460,151 @@ func TestDynamicPolicy_exclusiveDNBPreservesNearMachinePhysicalAllocationThrough
 	require.True(t, floor.IsSubsetOf(committedReclaim), "reclaim=%s floor=%s", committedReclaim, floor)
 	require.True(t, committed.AllocationResult.Intersection(committedReclaim).IsEmpty())
 }
+
+// TestDynamicPolicy_nonExclusiveDNBAnchorsReclaimFloorOnLivePool verifies that
+// non-exclusive DNB fresh admission and pool adjustment anchor the hard-partition
+// reclaim floor to the committed live reclaim pool rather than snapping back to
+// the static reservedReclaimedCPUSet (which would spuriously swap cores with an
+// existing SNB pool on the static anchor).
+func TestDynamicPolicy_nonExclusiveDNBAnchorsReclaimFloorOnLivePool(t *testing.T) {
+	t.Parallel()
+
+	t.Run("exact size relocation keeps live reclaim core", func(t *testing.T) {
+		t.Parallel()
+
+		p := newExclusiveDNBPolicy(t)
+		topology := p.machine.machineInfo.CPUTopology
+		p.reclaim.reservedReclaimedCPUSet = coresInNUMA(topology, 0, 0, 1) // {0,64}
+		p.reclaim.reservedReclaimedCPUsSize = p.reclaim.reservedReclaimedCPUSet.Size()
+		liveFloor := coresInNUMA(topology, 0, 1, 2) // {1,65}
+		setLiveReclaimPool(t, p, liveFloor)
+		require.NoError(t, p.state.SetAllocationInfo(
+			"pool-a-NUMA0", commonstate.FakedContainerName,
+			&state.AllocationInfo{
+				AllocationMeta:   commonstate.GenerateGenericPoolAllocationMeta("pool-a-NUMA0"),
+				AllocationResult: machine.NewCPUSet(0),
+			}, false))
+
+		result, floor, err := p.allocateNumaBindingCPUs(
+			2, &pluginapi.TopologyHint{Nodes: []uint64{0}},
+			wholeNUMAMachineState(t, p), nonExclusiveAnnotations(), false)
+		require.NoError(t, err)
+		numa0 := topology.CPUDetails.CPUsInNUMANodes(0)
+		require.True(t, floor.Intersection(numa0).Equals(liveFloor),
+			"floor NUMA0=%s want live=%s", floor.Intersection(numa0), liveFloor)
+		require.True(t, result.Intersection(liveFloor).IsEmpty(),
+			"result=%s overlaps live floor=%s", result, liveFloor)
+		require.Equal(t, 2, result.Size())
+	})
+
+	t.Run("larger live pool does not override derived anchor", func(t *testing.T) {
+		t.Parallel()
+
+		p := newExclusiveDNBPolicy(t)
+		topology := p.machine.machineInfo.CPUTopology
+		staticAnchor := coresInNUMA(topology, 0, 0, 1) // {0,64} size 2
+		p.reclaim.reservedReclaimedCPUSet = staticAnchor.Clone()
+		p.reclaim.reservedReclaimedCPUsSize = staticAnchor.Size()
+		liveFloor := coresInNUMA(topology, 0, 1, 3) // {1,2,65,66} size 4
+		setLiveReclaimPool(t, p, liveFloor)
+		require.NoError(t, p.state.SetAllocationInfo(
+			"pool-a-NUMA0", commonstate.FakedContainerName,
+			&state.AllocationInfo{
+				AllocationMeta:   commonstate.GenerateGenericPoolAllocationMeta("pool-a-NUMA0"),
+				AllocationResult: machine.NewCPUSet(0),
+			}, false))
+
+		result, floor, err := p.allocateNumaBindingCPUs(
+			2, &pluginapi.TopologyHint{Nodes: []uint64{0}},
+			wholeNUMAMachineState(t, p), nonExclusiveAnnotations(), false)
+		require.NoError(t, err)
+		floorNUMA0 := floor.Intersection(topology.CPUDetails.CPUsInNUMANodes(0))
+		require.Equal(t, staticAnchor.Size(), floorNUMA0.Size())
+		require.True(t, staticAnchor.IsSubsetOf(floorNUMA0),
+			"floor NUMA0=%s must keep derived anchor=%s when live pool is larger", floorNUMA0, staticAnchor)
+		requireCoreAligned(t, topology, floorNUMA0)
+		require.True(t, result.Intersection(floorNUMA0).IsEmpty())
+		require.Equal(t, 2, result.Size())
+	})
+
+	t.Run("pool adjustment keeps live relocated reclaim core", func(t *testing.T) {
+		t.Parallel()
+
+		p := newExclusiveDNBPolicy(t)
+		topology := p.machine.machineInfo.CPUTopology
+		machineState := wholeNUMAMachineState(t, p)
+		staticAnchor := coresInNUMA(topology, 0, 0, 1) // {0,64}
+		liveFloor := coresInNUMA(topology, 0, 1, 2)    // {1,65}
+		p.reclaim.reservedReclaimedCPUSet = staticAnchor.Clone()
+		p.reclaim.reservedReclaimedCPUsSize = staticAnchor.Size()
+
+		snbAnnotations := map[string]string{
+			apiconsts.PodAnnotationMemoryEnhancementNumaBinding: apiconsts.PodAnnotationMemoryEnhancementNumaBindingEnable,
+			apiconsts.PodAnnotationQoSLevelKey:                  apiconsts.PodAnnotationQoSLevelSharedCores,
+		}
+		entries := state.PodEntries{
+			commonstate.PoolNameReclaim: {
+				commonstate.FakedContainerName: {
+					AllocationMeta:           commonstate.GenerateGenericPoolAllocationMeta(commonstate.PoolNameReclaim),
+					AllocationResult:         liveFloor.Clone(),
+					OriginalAllocationResult: liveFloor.Clone(),
+				},
+			},
+			"pool-a-NUMA0": {
+				commonstate.FakedContainerName: {
+					AllocationMeta:           commonstate.GenerateGenericPoolAllocationMeta("pool-a-NUMA0"),
+					AllocationResult:         machine.NewCPUSet(0),
+					OriginalAllocationResult: machine.NewCPUSet(0),
+				},
+			},
+			"pod-snb-0": {
+				"main": {
+					AllocationMeta: commonstate.AllocationMeta{
+						PodUid:        "pod-snb-0",
+						PodNamespace:  "default",
+						PodName:       "pod-snb-0",
+						ContainerName: "main",
+						OwnerPoolName: "pool-a-NUMA0",
+						QoSLevel:      apiconsts.PodAnnotationQoSLevelSharedCores,
+						Annotations:   snbAnnotations,
+					},
+					AllocationResult:                 machine.NewCPUSet(0),
+					OriginalAllocationResult:         machine.NewCPUSet(0),
+					TopologyAwareAssignments:         map[int]machine.CPUSet{0: machine.NewCPUSet(0)},
+					OriginalTopologyAwareAssignments: map[int]machine.CPUSet{0: machine.NewCPUSet(0)},
+					RequestQuantity:                  1,
+					RampUp:                           true,
+				},
+			},
+		}
+		entries["pod-snb-0"]["main"].SetSpecifiedNUMABindingNUMAID([]uint64{0})
+		p.state.SetMachineState(machineState, false)
+		p.state.SetPodEntries(entries, false)
+
+		err := p.adjustPoolsAndIsolatedEntriesWithRampUpFloorForModeAtRevision(
+			context.Background(),
+			map[string]map[int]int{"pool-a-NUMA0": {0: 1}},
+			nil,
+			entries,
+			machineState,
+			false,
+			machine.NewCPUSet(),
+			false,
+			p.state.GetRevision(),
+			defaultShareMaterializationNormal,
+			p.config.dynamicConfig.GetDynamicConfiguration(),
+			false,
+		)
+		require.NoError(t, err)
+
+		committedReclaim, err := p.state.GetPodEntries().GetCPUSetForPool(commonstate.PoolNameReclaim)
+		require.NoError(t, err)
+		numa0Reclaim := committedReclaim.Intersection(topology.CPUDetails.CPUsInNUMANodes(0))
+		require.True(t, liveFloor.IsSubsetOf(numa0Reclaim),
+			"reclaim NUMA0=%s must preserve live core=%s", numa0Reclaim, liveFloor)
+		committedPool, err := p.state.GetPodEntries().GetCPUSetForPool("pool-a-NUMA0")
+		require.NoError(t, err)
+		require.True(t, committedPool.Equals(machine.NewCPUSet(0)),
+			"pool-a-NUMA0=%s must stay on CPU 0 without swapping", committedPool)
+	})
+}
