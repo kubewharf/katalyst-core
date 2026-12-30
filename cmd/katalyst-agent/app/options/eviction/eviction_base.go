@@ -18,14 +18,19 @@ package eviction
 
 import (
 	"fmt"
+	"strings"
 	"time"
 
 	"k8s.io/apimachinery/pkg/util/errors"
+	"k8s.io/apimachinery/pkg/util/validation"
 	cliflag "k8s.io/component-base/cli/flag"
 
 	evictionconfig "github.com/kubewharf/katalyst-core/pkg/config/agent/eviction"
 	"github.com/kubewharf/katalyst-core/pkg/consts"
 )
+
+// maxNodeMetricTagLength bounds configured node metric tag names.
+const maxNodeMetricTagLength = 255
 
 // GenericEvictionOptions holds the configurations for eviction manager.
 type GenericEvictionOptions struct {
@@ -59,6 +64,11 @@ type GenericEvictionOptions struct {
 	// PodMetricAnnotations defines the pod annotations to be added into metric selector list.
 	PodMetricAnnotations []string
 
+	NodeMetricLabels        map[string]string
+	NodeMetricRefreshPeriod time.Duration
+	NodeMetricMaxAge        time.Duration
+	NodeMetricFetchTimeout  time.Duration
+
 	// RecordManager specifies the eviction record manager to use
 	RecordManager string
 
@@ -86,6 +96,10 @@ func NewGenericEvictionOptions() *GenericEvictionOptions {
 		HostPathNotifierRootPath:      "/opt/katalyst",
 		PodKiller:                     consts.KillerNameEvictionKiller,
 		StrictAuthentication:          false,
+		NodeMetricLabels:              map[string]string{},
+		NodeMetricRefreshPeriod:       5 * time.Second,
+		NodeMetricMaxAge:              30 * time.Second,
+		NodeMetricFetchTimeout:        3 * time.Second,
 	}
 }
 
@@ -125,6 +139,14 @@ func (o *GenericEvictionOptions) AddFlags(fss *cliflag.NamedFlagSets) {
 		"The pod labels to be added into metric selector list")
 	fs.StringSliceVar(&o.PodMetricAnnotations, "eviction-pod-metric-annotations", o.PodMetricAnnotations,
 		"The pod annotations to be added into metric selector list")
+	fs.StringToStringVar(&o.NodeMetricLabels, "eviction-node-metric-labels", o.NodeMetricLabels,
+		"Node label to metric tag mapping for victims metrics, e.g. scenario=node_scenario; empty disables refresh")
+	fs.DurationVar(&o.NodeMetricRefreshPeriod, "eviction-node-metric-refresh-period", o.NodeMetricRefreshPeriod,
+		"Background node metadata refresh period; victims reporting never performs network I/O")
+	fs.DurationVar(&o.NodeMetricMaxAge, "eviction-node-metric-max-age", o.NodeMetricMaxAge,
+		"Maximum age of a successful node observation; older values are reported as unknown")
+	fs.DurationVar(&o.NodeMetricFetchTimeout, "eviction-node-metric-fetch-timeout", o.NodeMetricFetchTimeout,
+		"Timeout for each background node metadata fetch")
 
 	fs.StringVar(&o.RecordManager, "eviction-record-manager", o.RecordManager,
 		"the eviction record manager to use")
@@ -146,6 +168,9 @@ func (o *GenericEvictionOptions) AddFlags(fss *cliflag.NamedFlagSets) {
 
 // ApplyTo fills up config with options
 func (o *GenericEvictionOptions) ApplyTo(c *evictionconfig.GenericEvictionConfiguration) error {
+	if err := o.applyNodeMetricOptions(c); err != nil {
+		return err
+	}
 	c.InnerPlugins = o.InnerPlugins
 	c.ConditionTransitionPeriod = o.ConditionTransitionPeriod
 	c.EvictionManagerSyncPeriod = o.EvictionManagerSyncPeriod
@@ -162,6 +187,44 @@ func (o *GenericEvictionOptions) ApplyTo(c *evictionconfig.GenericEvictionConfig
 	c.EvictionExplicitTriggerAnnotationKey = o.EvictionExplicitTriggerAnnotationKey
 	c.EvictionExplicitTriggerAnnotationValue = o.EvictionExplicitTriggerAnnotationValue
 
+	return nil
+}
+
+func (o *GenericEvictionOptions) applyNodeMetricOptions(c *evictionconfig.GenericEvictionConfiguration) error {
+	labels := make(map[string]string, len(o.NodeMetricLabels))
+	if len(o.NodeMetricLabels) > 0 {
+		if o.NodeMetricRefreshPeriod <= 0 {
+			return fmt.Errorf("--eviction-node-metric-refresh-period must be positive, got %s", o.NodeMetricRefreshPeriod)
+		}
+		if o.NodeMetricFetchTimeout <= 0 {
+			return fmt.Errorf("--eviction-node-metric-fetch-timeout must be positive, got %s", o.NodeMetricFetchTimeout)
+		}
+		if o.NodeMetricMaxAge < o.NodeMetricRefreshPeriod {
+			return fmt.Errorf("--eviction-node-metric-max-age (%s) must be at least --eviction-node-metric-refresh-period (%s)",
+				o.NodeMetricMaxAge, o.NodeMetricRefreshPeriod)
+		}
+		seen := make(map[string]struct{}, len(o.NodeMetricLabels))
+		for label, tag := range o.NodeMetricLabels {
+			if problems := validation.IsQualifiedName(label); len(problems) > 0 {
+				return fmt.Errorf("invalid node metric label %q: %s", label, strings.Join(problems, "; "))
+			}
+			if len(tag) > maxNodeMetricTagLength {
+				return fmt.Errorf("node metric tag %q exceeds the maximum length of %d bytes", tag, maxNodeMetricTagLength)
+			}
+			if strings.TrimSpace(tag) == "" {
+				return fmt.Errorf("node metric tag for label %q must not be empty", label)
+			}
+			if _, exists := seen[tag]; exists {
+				return fmt.Errorf("duplicate node metric tag %q", tag)
+			}
+			seen[tag] = struct{}{}
+			labels[label] = tag
+		}
+	}
+	c.NodeMetricLabels = labels
+	c.NodeMetricRefreshPeriod = o.NodeMetricRefreshPeriod
+	c.NodeMetricMaxAge = o.NodeMetricMaxAge
+	c.NodeMetricFetchTimeout = o.NodeMetricFetchTimeout
 	return nil
 }
 

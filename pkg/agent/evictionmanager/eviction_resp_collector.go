@@ -49,9 +49,11 @@ type evictionRespCollector struct {
 
 	// emitter is used to emit metrics.
 	emitter metrics.MetricEmitter
+	// Frozen at collection entry and shared by dry-run and real victim metrics.
+	nodeMetricTags []metrics.MetricTag
 }
 
-func newEvictionRespCollector(dryRun []string, conf *pkgconfig.Configuration, emitter metrics.MetricEmitter) *evictionRespCollector {
+func newEvictionRespCollector(dryRun []string, conf *pkgconfig.Configuration, emitter metrics.MetricEmitter, nodeTags ...metrics.MetricTag) *evictionRespCollector {
 	collector := &evictionRespCollector{
 		conf:                 conf,
 		currentMetThresholds: make(map[string]*pluginapi.ThresholdMetResponse),
@@ -61,7 +63,8 @@ func newEvictionRespCollector(dryRun []string, conf *pkgconfig.Configuration, em
 		softEvictPods:  make(map[string]*rule.RuledEvictPod),
 		forceEvictPods: make(map[string]*rule.RuledEvictPod),
 
-		emitter: emitter,
+		emitter:        emitter,
+		nodeMetricTags: append([]metrics.MetricTag(nil), nodeTags...),
 	}
 	general.Infof("dry run plugins is %v", dryRun)
 	return collector
@@ -98,7 +101,7 @@ func (e *evictionRespCollector) collectEvictPods(dryRunPlugins []string, pluginN
 
 		if dryRun {
 			metricsPodToEvict(e.emitter, e.conf.GenericConfiguration.QoSConfiguration, pluginName, evictPod.Pod, dryRun,
-				e.conf.GenericEvictionConfiguration.PodMetricLabels, e.conf.GenericEvictionConfiguration.PodMetricAnnotations)
+				e.conf.GenericEvictionConfiguration.PodMetricLabels, e.conf.GenericEvictionConfiguration.PodMetricAnnotations, e.nodeMetricTags...)
 		} else {
 			evictPods = append(evictPods, resp.EvictPods[i])
 		}
@@ -185,7 +188,7 @@ func (e *evictionRespCollector) collectTopSoftEvictionPods(dryRunPlugins []strin
 			e.getLogPrefix(dryRun), pluginName, pod.Namespace, pod.Name, threshold.EvictionScope)
 		if dryRun {
 			metricsPodToEvict(e.emitter, e.conf.GenericConfiguration.QoSConfiguration, pluginName, pod, dryRun,
-				e.conf.GenericEvictionConfiguration.PodMetricLabels, e.conf.GenericEvictionConfiguration.PodMetricAnnotations)
+				e.conf.GenericEvictionConfiguration.PodMetricLabels, e.conf.GenericEvictionConfiguration.PodMetricAnnotations, e.nodeMetricTags...)
 		} else {
 			targetPods = append(targetPods, resp.TargetPods[i])
 		}
@@ -222,7 +225,7 @@ func (e *evictionRespCollector) collectTopEvictionPods(dryRunPlugins []string, p
 			e.getLogPrefix(dryRun), pluginName, pod.Namespace, pod.Name, threshold.EvictionScope)
 		if dryRun {
 			metricsPodToEvict(e.emitter, e.conf.GenericConfiguration.QoSConfiguration, pluginName, pod, dryRun,
-				e.conf.GenericEvictionConfiguration.PodMetricLabels, e.conf.GenericEvictionConfiguration.PodMetricAnnotations)
+				e.conf.GenericEvictionConfiguration.PodMetricLabels, e.conf.GenericEvictionConfiguration.PodMetricAnnotations, e.nodeMetricTags...)
 		} else {
 			targetPods = append(targetPods, resp.TargetPods[i])
 		}
