@@ -643,8 +643,38 @@ func DeriveShadowPartitionWithAppliedEnforcement(
 		// floor would make the ownership transfer permanently defer. Keep every
 		// other applied floor and merge the transaction's desired reclaim target.
 		transferred := exactWhole.Intersection(selfExclusive)
-		reclaimBudget = enforce.ReclaimEffective.Difference(transferred).
-			Union(base.DesiredReclaimEffective)
+		enforcedReclaim := enforce.ReclaimEffective.Difference(transferred)
+		// When a NUMA relocates its reclaim floor onto an unblocked whole-core
+		// replacement of equal or larger size while a canonical non-reclaim pool
+		// owner takes the old core, unioning old and new cores would invent an
+		// inflated phantom reclaim budget that contradicts ExpectedByRel in
+		// DomainPrimary. Dropping a bucket (desiredNUMA empty) or shrinking
+		// (desiredNUMA smaller than enforcedNUMA) keeps the existing applied
+		// enforcement unchanged.
+		desiredNonReclaimOwners := machine.NewCPUSet()
+		for id, owner := range base.PoolOwners {
+			if id.Kind != model.CPUSetPoolKindReclaim {
+				desiredNonReclaimOwners = desiredNonReclaimOwners.Union(owner.ExpectedCPUSet)
+			}
+		}
+		nonReclaimOverrides := base.TransientProtectedNonReclaim.
+			Union(exactWhole).Union(sharedProjectedWhole).Union(base.Dedicated).Union(base.Isolation)
+		for _, n := range topo.CPUDetails.NUMANodes().ToSliceInt() {
+			nodeCPUs := topo.CPUDetails.CPUsInNUMANodes(n)
+			enforcedNUMA := enforcedReclaim.Intersection(nodeCPUs)
+			desiredNUMA := base.DesiredReclaimEffective.Intersection(nodeCPUs)
+			replaced := enforcedNUMA.Difference(desiredNUMA)
+			if !replaced.IsEmpty() &&
+				!desiredNUMA.IsEmpty() &&
+				desiredNUMA.Size() >= enforcedNUMA.Size() &&
+				!desiredNUMA.Difference(enforcedNUMA).IsEmpty() &&
+				desiredNUMA.Intersection(nonReclaimOverrides).IsEmpty() &&
+				expandToWholeCores(desiredNUMA, topo.CPUDetails).Intersection(available).Equals(desiredNUMA) &&
+				!replaced.Intersection(desiredNonReclaimOwners).IsEmpty() {
+				enforcedReclaim = enforcedReclaim.Difference(replaced)
+			}
+		}
+		reclaimBudget = enforcedReclaim.Union(base.DesiredReclaimEffective)
 		nonReclaimBase = available.Difference(reclaimBudget)
 	}
 	// Active SNB ownership comes from the current state snapshot, including

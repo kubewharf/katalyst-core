@@ -266,3 +266,102 @@ func TestShadowAppliedFloorYieldsToPendingDedicatedOwnerTransfer(t *testing.T) {
 	require.Equal(t, desiredFloor, shadow.ReclaimEffectivePerNUMA[1])
 	require.True(t, shadow.ReclaimEffectivePerNUMA[0].IsEmpty())
 }
+
+func TestShadowAppliedFloorReleasesRelocatedCoreClaimedByNonReclaimOwner(t *testing.T) {
+	t.Parallel()
+
+	topo := e2e128Topology()
+	all := topo.CPUDetails.CPUs()
+	poolOwnerID := model.CPUSetPoolIdentity{Kind: model.CPUSetPoolKindShare, Name: "pool-numa1"}
+
+	t.Run("relocation releases old core claimed by non-reclaim owner", func(t *testing.T) {
+		t.Parallel()
+		oldFloor := machine.MustParse("4,17,68,81")
+		desiredFloor := machine.MustParse("4,16,68,80")
+		desired := &model.DesiredView{
+			CPUSetPartitionView: model.CPUSetPartitionView{
+				Reserve:                        machine.NewCPUSet(),
+				DesiredNonReclaimPool:          all.Difference(desiredFloor),
+				DesiredReclaimEffective:        desiredFloor.Clone(),
+				DesiredReclaimEffectivePerNUMA: map[int]machine.CPUSet{0: machine.MustParse("4,68"), 1: machine.MustParse("16,80")},
+				NonReclaimPool:                 all.Difference(oldFloor),
+				ReclaimEffective:               oldFloor.Clone(),
+			},
+			PoolOwners: map[model.CPUSetPoolIdentity]model.DesiredPoolOwner{
+				poolOwnerID: {ExpectedCPUSet: machine.NewCPUSet(17)},
+			},
+		}
+		applied := &model.CPUSetPartitionView{
+			Reserve:          machine.NewCPUSet(),
+			NonReclaimPool:   all.Difference(oldFloor),
+			ReclaimEffective: oldFloor.Clone(),
+		}
+		protections := []topology.PendingProtection{{
+			PodUID: "pending-dnb",
+			CPUs:   machine.MustParse("18,82"),
+			Source: topology.PendingProtectionSourceExpectedPod,
+		}}
+
+		shadow := DeriveShadowPartitionWithAppliedEnforcement(desired, topo, protections, applied)
+		require.NoError(t, shadow.Err)
+		require.False(t, shadow.HoldCurrent, shadow.HoldReason)
+		require.Equal(t, machine.MustParse("16,80"), shadow.ReclaimEffectivePerNUMA[1])
+		require.True(t, machine.MustParse("17,81").IsSubsetOf(shadow.NonReclaimPool))
+	})
+
+	t.Run("shrink retains applied enforcement", func(t *testing.T) {
+		t.Parallel()
+		oldFloor := machine.MustParse("4,16-17,68,80-81")
+		desiredFloor := machine.MustParse("4,16,68,80")
+		desired := &model.DesiredView{
+			CPUSetPartitionView: model.CPUSetPartitionView{
+				Reserve:                 machine.NewCPUSet(),
+				DesiredNonReclaimPool:   all.Difference(desiredFloor),
+				DesiredReclaimEffective: desiredFloor.Clone(),
+				NonReclaimPool:          all.Difference(oldFloor),
+				ReclaimEffective:        oldFloor.Clone(),
+			},
+			PoolOwners: map[model.CPUSetPoolIdentity]model.DesiredPoolOwner{
+				poolOwnerID: {ExpectedCPUSet: machine.NewCPUSet(17)},
+			},
+		}
+		applied := &model.CPUSetPartitionView{
+			Reserve:          machine.NewCPUSet(),
+			NonReclaimPool:   all.Difference(oldFloor),
+			ReclaimEffective: oldFloor.Clone(),
+		}
+
+		shadow := DeriveShadowPartitionWithAppliedEnforcement(desired, topo, nil, applied)
+		require.NoError(t, shadow.Err)
+		require.False(t, shadow.HoldCurrent, shadow.HoldReason)
+		require.Equal(t, machine.MustParse("16-17,80-81"), shadow.ReclaimEffectivePerNUMA[1])
+	})
+
+	t.Run("dropped numa bucket retains applied enforcement", func(t *testing.T) {
+		t.Parallel()
+		oldFloor := machine.MustParse("4,17,68,81")
+		desiredFloor := machine.MustParse("4,68")
+		desired := &model.DesiredView{
+			CPUSetPartitionView: model.CPUSetPartitionView{
+				Reserve:                 machine.NewCPUSet(),
+				DesiredNonReclaimPool:   all.Difference(desiredFloor),
+				DesiredReclaimEffective: desiredFloor.Clone(),
+				NonReclaimPool:          all.Difference(oldFloor),
+				ReclaimEffective:        oldFloor.Clone(),
+			},
+			PoolOwners: map[model.CPUSetPoolIdentity]model.DesiredPoolOwner{
+				poolOwnerID: {ExpectedCPUSet: machine.NewCPUSet(17)},
+			},
+		}
+		applied := &model.CPUSetPartitionView{
+			Reserve:          machine.NewCPUSet(),
+			NonReclaimPool:   all.Difference(oldFloor),
+			ReclaimEffective: oldFloor.Clone(),
+		}
+
+		shadow := DeriveShadowPartitionWithAppliedEnforcement(desired, topo, nil, applied)
+		require.NoError(t, shadow.Err)
+		require.False(t, shadow.HoldCurrent, shadow.HoldReason)
+		require.Equal(t, machine.MustParse("17,81"), shadow.ReclaimEffectivePerNUMA[1])
+	})
+}

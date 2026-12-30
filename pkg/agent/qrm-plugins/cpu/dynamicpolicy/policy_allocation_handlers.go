@@ -1520,34 +1520,39 @@ func (p *DynamicPolicy) allocateNumaBindingCPUsWithSnapshot(numCPUs int, hint *p
 		return machine.NewCPUSet(), machine.NewCPUSet(), nil,
 			fmt.Errorf("select NUMA binding reclaim partition failed: %w", err)
 	}
+	// In ramp-up hard-partition fresh admission, the hard reclaim floor on each
+	// hinted NUMA should anchor on the committed live reclaim pool resident there
+	// (the pending/advisor reclaim pool), not the static identity-bearing
+	// reservedReclaimedCPUSet and not a cgroup read cache. The derived floor can
+	// land on a freshly-selected core when the live reclaim is not part of the
+	// available set; shrinking the DNB result around that fresh anchor leaves the
+	// committed live floor (e.g. a relocated per-NUMA floor) swallowed by the DNB
+	// or triggers a spurious swap with an existing SNB pool on the static anchor.
+	// It is scoped to hardPartitionDisjoint and fresh admission (preference ==
+	// nil): the idempotent re-admission path already derives the committed floor
+	// from the preference. It is deliberately NOT conditioned on podReclaimEnabled
+	// or coverExclusivePartition: non-exclusive DNB and non-reclaimable exclusive
+	// DNB share the same hinted NUMA whose committed live reclaim floor must stay
+	// anchored.
+	if hardPartitionDisjoint && preference == nil {
+		anchorEligible := reclaimEligiblePerNUMA
+		if !coverExclusivePartition {
+			anchorEligible = make(map[int]machine.CPUSet, len(hintNodes))
+			for _, numaID := range hintNodes {
+				if machineState[int(numaID)] != nil {
+					anchorEligible[int(numaID)] = machineState[int(numaID)].GetAvailableCPUSet(p.config.reservedCPUs).
+						Difference(numaResourcePackagePinnedCPUs(machineState[int(numaID)]))
+				}
+			}
+		}
+		hardReclaimCPUs = p.anchorReclaimFloorToLivePool(
+			hardReclaimCPUs, hintNodes, anchorEligible, committedEntries, !coverExclusivePartition)
+	}
 	if !hardReclaimCPUs.IsEmpty() {
 		general.InfoS("ramp-up reclaim hard partition selected node-level reclaim floor",
 			"hints", hintNodes,
 			"hardReclaimCPUs", hardReclaimCPUs.String(),
 			"podReclaimEnabled", podReclaimEnabled)
-	}
-
-	// In ramp-up NUMA-exclusive fresh admission, the hard reclaim floor on each
-	// hinted NUMA is the live, validated reclaim pool currently resident there
-	// (the pending/advisor reclaim pool), not the static identity-bearing
-	// reservedReclaimedCPUSet and not a cgroup read cache. The derived floor can
-	// land on a freshly-selected core when the live reclaim is not part of the
-	// available set; shrinking the DNB result around that fresh anchor leaves the
-	// committed live floor (e.g. a relocated per-NUMA floor) swallowed by the DNB,
-	// which trips the shadow per-NUMA reclaim-floor exhaustion guard even though
-	// the NUMA has spare capacity. Anchor the hinted-NUMA floor on the live reclaim
-	// cores instead. It is scoped to ramp-up hard-partition exclusive fresh
-	// admission (coverExclusivePartition) and to fresh admission (preference ==
-	// nil): the idempotent re-admission path already derives the committed floor
-	// from the preference. It is deliberately NOT conditioned on podReclaimEnabled:
-	// a NUMA-exclusive DNB whose own pod is not reclaim-enabled still takes over a
-	// hinted NUMA whose committed live reclaim floor must be preserved; the steady
-	// derivation it otherwise uses anchors on the static reserved identity and
-	// swallows the relocated live floor, tripping the shadow per-NUMA
-	// reclaim-floor guard.
-	if coverExclusivePartition && preference == nil {
-		hardReclaimCPUs = p.anchorExclusiveReclaimFloorToLivePool(
-			hardReclaimCPUs, hintNodes, reclaimEligiblePerNUMA, committedEntries)
 	}
 
 	// Hard-partition admission constructs the dedicated result from the floor-free
@@ -2395,6 +2400,25 @@ func (p *DynamicPolicy) adjustPoolsAndIsolatedEntriesWithRampUpFloorForModeAtRev
 			p.state.GetDisableDedicatedCoresOverlapReclaimedCores(), dynamicConf)
 		if err != nil {
 			return fmt.Errorf("derive reclaim floor before allocating pools failed: %w", err)
+		}
+		if !rampUpReclaimFloor.IsEmpty() && p.state.GetDisableDedicatedCoresOverlapReclaimedCores() && p.machine.machineInfo != nil {
+			var floorNUMAs []uint64
+			anchorEligible := make(map[int]machine.CPUSet)
+			for _, numaID := range p.machine.machineInfo.CPUDetails.NUMANodes().ToSliceInt() {
+				if rampUpReclaimFloor.Intersection(p.machine.machineInfo.CPUDetails.CPUsInNUMANodes(numaID)).IsEmpty() {
+					continue
+				}
+				if machineState[numaID] == nil {
+					continue
+				}
+				floorNUMAs = append(floorNUMAs, uint64(numaID))
+				anchorEligible[numaID] = machineState[numaID].GetAvailableCPUSet(p.config.reservedCPUs).
+					Difference(numaResourcePackagePinnedCPUs(machineState[numaID]))
+			}
+			if len(floorNUMAs) > 0 {
+				rampUpReclaimFloor = p.anchorReclaimFloorToLivePool(
+					rampUpReclaimFloor, floorNUMAs, anchorEligible, entries, true)
+			}
 		}
 	}
 
@@ -5630,7 +5654,35 @@ func committedReclaimPoolCPUs(entries state.PodEntries) machine.CPUSet {
 	return cset
 }
 
-// anchorExclusiveReclaimFloorToLivePool re-anchors the hinted-NUMA portion of the
+func numaResourcePackagePinnedCPUs(numaState *state.NUMANodeState) machine.CPUSet {
+	pinned := machine.NewCPUSet()
+	if numaState == nil {
+		return pinned
+	}
+	for _, rpState := range numaState.ResourcePackageStates {
+		if rpState != nil && !rpState.PinnedCPUSet.IsEmpty() {
+			pinned = pinned.Union(rpState.PinnedCPUSet)
+		}
+	}
+	return pinned
+}
+
+func committedNonReclaimAllocatedCPUs(entries state.PodEntries) machine.CPUSet {
+	occupied := machine.NewCPUSet()
+	for podUID, containerEntries := range entries {
+		if podUID == commonstate.PoolNameReclaim || podUID == commonstate.PoolNameReserve {
+			continue
+		}
+		for _, allocationInfo := range containerEntries {
+			if allocationInfo != nil && !allocationInfo.CheckReclaimed() {
+				occupied = occupied.Union(allocationInfo.AllocationResult)
+			}
+		}
+	}
+	return occupied
+}
+
+// anchorReclaimFloorToLivePool re-anchors the hinted-NUMA portion of the
 // selected hard reclaim floor onto the committed reclaim pool resident on each
 // hinted NUMA. The committed pool is read from the caller-owned snapshot, not
 // from live state, so the anchor shares one state generation with the rest of
@@ -5639,17 +5691,32 @@ func committedReclaimPoolCPUs(entries state.PodEntries) machine.CPUSet {
 // HP / non-reclaimable gate) is skipped whole rather than forcing the protected
 // sibling back into the floor. A hinted NUMA with no eligible live core keeps
 // its derived floor untouched. Non-hinted NUMAs are left as derived.
-func (p *DynamicPolicy) anchorExclusiveReclaimFloorToLivePool(
+// When onlyWhenDerivedOccupied is true, re-anchoring fires only if derivedOnNUMA
+// overlaps a committed non-reclaim pool or pod entry so an unoccupied
+// identity-bearing reservedReclaimedCPUSet is preserved.
+func (p *DynamicPolicy) anchorReclaimFloorToLivePool(
 	floor machine.CPUSet,
 	hintNodes []uint64,
 	reclaimEligiblePerNUMA map[int]machine.CPUSet,
 	committedEntries state.PodEntries,
+	onlyWhenDerivedOccupied bool,
 ) machine.CPUSet {
 	live := committedReclaimPoolCPUs(committedEntries)
+	occupied := machine.NewCPUSet()
+	if onlyWhenDerivedOccupied {
+		occupied = committedNonReclaimAllocatedCPUs(committedEntries)
+	}
 	allCores := physicalCoreCPUs(p.machine.machineInfo.CPUTopology)
 	anchored := floor.Clone()
 	for _, numaID := range hintNodes {
 		numaCPUs := p.machine.machineInfo.CPUDetails.CPUsInNUMANodes(int(numaID))
+		derivedOnNUMA := floor.Intersection(numaCPUs)
+		if derivedOnNUMA.IsEmpty() {
+			continue
+		}
+		if onlyWhenDerivedOccupied && derivedOnNUMA.Intersection(occupied).IsEmpty() {
+			continue
+		}
 		liveOnNUMA := live.Intersection(numaCPUs)
 		if liveOnNUMA.IsEmpty() {
 			continue
@@ -5669,23 +5736,18 @@ func (p *DynamicPolicy) anchorExclusiveReclaimFloorToLivePool(
 		if liveFloor.IsEmpty() {
 			continue
 		}
-		derivedOnNUMA := floor.Intersection(numaCPUs)
 		// Only re-anchor when the live reclaim has relocated off the derived floor:
-		// if the live cores are already part of the derived floor, the existing
-		// partition (reserved identity plus supplement) already preserves them and
-		// must not be shrunk.
-		if liveFloor.IsSubsetOf(derivedOnNUMA) {
+		// if either side already contains the other, no swap is needed.
+		if liveFloor.IsSubsetOf(derivedOnNUMA) || derivedOnNUMA.IsSubsetOf(liveFloor) {
 			continue
 		}
 		// A relocation preserves the per-NUMA reclaim core count: the live floor
 		// must exactly replace the derived anchor. When the live pool is larger
 		// than the derived floor it is a separate/bigger reclaim budget (the
-		// derivation's configured steady target governs it), not a relocation, and
-		// overriding it would under-allocate the DNB against a deliberate shrink.
+		// derivation's configured target governs it), not a relocation.
 		if liveFloor.Size() != derivedOnNUMA.Size() {
 			continue
 		}
-		// Drop the derived anchor on this NUMA and anchor on the live reclaim cores.
 		anchored = anchored.Difference(numaCPUs).Union(liveFloor)
 	}
 	return anchored
