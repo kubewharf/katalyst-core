@@ -2474,8 +2474,9 @@ func (p *DynamicPolicy) adjustPoolsAndIsolatedEntriesWithRampUpFloorForModeAtRev
 		fixedPoolsQuantityMap, isolatedQuantityMap, availableCPUs,
 		rpPinnedCPUSet, reclaimOverlapShareRatio, dynamicConf,
 		entries, machineState.GetNUMAResourcePackagePinnedCPUSet(), generatePoolsAndIsolationOptions{
-			rampUpReclaimFloor:       rampUpReclaimFloor,
-			preserveRecoveryPresence: recoveryTargets,
+			rampUpReclaimFloor:        rampUpReclaimFloor,
+			preserveRecoveryPresence:  recoveryTargets,
+			deferDefaultShareResidual: defaultSharePlan.enabled,
 		})
 	if err != nil {
 		return fmt.Errorf("groupAndAllocatePools failed with error: %w", err)
@@ -3505,7 +3506,7 @@ func (p *DynamicPolicy) applyPoolsAndIsolatedInfo(poolsCPUSet map[string]machine
 					if allocationInfo.CheckSharedNUMABinding() {
 						snbRampUpCPUs, snbRampUpCPUsTopologyAwareAssignments, err := p.getSharedNUMABindingRampUpCPUSet(
 							allocationInfo, machineState, unionDedicatedIsolatedCPUSet, notAllocatablePoolsCPUs, rampUpReclaimFloor,
-							poolsCPUSet[commonstate.PoolNameReclaim])
+							poolsCPUSet[commonstate.PoolNameReclaim], dynamicConf)
 						if err != nil {
 							return err
 						}
@@ -3675,6 +3676,7 @@ func (p *DynamicPolicy) getSharedNUMABindingRampUpCPUSet(
 	notAllocatablePoolsCPUs machine.CPUSet,
 	rampUpReclaimFloor machine.CPUSet,
 	reclaimCandidate machine.CPUSet,
+	dynamicConf *dynamicconfig.Configuration,
 ) (machine.CPUSet, map[int]machine.CPUSet, error) {
 	if allocationInfo == nil {
 		return machine.NewCPUSet(), nil, fmt.Errorf("nil allocationInfo")
@@ -3703,19 +3705,21 @@ func (p *DynamicPolicy) getSharedNUMABindingRampUpCPUSet(
 	// from the reclaim floor at selection time instead of relying on the TPNR view to
 	// trim the physical reclaim afterwards (which would drop the floor below its target).
 	//
-	// This exclusion only applies to the hard-partition ramp-up shape: the per-NUMA
-	// reclaim floor exists solely when EnableRampUpReclaimHardPartition is on and
-	// shared/reclaim overlap is forbidden. Without the hard partition there is no floor
-	// to protect and the SNB shares reclaim CPUs exactly as before, so the reclaim
-	// candidate is left out of the available domain. Subtracting the node-wide reclaim
-	// candidate is naturally scoped to the hinted NUMA because snbRampUpCPUs is already
-	// restricted to that NUMA.
+	// This exclusion applies when shared/reclaim overlap is forbidden and either:
+	// - EnableRampUpReclaimHardPartition is on (protecting the per-NUMA hard-partition floor), or
+	// - EnableReclaim is off with FillDefaultSharePoolWithNonReclaimCPUs on (protecting the
+	//   frozen reclaim pool from being trimmed away by SNB ramp-up).
+	// When EnableReclaim is on without hard partition, SNB ramp-up keeps sharing reclaim
+	// CPUs as before. Subtracting the node-wide reclaim candidate is naturally scoped to
+	// the hinted NUMA because snbRampUpCPUs is already restricted to that NUMA.
 	snbRampUpCPUs := numaState.GetAvailableCPUSet(p.config.reservedCPUs).
 		Difference(unionDedicatedIsolatedCPUSet).
 		Difference(notAllocatablePoolsCPUs).
 		Difference(rampUpReclaimFloor)
 	reservedReclaimOnNUMA := machine.NewCPUSet()
-	if p.isRampUpReclaimHardPartitionEnabled() && !p.state.GetAllowSharedCoresOverlapReclaimedCores() {
+	if !p.state.GetAllowSharedCoresOverlapReclaimedCores() &&
+		(isRampUpReclaimHardPartitionEnabledWithConfig(dynamicConf) ||
+			(dynamicConf != nil && !dynamicConf.EnableReclaim && dynamicConf.FillDefaultSharePoolWithNonReclaimCPUs)) {
 		snbRampUpCPUs = snbRampUpCPUs.Difference(reclaimCandidate)
 		reservedReclaimOnNUMA = reclaimCandidate.Intersection(numaState.GetAvailableCPUSet(p.config.reservedCPUs))
 	}
@@ -3870,6 +3874,10 @@ type generatePoolsAndIsolationOptions struct {
 	// Recovery plans the surviving owners, not stale advised pool sizes. Reserve
 	// whole-core presence before binding pools so they cannot consume its scope.
 	preserveRecoveryPresence bool
+	// When true, the caller removed the default share pool from poolsQuantityMap
+	// to backfill it from residual CPUs after pool allocation. Leftover CPUs must
+	// not be dumped into the reclaim pool when reclaim is disabled.
+	deferDefaultShareResidual bool
 }
 
 func (p *DynamicPolicy) generatePoolsAndIsolation(
@@ -3884,6 +3892,7 @@ func (p *DynamicPolicy) generatePoolsAndIsolation(
 	var dynamicConf *dynamicconfig.Configuration
 	var placement *poolPlacementSnapshot
 	preserveRecoveryPresence := false
+	deferDefaultShareResidual := false
 	if len(options) > 0 {
 		generateOptions := options[0]
 		rampUpReclaimFloor = generateOptions.rampUpReclaimFloor.Clone()
@@ -3891,6 +3900,7 @@ func (p *DynamicPolicy) generatePoolsAndIsolation(
 		dynamicConf = generateOptions.dynamicConf
 		placement = generateOptions.placement
 		preserveRecoveryPresence = generateOptions.preserveRecoveryPresence
+		deferDefaultShareResidual = generateOptions.deferDefaultShareResidual
 	}
 	poolsBindingNUMAs, nonBindingPoolsQuantityMap, explicitReclaimQuantity, parseErr := p.parsePoolAndIsolationQuantities(poolsQuantityMap, isolatedQuantityMap)
 	if parseErr != nil {
@@ -3949,6 +3959,31 @@ func (p *DynamicPolicy) generatePoolsAndIsolation(
 		poolsCPUSet[commonstate.PoolNameReclaim] = presence
 		configuredReclaimMinimum = presence
 		availableCPUs = availableCPUs.Difference(presence)
+	}
+	// When reclaim is disabled with deferred default-share residual backfill,
+	// reserve the committed frozen reclaim pool before NUMA-binding pools run.
+	// Otherwise generateNUMABindingPoolsCPUSetInPlace proportionally fills the
+	// whole NUMA and consumes that NUMA's frozen reclaim core.
+	if !enableReclaim && deferDefaultShareResidual && !allowOverlap &&
+		poolsCPUSet[commonstate.PoolNameReclaim].IsEmpty() && configuredReclaimMinimum.IsEmpty() {
+		frozenReclaim := committedReclaimPoolCPUs(p.state.GetPodEntries()).Intersection(availableCPUs)
+		if disableDedicatedOverlap && p.machine.machineInfo != nil && p.machine.machineInfo.CPUTopology != nil {
+			frozenReclaim = takeCoreAlignedCPUSet(
+				p.machine.machineInfo.CPUTopology,
+				frozenReclaim,
+				frozenReclaim,
+				frozenReclaim.Size(),
+			)
+		}
+		if !frozenReclaim.IsEmpty() {
+			configuredReclaimMinimum = frozenReclaim
+			availableCPUs = availableCPUs.Difference(frozenReclaim)
+			if quantity := nonBindingPoolsQuantityMap[commonstate.PoolNameReclaim]; quantity > frozenReclaim.Size() {
+				nonBindingPoolsQuantityMap[commonstate.PoolNameReclaim] = quantity - frozenReclaim.Size()
+			} else {
+				delete(nonBindingPoolsQuantityMap, commonstate.PoolNameReclaim)
+			}
+		}
 	}
 	var nbpErr error
 	availableCPUs, nbpErr = p.generateNUMABindingPoolsCPUSetInPlace(poolsCPUSet, poolsQuantityMap, availableCPUs, dynamicConf, placement)
@@ -4213,7 +4248,8 @@ func (p *DynamicPolicy) generatePoolsAndIsolation(
 		return
 	}
 
-	if !enableReclaim {
+	legacyReclaimLeftover := !enableReclaim && !deferDefaultShareResidual
+	if legacyReclaimLeftover {
 		// Reclaim disabled keeps the legacy downgrade behavior: use leftover CPUs as a
 		// temporary reclaim bucket, then apportion them back to non-binding pools.
 		poolsCPUSet[commonstate.PoolNameReclaim] = poolsCPUSet[commonstate.PoolNameReclaim].Union(availableCPUs)
@@ -4222,7 +4258,7 @@ func (p *DynamicPolicy) generatePoolsAndIsolation(
 	general.Infof("poolsCPUSet before reclaim apportion/overlap: %+v", poolsCPUSet)
 
 	if !allowOverlap {
-		if !enableReclaim && poolsCPUSet[commonstate.PoolNameReclaim].Size() > p.reclaim.reservedReclaimedCPUsSize {
+		if legacyReclaimLeftover && poolsCPUSet[commonstate.PoolNameReclaim].Size() > p.reclaim.reservedReclaimedCPUsSize {
 			poolsCPUSet[commonstate.PoolNameReclaim] = p.apportionReclaimedPool(
 				poolsCPUSet, poolsCPUSet[commonstate.PoolNameReclaim].Clone(), nonBindingPoolsQuantityMap)
 			general.Infof("apportionReclaimedPool finished, current %s pool: %s",
@@ -4240,7 +4276,7 @@ func (p *DynamicPolicy) generatePoolsAndIsolation(
 	general.Infof("poolsCPUSet after reclaim apportion/overlap: %+v", poolsCPUSet)
 
 	currentPodEntries := p.state.GetPodEntries()
-	if enableReclaim && !allowOverlap && poolsCPUSet[commonstate.PoolNameReclaim].IsEmpty() {
+	if (enableReclaim || deferDefaultShareResidual) && !allowOverlap && poolsCPUSet[commonstate.PoolNameReclaim].IsEmpty() {
 		if cset, cErr := currentPodEntries.GetCPUSetForPool(commonstate.PoolNameReclaim); cErr == nil && !cset.IsEmpty() {
 			allocatedNonReclaimCPUs := machine.NewCPUSet()
 			for poolName, poolCPUSet := range poolsCPUSet {
@@ -4255,7 +4291,7 @@ func (p *DynamicPolicy) generatePoolsAndIsolation(
 				}
 			}
 			remainingReclaim := cset.Difference(allocatedNonReclaimCPUs)
-			if strictDisjointReclaim {
+			if strictDisjointReclaim || disableDedicatedOverlap {
 				remainingReclaim = remainingReclaim.Difference(rampUpReclaimFloor)
 				remainingReclaim = takeCoreAlignedCPUSet(
 					p.machine.machineInfo.CPUTopology,

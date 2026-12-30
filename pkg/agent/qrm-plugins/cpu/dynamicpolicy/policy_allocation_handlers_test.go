@@ -9193,3 +9193,253 @@ func TestApplyPoolsAndIsolatedInfoKeepsZeroCPUDefaultShareUnowned(t *testing.T) 
 		})
 	}
 }
+
+func newDisableReclaimDefaultShareFixture(t *testing.T) (*DynamicPolicy, machine.CPUSet, machine.CPUSet) {
+	t.Helper()
+
+	topology := mustGenerateDummyCPUTopology(16, 2, 2)
+	p, err := getTestDynamicPolicyWithInitialization(topology, t.TempDir())
+	require.NoError(t, err)
+
+	p.config.reservedCPUs = machine.NewCPUSet()
+	p.reclaim.reservedReclaimedCPUsSize = 0
+	dyn := p.config.dynamicConfig.GetDynamicConfiguration()
+	dyn.EnableReclaim = false
+	dyn.FillDefaultSharePoolWithNonReclaimCPUs = true
+	dyn.EnableRampUpReclaimHardPartition = true
+	dyn.InitialRampUpReclaimCPUSetRatio = 0.3
+	dyn.BulkheadConfig.Enable = true
+	dyn.BulkheadConfig.EnableBulkheadCpusetTopology = true
+
+	p.config.enableCPUAdvisor = true
+	p.advisor.advisorMonitor, err = timemonitor.NewTimeMonitor(
+		"advisor", time.Second, time.Minute, time.Minute,
+		"advisor_unhealthy", &metrics.DummyMetrics{}, 1, true)
+	require.NoError(t, err)
+
+	frozenReclaim := machine.NewCPUSet(0, 8, 4, 12)
+	defaultShare := topology.CPUDetails.CPUs().Difference(frozenReclaim)
+	reclaimAssignments, err := machine.GetNumaAwareAssignments(topology, frozenReclaim)
+	require.NoError(t, err)
+	shareAssignments, err := machine.GetNumaAwareAssignments(topology, defaultShare)
+	require.NoError(t, err)
+
+	entries := state.PodEntries{
+		commonstate.PoolNameReclaim: {
+			commonstate.FakedContainerName: {
+				AllocationMeta:                   commonstate.GenerateGenericPoolAllocationMeta(commonstate.PoolNameReclaim),
+				AllocationResult:                 frozenReclaim.Clone(),
+				OriginalAllocationResult:         frozenReclaim.Clone(),
+				TopologyAwareAssignments:         reclaimAssignments,
+				OriginalTopologyAwareAssignments: machine.DeepcopyCPUAssignment(reclaimAssignments),
+			},
+		},
+		commonstate.PoolNameShare: {
+			commonstate.FakedContainerName: {
+				AllocationMeta:                   commonstate.GenerateGenericPoolAllocationMeta(commonstate.PoolNameShare),
+				AllocationResult:                 defaultShare.Clone(),
+				OriginalAllocationResult:         defaultShare.Clone(),
+				TopologyAwareAssignments:         shareAssignments,
+				OriginalTopologyAwareAssignments: machine.DeepcopyCPUAssignment(shareAssignments),
+			},
+		},
+	}
+	machineState, err := generateMachineStateFromPodEntries(topology, entries, p.state.GetMachineState())
+	require.NoError(t, err)
+	require.NoError(t, p.state.Commit(state.StateUpdate{
+		PodEntries:                            entries,
+		MachineState:                          machineState,
+		AllowSharedCoresOverlapReclaimedCores: false,
+		DisableDedicatedCoresOverlapReclaimedCores: true,
+	}, state.CommitOptions{Persist: false}))
+
+	return p, frozenReclaim, defaultShare
+}
+
+func makeDisableReclaimTestRequest(uid, name, qos, cpuReq string, numaBinding, numaExclusive bool, hintNUMA string) *pluginapi.ResourceRequest {
+	annotations := map[string]string{
+		apiconsts.PodAnnotationQoSLevelKey: qos,
+	}
+	if numaBinding {
+		annotations[apiconsts.PodAnnotationMemoryEnhancementNumaBinding] = apiconsts.PodAnnotationMemoryEnhancementNumaBindingEnable
+	}
+	if numaExclusive {
+		annotations[apiconsts.PodAnnotationMemoryEnhancementNumaExclusive] = apiconsts.PodAnnotationMemoryEnhancementNumaExclusiveEnable
+	}
+	req := &pluginapi.ResourceRequest{
+		PodUid:         uid,
+		PodNamespace:   "default",
+		PodName:        name,
+		ContainerName:  "main",
+		ContainerType:  pluginapi.ContainerType_MAIN,
+		ContainerIndex: 0,
+		ResourceName:   string(v1.ResourceCPU),
+		ResourceRequests: map[string]float64{
+			string(v1.ResourceCPU): 1,
+		},
+		Annotations: annotations,
+	}
+	if cpuReq == "2" {
+		req.ResourceRequests[string(v1.ResourceCPU)] = 2
+	}
+	if hintNUMA != "" {
+		req.Hint = &pluginapi.TopologyHint{
+			Nodes:     []uint64{0},
+			Preferred: true,
+		}
+		if hintNUMA == "1" {
+			req.Hint.Nodes = []uint64{1}
+		}
+	}
+	return req
+}
+
+func TestDynamicPolicy_DisableReclaimWithDefaultShareResidual(t *testing.T) {
+	t.Parallel()
+
+	t.Run("generatePoolsAndIsolation preserves frozen reclaim when deferred", func(t *testing.T) {
+		t.Parallel()
+
+		p, frozenReclaim, _ := newDisableReclaimDefaultShareFixture(t)
+		dyn := p.config.dynamicConfig.GetDynamicConfiguration()
+		poolsCPUSet, _, err := p.generatePoolsAndIsolation(
+			map[string]map[int]int{
+				commonstate.PoolNameReclaim: {commonstate.FakedNUMAID: frozenReclaim.Size()},
+			},
+			map[string]map[string]int{},
+			p.machine.machineInfo.CPUDetails.CPUs(),
+			map[string]float64{},
+			generatePoolsAndIsolationOptions{
+				enforceReclaimMinimum:     true,
+				dynamicConf:               dyn,
+				deferDefaultShareResidual: true,
+			},
+		)
+		require.NoError(t, err)
+		require.True(t, poolsCPUSet[commonstate.PoolNameReclaim].Equals(frozenReclaim),
+			"reclaim=%s want=%s", poolsCPUSet[commonstate.PoolNameReclaim].String(), frozenReclaim.String())
+		require.NoError(t, assertCoreAligned(poolsCPUSet[commonstate.PoolNameReclaim], p.machine.machineInfo.CPUTopology))
+	})
+
+	t.Run("non-binding shared ramp-up admission keeps reclaim frozen and disjoint", func(t *testing.T) {
+		t.Parallel()
+
+		p, frozenReclaim, defaultShare := newDisableReclaimDefaultShareFixture(t)
+		req := makeDisableReclaimTestRequest("shr-uid-0", "shr-0", apiconsts.PodAnnotationQoSLevelSharedCores, "1", false, false, "")
+		ctx := withAllocationPodMeta(context.Background(), req)
+
+		resp, err := p.sharedCoresWithoutNUMABindingAllocationHandler(ctx, req, false)
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+
+		reclaim, err := p.state.GetPodEntries().GetCPUSetForPool(commonstate.PoolNameReclaim)
+		require.NoError(t, err)
+		share, err := p.state.GetPodEntries().GetCPUSetForPool(commonstate.PoolNameShare)
+		require.NoError(t, err)
+		shr := p.state.GetAllocationInfo(req.PodUid, req.ContainerName)
+		require.NotNil(t, shr)
+
+		require.True(t, reclaim.Equals(frozenReclaim), "reclaim=%s want=%s", reclaim.String(), frozenReclaim.String())
+		require.True(t, share.Equals(defaultShare), "share=%s want=%s", share.String(), defaultShare.String())
+		require.True(t, shr.AllocationResult.Intersection(reclaim).IsEmpty(),
+			"shr=%s must be disjoint from reclaim=%s", shr.AllocationResult.String(), reclaim.String())
+		require.NoError(t, p.validateResidualBackfillCandidate(
+			p.state.GetPodEntries(), p.state.GetMachineState(), machine.NewCPUSet(), true))
+	})
+
+	t.Run("snb ramp-up admission and deletion rollback succeed", func(t *testing.T) {
+		t.Parallel()
+
+		p, frozenReclaim, defaultShare := newDisableReclaimDefaultShareFixture(t)
+		req := makeDisableReclaimTestRequest("snb-uid-0", "snb-0", apiconsts.PodAnnotationQoSLevelSharedCores, "1", true, false, "0")
+		ctx := withAllocationPodMeta(context.Background(), req)
+
+		resp, err := p.sharedCoresWithNUMABindingAllocationHandler(ctx, req, false)
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+
+		reclaim, err := p.state.GetPodEntries().GetCPUSetForPool(commonstate.PoolNameReclaim)
+		require.NoError(t, err)
+		require.True(t, reclaim.Equals(frozenReclaim), "reclaim=%s want=%s", reclaim.String(), frozenReclaim.String())
+		share, err := p.state.GetPodEntries().GetCPUSetForPool(commonstate.PoolNameShare)
+		require.NoError(t, err)
+		require.True(t, share.Equals(machine.NewCPUSet(5, 6, 7, 13, 14, 15)), "share=%s want=5-7,13-15", share.String())
+		snb := p.state.GetAllocationInfo(req.PodUid, req.ContainerName)
+		require.NotNil(t, snb)
+		require.True(t, snb.AllocationResult.Intersection(reclaim).IsEmpty())
+		require.NoError(t, p.validateResidualBackfillCandidate(
+			p.state.GetPodEntries(), p.state.GetMachineState(), machine.NewCPUSet(), true))
+
+		expectedRevision := p.state.GetRevision()
+		afterDelete := p.state.GetPodEntries().Clone()
+		delete(afterDelete, req.PodUid)
+		msAfterDelete, err := generateMachineStateFromPodEntries(
+			p.machine.machineInfo.CPUTopology, afterDelete, p.state.GetMachineState())
+		require.NoError(t, err)
+		err = p.adjustAllocationEntriesAfterDeletionAtRevisionWithContext(
+			context.Background(), afterDelete, msAfterDelete, false, expectedRevision)
+		require.NoError(t, err)
+
+		reclaim, err = p.state.GetPodEntries().GetCPUSetForPool(commonstate.PoolNameReclaim)
+		require.NoError(t, err)
+		share, err = p.state.GetPodEntries().GetCPUSetForPool(commonstate.PoolNameShare)
+		require.NoError(t, err)
+		require.True(t, reclaim.Equals(frozenReclaim), "reclaim=%s want=%s", reclaim.String(), frozenReclaim.String())
+		require.True(t, share.Equals(defaultShare), "share=%s want=%s", share.String(), defaultShare.String())
+		require.NoError(t, p.validateResidualBackfillCandidate(
+			p.state.GetPodEntries(), p.state.GetMachineState(), machine.NewCPUSet(), true))
+	})
+
+	t.Run("recovery deletion restores missing default share pool and frozen reclaim", func(t *testing.T) {
+		t.Parallel()
+
+		p, frozenReclaim, defaultShare := newDisableReclaimDefaultShareFixture(t)
+		req := makeDisableReclaimTestRequest("snb-uid-rec", "snb-rec", apiconsts.PodAnnotationQoSLevelSharedCores, "1", true, false, "0")
+		ctx := withAllocationPodMeta(context.Background(), req)
+		_, err := p.sharedCoresWithNUMABindingAllocationHandler(ctx, req, false)
+		require.NoError(t, err)
+
+		expectedRevision := p.state.GetRevision()
+		afterDelete := p.state.GetPodEntries().Clone()
+		delete(afterDelete, req.PodUid)
+		delete(afterDelete, commonstate.PoolNameShare)
+		msAfterDelete, err := generateMachineStateFromPodEntries(
+			p.machine.machineInfo.CPUTopology, afterDelete, p.state.GetMachineState())
+		require.NoError(t, err)
+
+		err = p.adjustAllocationEntriesAfterDeletionAtRevisionWithContext(
+			context.Background(), afterDelete, msAfterDelete, false, expectedRevision)
+		require.NoError(t, err)
+
+		reclaim, err := p.state.GetPodEntries().GetCPUSetForPool(commonstate.PoolNameReclaim)
+		require.NoError(t, err)
+		share, err := p.state.GetPodEntries().GetCPUSetForPool(commonstate.PoolNameShare)
+		require.NoError(t, err)
+		require.True(t, reclaim.Equals(frozenReclaim), "reclaim=%s want=%s", reclaim.String(), frozenReclaim.String())
+		require.True(t, share.Equals(defaultShare), "share=%s want=%s", share.String(), defaultShare.String())
+		require.NoError(t, assertCoreAligned(reclaim, p.machine.machineInfo.CPUTopology))
+		require.NoError(t, p.validateResidualBackfillCandidate(
+			p.state.GetPodEntries(), p.state.GetMachineState(), machine.NewCPUSet(), true))
+	})
+
+	t.Run("dnb and snb coexistence preserves frozen reclaim core on numa 0", func(t *testing.T) {
+		t.Parallel()
+
+		p, frozenReclaim, _ := newDisableReclaimDefaultShareFixture(t)
+		snbReq := makeDisableReclaimTestRequest("snb-uid-co", "snb-co", apiconsts.PodAnnotationQoSLevelSharedCores, "1", true, false, "0")
+		_, err := p.sharedCoresWithNUMABindingAllocationHandler(withAllocationPodMeta(context.Background(), snbReq), snbReq, false)
+		require.NoError(t, err)
+
+		dnbReq := makeDisableReclaimTestRequest("dnb-uid-co", "dnb-co", apiconsts.PodAnnotationQoSLevelDedicatedCores, "2", true, false, "0")
+		_, err = p.dedicatedCoresWithNUMABindingAllocationHandler(withAllocationPodMeta(context.Background(), dnbReq), dnbReq, false)
+		require.NoError(t, err)
+
+		reclaim, err := p.state.GetPodEntries().GetCPUSetForPool(commonstate.PoolNameReclaim)
+		require.NoError(t, err)
+		require.True(t, reclaim.Equals(frozenReclaim), "reclaim=%s want=%s", reclaim.String(), frozenReclaim.String())
+		require.False(t, reclaim.Intersection(p.machine.machineInfo.CPUDetails.CPUsInNUMANodes(0)).IsEmpty())
+		require.NoError(t, assertCoreAligned(reclaim, p.machine.machineInfo.CPUTopology))
+		require.NoError(t, p.validateResidualBackfillCandidate(
+			p.state.GetPodEntries(), p.state.GetMachineState(), machine.NewCPUSet(), true))
+	})
+}
