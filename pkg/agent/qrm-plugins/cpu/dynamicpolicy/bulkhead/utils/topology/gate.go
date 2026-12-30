@@ -122,25 +122,28 @@ func (g *DomainGate) Revalidate(convergenceID string, snapshot *CompleteSnapshot
 	if snapshot == nil || convergenceID == "" || convergenceID != g.convergenceID {
 		return
 	}
-	// Direct occupancy and dormant containment are physical evidence. Semantic
-	// ownership alone cannot prove a cross-domain release.
-	owned := machine.NewCPUSet()
-	for _, cpus := range snapshot.DomainUnion {
-		owned = owned.Union(cpus)
-	}
-	unowned := g.allowedCPUs.Difference(owned)
-	for _, cpu := range unowned.ToSliceInt() {
-		var destination DomainID
-		count := 0
-		for domain, target := range desired {
-			if target.Contains(cpu) {
-				destination = domain
-				count++
+	// Direct occupancy and dormant containment are physical evidence: semantic
+	// ownership alone cannot prove a cross-domain release. However, a domain's
+	// own dormant v1 containment envelope must not block that same domain from
+	// claiming CPUs that are uniquely desired by it, physically absent from
+	// every other domain, and not yet semantically owned by it. When no dormant
+	// overlay exists, semanticObserved equals DomainUnion and this reduces
+	// identically to allowedCPUs \ union(DomainUnion).
+	semanticObserved := semanticOwnershipUnionByDomain(snapshot, snapshot.DomainByRel)
+	for destination, target := range desired {
+		candidates := g.allowedCPUs.Intersection(target).Difference(semanticObserved[destination])
+		for other, otherTarget := range desired {
+			if other != destination {
+				candidates = candidates.Difference(otherTarget)
 			}
 		}
-		if count == 1 {
-			safe := machine.NewCPUSet(cpu)
-			g.allowedEntering[destination] = g.allowedEntering[destination].Union(safe)
+		for other, otherPhysical := range snapshot.DomainUnion {
+			if other != destination {
+				candidates = candidates.Difference(otherPhysical)
+			}
+		}
+		if !candidates.IsEmpty() {
+			g.allowedEntering[destination] = g.allowedEntering[destination].Union(candidates)
 		}
 	}
 	for _, witness := range g.witnesses {
@@ -160,7 +163,7 @@ func (g *DomainGate) Revalidate(convergenceID string, snapshot *CompleteSnapshot
 			witness.CPUs.Difference(heldOutsideDestination).
 				Intersection(desired[witness.Destination]).Intersection(g.allowedCPUs))
 	}
-	g.recomputePending(snapshot, desired)
+	g.recomputePending(snapshot, desired, semanticObserved)
 }
 
 // AllowedEntering returns the set of CPUs the gate authorizes to enter domain
@@ -192,13 +195,16 @@ func (g *DomainGate) AllowedGrowTarget(domain DomainID, desired, observed machin
 	return observed.Union(desired.Difference(observed).Intersection(g.allowedEntering[domain]))
 }
 
-func (g *DomainGate) recomputePending(snapshot *CompleteSnapshot, desired map[DomainID]machine.CPUSet) {
+func (g *DomainGate) recomputePending(
+	snapshot *CompleteSnapshot,
+	desired map[DomainID]machine.CPUSet,
+	semanticObserved map[DomainID]machine.CPUSet,
+) {
 	if g == nil || snapshot == nil {
 		return
 	}
 	// Observed ownership must follow semantic evidence (OwnershipByRel), not the
 	// physical DomainUnion which retains dormant v1 containment envelopes.
-	semanticObserved := semanticOwnershipUnionByDomain(snapshot, snapshot.DomainByRel)
 	for destination, target := range desired {
 		pending := machine.NewCPUSet()
 		for source, observed := range semanticObserved {

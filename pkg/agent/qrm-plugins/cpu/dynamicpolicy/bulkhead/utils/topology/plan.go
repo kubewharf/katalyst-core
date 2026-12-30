@@ -538,8 +538,11 @@ type PhasePlanInput struct {
 	Kind     PhaseKind
 	DAG      *TopoDAG
 	Snapshot *CompleteSnapshot
-	// DesiredByRel is the physical writer/convergence target. SemanticByRel
-	// remains the ownership authority for domain transfer decisions.
+	// DesiredByRel is the physical writer/convergence target (including dormant
+	// v1 containment envelopes and any per-round narrowing such as ParentSafe
+	// projection). SemanticByRel is the committed semantic ownership authority
+	// without dormant envelopes. Snapshot.OwnershipByRel holds the optional
+	// observed semantic ownership overlay for dormant v1 ancestors.
 	DesiredByRel     map[string]machine.CPUSet
 	SemanticByRel    map[string]machine.CPUSet
 	DynamicByRel     map[string]machine.CPUSet
@@ -1129,6 +1132,7 @@ func buildExpandTargets(
 		plan.AllowedEntering[domain] = gate.AllowedEntering(domain)
 	}
 	semanticByRel := semanticTargetsForPlan(in)
+	observedOwnership := semanticOwnershipUnionByDomain(in.Snapshot, domainByRel)
 	for rel, entry := range in.Snapshot.Entries {
 		if relInDormantSubtree(rel, in.DormantRels) {
 			continue
@@ -1137,12 +1141,10 @@ func buildExpandTargets(
 		target := entry.CPUs.Clone()
 		if node != nil {
 			desired := in.DesiredByRel[rel]
-			available := plan.AllowedEntering[node.Domain].Union(in.Snapshot.DomainUnion[node.Domain])
-			// desired.Difference(semantic) is empty whenever desired is already a
-			// subset of the semantic target; skip the Difference+Union allocations.
-			if !desired.IsSubsetOf(semanticByRel[rel]) {
-				available = available.Union(desired.Difference(semanticByRel[rel]))
-			}
+			available := expandAuthorizedCPUsForControlled(
+				rel, node.Domain, in.DesiredByRel, semanticByRel,
+				plan.AllowedEntering, observedOwnership,
+			)
 			target, err = buildPhaseTransition(PhaseExpand, RelTransition{
 				Current:            entry.CPUs,
 				Final:              desired,
@@ -1165,15 +1167,12 @@ func buildExpandTargets(
 	}
 	if err := closeExpandDynamicDescendantTargets(
 		plan.TargetByRel,
-		in.Snapshot,
-		in.DAG,
+		in,
 		parentByRel,
-		depthByRel,
-		in.DynamicByRel,
-		in.DesiredByRel,
+		relOrder.relsAsc,
 		plan.AllowedEntering,
+		observedOwnership,
 		domainByRel,
-		in.AllowEmptyTarget,
 	); err != nil {
 		return err
 	}
@@ -1181,32 +1180,60 @@ func buildExpandTargets(
 	return nil
 }
 
+func expandAuthorizedCPUsForDomain(
+	domain DomainID,
+	allowedEntering map[DomainID]machine.CPUSet,
+	observedOwnership map[DomainID]machine.CPUSet,
+) machine.CPUSet {
+	return allowedEntering[domain].Union(observedOwnership[domain])
+}
+
+func expandAuthorizedCPUsForControlled(
+	rel string,
+	domain DomainID,
+	desiredByRel map[string]machine.CPUSet,
+	semanticByRel map[string]machine.CPUSet,
+	allowedEntering map[DomainID]machine.CPUSet,
+	observedOwnership map[DomainID]machine.CPUSet,
+) machine.CPUSet {
+	available := expandAuthorizedCPUsForDomain(domain, allowedEntering, observedOwnership)
+	desired := desiredByRel[rel]
+	// Controlled nodes may retain their required v1 physical containment envelope
+	// (desired \ semantic). Skip Difference+Union when desired is already covered.
+	if !desired.IsSubsetOf(semanticByRel[rel]) {
+		available = available.Union(desired.Difference(semanticByRel[rel]))
+	}
+	return available
+}
+
 func closeExpandDynamicDescendantTargets(
 	targets map[string]CPUSetTarget,
-	snapshot *CompleteSnapshot,
-	dag *TopoDAG,
+	in PhasePlanInput,
 	parentByRel map[string]string,
-	depthByRel map[string]int,
-	dynamicByRel map[string]machine.CPUSet,
-	desiredByRel map[string]machine.CPUSet,
+	sortedRelsAsc []string,
 	allowedEntering map[DomainID]machine.CPUSet,
+	observedOwnership map[DomainID]machine.CPUSet,
 	domainByRel map[string]DomainID,
-	allowEmptyTarget bool,
 ) error {
-	rels := sortedSnapshotRels(snapshot, depthByRel)
-	for _, rel := range rels {
-		if dag.index[rel] != nil {
+	semanticByRel := semanticTargetsForPlan(in)
+	for _, rel := range sortedRelsAsc {
+		if in.DAG.index[rel] != nil || relInDormantSubtree(rel, in.DormantRels) {
 			continue
 		}
-		entry := snapshot.Entries[rel]
-		final := finalCPUSetForRel(rel, dag, parentByRel, dynamicByRel, desiredByRel)
+		entry := in.Snapshot.Entries[rel]
+		// Unmanaged non-dormant descendants follow the intersection of physical and
+		// semantic ancestor targets: this excludes dormant v1 containment envelopes
+		// while preserving any per-round DesiredByRel narrowing (e.g. ParentSafe).
+		final := unmanagedDescendantFinalCPUs(
+			rel, in.DAG, parentByRel, in.DynamicByRel, in.DesiredByRel, semanticByRel,
+		)
 		domain := domainByRel[rel]
-		available := allowedEntering[domain].Union(snapshot.DomainUnion[domain])
+		available := expandAuthorizedCPUsForDomain(domain, allowedEntering, observedOwnership)
 		target, err := buildPhaseTransition(PhaseExpand, RelTransition{
 			Current:            entry.CPUs,
 			Final:              final,
 			AuthorizedEntering: available,
-			AllowEmptyTarget:   allowEmptyTarget,
+			AllowEmptyTarget:   in.AllowEmptyTarget,
 		})
 		if err != nil {
 			return err
@@ -1214,6 +1241,47 @@ func closeExpandDynamicDescendantTargets(
 		targets[rel] = CPUSetTarget{CPUs: target, Mems: entry.Mems}
 	}
 	return nil
+}
+
+func unmanagedDescendantFinalCPUs(
+	rel string,
+	dag *TopoDAG,
+	parentByRel map[string]string,
+	dynamicByRel map[string]machine.CPUSet,
+	desiredByRel map[string]machine.CPUSet,
+	semanticByRel map[string]machine.CPUSet,
+) machine.CPUSet {
+	for current := rel; current != ""; current = parentByRel[current] {
+		if explicit, ok := dynamicByRel[current]; ok {
+			return explicit
+		}
+		if node := dag.index[current]; node != nil {
+			return effectiveDescendantAncestorTarget(node.Rel, desiredByRel, semanticByRel)
+		}
+	}
+	return machine.NewCPUSet()
+}
+
+func effectiveDescendantAncestorTarget(
+	rel string,
+	desiredByRel map[string]machine.CPUSet,
+	semanticByRel map[string]machine.CPUSet,
+) machine.CPUSet {
+	desired, hasDesired := desiredByRel[rel]
+	if semanticByRel == nil {
+		return desired
+	}
+	semantic, hasSemantic := semanticByRel[rel]
+	if !hasSemantic {
+		return desired
+	}
+	if !hasDesired {
+		return semantic
+	}
+	if desired.IsSubsetOf(semantic) {
+		return desired
+	}
+	return desired.Intersection(semantic)
 }
 
 func buildBottomUpDrainTargets(
