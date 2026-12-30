@@ -28,6 +28,7 @@ import (
 	"github.com/kubewharf/katalyst-core/pkg/agent/qrm-plugins/commonstate"
 	"github.com/kubewharf/katalyst-core/pkg/agent/qrm-plugins/cpu/dynamicpolicy/state"
 	"github.com/kubewharf/katalyst-core/pkg/util/machine"
+	rputil "github.com/kubewharf/katalyst-core/pkg/util/resource-package"
 )
 
 // newExclusiveDNBPolicy builds a 128-CPU / 4-NUMA / SMT2 policy with the
@@ -606,5 +607,130 @@ func TestDynamicPolicy_nonExclusiveDNBAnchorsReclaimFloorOnLivePool(t *testing.T
 		require.NoError(t, err)
 		require.True(t, committedPool.Equals(machine.NewCPUSet(0)),
 			"pool-a-NUMA0=%s must stay on CPU 0 without swapping", committedPool)
+	})
+
+	t.Run("reclaimed container overlap does not trigger live floor re-anchoring", func(t *testing.T) {
+		t.Parallel()
+
+		p := newExclusiveDNBPolicy(t)
+		topology := p.machine.machineInfo.CPUTopology
+		derivedFloor := coresInNUMA(topology, 0, 0, 2) // {0,1,64,65} size 4
+		liveFloor := coresInNUMA(topology, 0, 1, 3)    // {1,2,65,66} size 4
+		anchorEligible := map[int]machine.CPUSet{
+			0: topology.CPUDetails.CPUsInNUMANodes(0),
+		}
+		entries := state.PodEntries{
+			commonstate.PoolNameReclaim: {
+				commonstate.FakedContainerName: {
+					AllocationMeta:   commonstate.GenerateGenericPoolAllocationMeta(commonstate.PoolNameReclaim),
+					AllocationResult: liveFloor.Clone(),
+				},
+			},
+			"pod-reclaimed-0": {
+				"main": {
+					AllocationMeta: commonstate.AllocationMeta{
+						PodUid:        "pod-reclaimed-0",
+						PodNamespace:  "default",
+						PodName:       "pod-reclaimed-0",
+						ContainerName: "main",
+						OwnerPoolName: commonstate.PoolNameReclaim,
+						QoSLevel:      apiconsts.PodAnnotationQoSLevelReclaimedCores,
+					},
+					AllocationResult: liveFloor.Clone(),
+				},
+			},
+		}
+
+		anchored := p.anchorReclaimFloorToLivePool(derivedFloor, []uint64{0}, anchorEligible, entries, true)
+		require.True(t, anchored.Equals(derivedFloor),
+			"anchored=%s must keep derived floor=%s when only reclaimed container overlaps", anchored, derivedFloor)
+	})
+
+	t.Run("pool adjustment skips live reclaim core newly pinned to resource package", func(t *testing.T) {
+		t.Parallel()
+
+		p := newExclusiveDNBPolicy(t)
+		topology := p.machine.machineInfo.CPUTopology
+		machineState := wholeNUMAMachineState(t, p)
+		staticAnchor := coresInNUMA(topology, 0, 0, 1) // {0,64}
+		liveFloor := coresInNUMA(topology, 0, 1, 2)    // {1,65}
+		p.reclaim.reservedReclaimedCPUSet = staticAnchor.Clone()
+		p.reclaim.reservedReclaimedCPUsSize = staticAnchor.Size()
+
+		machineState[0].ResourcePackageStates = map[string]*state.ResourcePackageState{
+			"pkg": {PinnedCPUSet: liveFloor.Clone()},
+		}
+		pkgPoolName := rputil.WrapOwnerPoolName("share-NUMA0", "pkg")
+		snbAnnotations := map[string]string{
+			apiconsts.PodAnnotationMemoryEnhancementNumaBinding: apiconsts.PodAnnotationMemoryEnhancementNumaBindingEnable,
+			apiconsts.PodAnnotationQoSLevelKey:                  apiconsts.PodAnnotationQoSLevelSharedCores,
+		}
+		entries := state.PodEntries{
+			commonstate.PoolNameReclaim: {
+				commonstate.FakedContainerName: {
+					AllocationMeta:           commonstate.GenerateGenericPoolAllocationMeta(commonstate.PoolNameReclaim),
+					AllocationResult:         liveFloor.Clone(),
+					OriginalAllocationResult: liveFloor.Clone(),
+				},
+			},
+			"pool-a-NUMA0": {
+				commonstate.FakedContainerName: {
+					AllocationMeta:           commonstate.GenerateGenericPoolAllocationMeta("pool-a-NUMA0"),
+					AllocationResult:         machine.NewCPUSet(0),
+					OriginalAllocationResult: machine.NewCPUSet(0),
+				},
+			},
+			"pod-snb-0": {
+				"main": {
+					AllocationMeta: commonstate.AllocationMeta{
+						PodUid:        "pod-snb-0",
+						PodNamespace:  "default",
+						PodName:       "pod-snb-0",
+						ContainerName: "main",
+						OwnerPoolName: "pool-a-NUMA0",
+						QoSLevel:      apiconsts.PodAnnotationQoSLevelSharedCores,
+						Annotations:   snbAnnotations,
+					},
+					AllocationResult:                 machine.NewCPUSet(0),
+					OriginalAllocationResult:         machine.NewCPUSet(0),
+					TopologyAwareAssignments:         map[int]machine.CPUSet{0: machine.NewCPUSet(0)},
+					OriginalTopologyAwareAssignments: map[int]machine.CPUSet{0: machine.NewCPUSet(0)},
+					RequestQuantity:                  1,
+					RampUp:                           true,
+				},
+			},
+		}
+		entries["pod-snb-0"]["main"].SetSpecifiedNUMABindingNUMAID([]uint64{0})
+		p.state.SetMachineState(machineState, false)
+		p.state.SetPodEntries(entries, false)
+
+		err := p.adjustPoolsAndIsolatedEntriesWithRampUpFloorForModeAtRevision(
+			context.Background(),
+			map[string]map[int]int{
+				"pool-a-NUMA0": {0: 1},
+				pkgPoolName:    {0: 2},
+			},
+			nil,
+			entries,
+			machineState,
+			false,
+			machine.NewCPUSet(),
+			false,
+			p.state.GetRevision(),
+			defaultShareMaterializationNormal,
+			p.config.dynamicConfig.GetDynamicConfiguration(),
+			false,
+		)
+		require.NoError(t, err)
+
+		committedReclaim, err := p.state.GetPodEntries().GetCPUSetForPool(commonstate.PoolNameReclaim)
+		require.NoError(t, err)
+		numa0Reclaim := committedReclaim.Intersection(topology.CPUDetails.CPUsInNUMANodes(0))
+		require.True(t, numa0Reclaim.Intersection(liveFloor).IsEmpty(),
+			"reclaim NUMA0=%s must stay disjoint from newly pinned CPUs=%s", numa0Reclaim, liveFloor)
+		committedPkgPool, err := p.state.GetPodEntries().GetCPUSetForPool(pkgPoolName)
+		require.NoError(t, err)
+		require.True(t, committedPkgPool.Equals(liveFloor),
+			"resource-package pool %s=%s must retain pinned CPUs=%s", pkgPoolName, committedPkgPool, liveFloor)
 	})
 }

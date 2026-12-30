@@ -1540,7 +1540,8 @@ func (p *DynamicPolicy) allocateNumaBindingCPUsWithSnapshot(numCPUs int, hint *p
 			anchorEligible = make(map[int]machine.CPUSet, len(hintNodes))
 			for _, numaID := range hintNodes {
 				if machineState[int(numaID)] != nil {
-					anchorEligible[int(numaID)] = machineState[int(numaID)].GetAvailableCPUSet(p.config.reservedCPUs)
+					anchorEligible[int(numaID)] = machineState[int(numaID)].GetAvailableCPUSet(p.config.reservedCPUs).
+						Difference(numaResourcePackagePinnedCPUs(machineState[int(numaID)]))
 				}
 			}
 		}
@@ -2411,7 +2412,8 @@ func (p *DynamicPolicy) adjustPoolsAndIsolatedEntriesWithRampUpFloorForModeAtRev
 					continue
 				}
 				floorNUMAs = append(floorNUMAs, uint64(numaID))
-				anchorEligible[numaID] = machineState[numaID].GetAvailableCPUSet(p.config.reservedCPUs)
+				anchorEligible[numaID] = machineState[numaID].GetAvailableCPUSet(p.config.reservedCPUs).
+					Difference(numaResourcePackagePinnedCPUs(machineState[numaID]))
 			}
 			if len(floorNUMAs) > 0 {
 				rampUpReclaimFloor = p.anchorReclaimFloorToLivePool(
@@ -5652,6 +5654,19 @@ func committedReclaimPoolCPUs(entries state.PodEntries) machine.CPUSet {
 	return cset
 }
 
+func numaResourcePackagePinnedCPUs(numaState *state.NUMANodeState) machine.CPUSet {
+	pinned := machine.NewCPUSet()
+	if numaState == nil {
+		return pinned
+	}
+	for _, rpState := range numaState.ResourcePackageStates {
+		if rpState != nil && !rpState.PinnedCPUSet.IsEmpty() {
+			pinned = pinned.Union(rpState.PinnedCPUSet)
+		}
+	}
+	return pinned
+}
+
 func committedNonReclaimAllocatedCPUs(entries state.PodEntries) machine.CPUSet {
 	occupied := machine.NewCPUSet()
 	for podUID, containerEntries := range entries {
@@ -5659,7 +5674,7 @@ func committedNonReclaimAllocatedCPUs(entries state.PodEntries) machine.CPUSet {
 			continue
 		}
 		for _, allocationInfo := range containerEntries {
-			if allocationInfo != nil {
+			if allocationInfo != nil && !allocationInfo.CheckReclaimed() {
 				occupied = occupied.Union(allocationInfo.AllocationResult)
 			}
 		}

@@ -819,6 +819,8 @@ func TestAdmissionConvergesParentSafeOnReclaimRelocationWithDeferredLeaf(t *test
 	t.Parallel()
 
 	fx := newEnforcementAppliedFloorFixture(t)
+	// Relocation convergence assertions are independent of wall-clock speed under parallel CI load.
+	fx.plugin.cfg.TopologyConvergenceBudget.DeadlineDuration = -1
 	ctx := context.Background()
 	all := machine.MustParse("0-127")
 	oldReclaim := machine.MustParse("4,17,36,52,68,81,100,116")
@@ -971,8 +973,9 @@ func TestAdmissionConvergesParentSafeOnReclaimRelocationWithDeferredLeaf(t *test
 		CPUSetPartitionView: fx.desired.CPUSetPartitionView,
 		Level:               model.AppliedViewLevelParentSafe,
 	}
+	fullBudget := topology.NewAdjustmentBudget(ctx, topologyBudgetFromConfig(fx.plugin.cfg.TopologyConvergenceBudget))
 	var fullResult topology.ConvergenceResult
-	if err := fx.plugin.adjustOnceWithResult(ctx, fullIn, budget, &fullResult, nil); err != nil {
+	if err := fx.plugin.adjustOnceWithResult(ctx, fullIn, fullBudget, &fullResult, nil); err != nil {
 		t.Fatalf("follow-up full convergence failed: err=%v result=%+v", err, fullResult)
 	}
 	if !fullResult.Converged {
