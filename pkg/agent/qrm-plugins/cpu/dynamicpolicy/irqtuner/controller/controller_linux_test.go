@@ -262,6 +262,8 @@ func TestIrqTuningControllerStringWithNUMA(t *testing.T) {
 
 func Test_controller_linux(t *testing.T) {
 	t.Parallel()
+	irqControllerTestMu.Lock()
+	defer irqControllerTestMu.Unlock()
 	PatchConvey("Test_clearNicXPS", t, func() {
 		ic := &IrqTuningController{}
 		nic := &NicInfo{
@@ -540,6 +542,7 @@ func Test_controller_linux(t *testing.T) {
 
 			Mock((*IrqTuningController).syncNics).Return(nil, false, nil).Build()
 			Mock((*IrqTuningController).updateNicIrqTuningManagers).Return(fmt.Errorf("updateNicIrqTuningManagers failed")).Build()
+			Mock((*IrqTuningController).disableIrqTuning).Return().Build()
 
 			ic.periodicTuning(oldConf)
 
@@ -557,5 +560,17 @@ func Test_controller_linux(t *testing.T) {
 	})
 
 	// Run function-patching scenarios sequentially within the same mock suite.
-	t.Run("periodicTuningRateLimitsNicSyncFailures", testPeriodicTuningRateLimitsNicSyncFailures)
+	t.Run("periodicTuningRateLimitsNicSyncFailures", func(t *testing.T) {
+		t.Parallel()
+		testPeriodicTuningRateLimitsNicSyncFailures(t)
+	})
+
+	t.Run("intervalConfigReconciliation", func(t *testing.T) {
+		t.Parallel()
+		testIrqTuningControllerRunPreservesConfigAcrossIntervalChanges(t)
+	})
+	t.Run("configReconciledResult", func(t *testing.T) {
+		t.Parallel()
+		testPeriodicTuningConfigReconciled(t)
+	})
 }

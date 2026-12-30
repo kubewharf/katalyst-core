@@ -6014,7 +6014,10 @@ func (ic *IrqTuningController) tuneNicsXPS() {
 	}
 }
 
-func (ic *IrqTuningController) periodicTuning(oldConf *config.IrqTuningConfig) {
+// periodicTuning reports whether configuration-dependent NIC reconciliation completed.
+// Failures in subsequent IRQ/RPS tuning do not invalidate that reconciliation.
+// Returns a boolean to indicate whether the configuration reconciliation successfully completed.
+func (ic *IrqTuningController) periodicTuning(oldConf *config.IrqTuningConfig) bool {
 	var nics []*machine.NicBasicInfo
 	nicsChanged := false
 
@@ -6023,13 +6026,13 @@ func (ic *IrqTuningController) periodicTuning(oldConf *config.IrqTuningConfig) {
 		nics, nicsChanged, err = ic.syncNics()
 		if err != nil {
 			general.Errorf("%s failed to syncNics, err %v", IrqTuningLogPrefix, err)
-			return
+			return false
 		}
 	}
 
 	// Wait for the next sync attempt if NIC discovery has not succeeded yet.
 	if !nicsChanged && len(ic.Nics) == 0 && len(ic.LowThroughputNics) == 0 {
-		return
+		return false
 	}
 
 	staticNormalThroughputNicsChanged := false
@@ -6075,7 +6078,12 @@ func (ic *IrqTuningController) periodicTuning(oldConf *config.IrqTuningConfig) {
 		if err := ic.updateNicIrqTuningManagers(nics); err != nil {
 			general.Errorf("%s failed to updateNicIrqTuningManagers, err %v", IrqTuningLogPrefix, err)
 			ic.emitErrMetric(irqtuner.UpdateNicIrqTuningManagersFailed, irqtuner.IrqTuningFatal)
-			return
+			if !ic.conf.EnableIrqTuning {
+				ic.disableIrqTuning()
+				_ = ic.emitter.StoreInt64(metricUtil.MetricNameIrqTuningEnabled, 0, metrics.MetricTypeNameRaw,
+					metrics.MetricTag{Key: "enabled", Val: "0"})
+			}
+			return false
 		}
 	}
 
@@ -6083,7 +6091,7 @@ func (ic *IrqTuningController) periodicTuning(oldConf *config.IrqTuningConfig) {
 		ic.disableIrqTuning()
 		_ = ic.emitter.StoreInt64(metricUtil.MetricNameIrqTuningEnabled, 0, metrics.MetricTypeNameRaw,
 			metrics.MetricTag{Key: "enabled", Val: "0"})
-		return
+		return true
 	}
 	_ = ic.emitter.StoreInt64(metricUtil.MetricNameIrqTuningEnabled, 1, metrics.MetricTypeNameRaw,
 		metrics.MetricTag{Key: "enabled", Val: "1"})
@@ -6105,6 +6113,7 @@ func (ic *IrqTuningController) periodicTuning(oldConf *config.IrqTuningConfig) {
 	ic.emitIrqTuningPolicy()
 	ic.emitNicsIrqAffinityPolicy()
 	ic.emitNics()
+	return true
 }
 
 func (ic *IrqTuningController) Run(stopCh <-chan struct{}) {
@@ -6114,6 +6123,7 @@ func (ic *IrqTuningController) Run(stopCh <-chan struct{}) {
 	defer controllerRuningLock.Unlock()
 
 	stopped := false
+	var pendingOldConf *config.IrqTuningConfig
 	for {
 		if stopped {
 			return
@@ -6133,12 +6143,19 @@ func (ic *IrqTuningController) Run(stopCh <-chan struct{}) {
 			oldConf := ic.conf
 			ic.syncDynamicConfig()
 
+			// Retain the original snapshot until configuration reconciliation completes.
+			if pendingOldConf == nil {
+				pendingOldConf = oldConf
+			}
+
 			if oldConf != nil && ic.conf.Interval != oldConf.Interval {
 				close(localStopCh)
 				return
 			}
 
-			ic.periodicTuning(oldConf)
+			if ic.periodicTuning(pendingOldConf) {
+				pendingOldConf = nil
+			}
 		}, time.Second*time.Duration(ic.conf.Interval), localStopCh)
 	}
 }

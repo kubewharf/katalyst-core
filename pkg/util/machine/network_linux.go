@@ -105,6 +105,13 @@ const (
 	gveNicQueueDelimeter = "@"
 )
 
+// nicQueueNameInfixes maps a sysfs driver name to the infix its queue irqs carry in /proc/interrupts,
+// e.g. hisdk3 names queue irqs eth0_qp0, eth0_qp1. A new NIC with a proprietary queue
+// naming only needs one entry here.
+var nicQueueNameInfixes = map[string]string{
+	NicDriverHISDK3: "_qp",
+}
+
 var ErrUnsupportedNicIrq2Queue = errors.New("unsupported nic irq to queue mapping")
 
 var netnsMutex sync.Mutex
@@ -791,6 +798,48 @@ func GetNicQueue2IrqWithQueueFilter(nicInfo *NicBasicInfo, queueFilters []string
 	return queue2Irq, nil
 }
 
+// getNicQueue2IrqByNameInfix matches queue irqs named <nicName><infix><queueNumber>, e.g. eth0_qp0.
+// One irq serves both directions of such a queue, so only the rx side is returned.
+func getNicQueue2IrqByNameInfix(nicInfo *NicBasicInfo, infix string, interruptsInfo []NicInterruptInfo) (map[int]int, error) {
+	queuePrefix := nicInfo.Name + infix
+	nicAllIrqs := sets.NewInt(nicInfo.Irqs...)
+
+	queue2Irq := make(map[int]int)
+	for _, info := range interruptsInfo {
+		if !strings.HasPrefix(info.QueueStr, queuePrefix) {
+			continue
+		}
+
+		// Verify IRQ ownership when the NIC's IRQ list is available from sysfs.
+		// Otherwise, rely on the queue name to identify the NIC.
+		if nicAllIrqs.Len() > 0 && !nicAllIrqs.Has(info.Irq) {
+			continue
+		}
+
+		queue, err := strconv.Atoi(strings.TrimPrefix(info.QueueStr, queuePrefix))
+		if err != nil || queue < 0 || queue >= nicInfo.QueueNum {
+			continue
+		}
+
+		// Reject conflicting IRQs for one queue, regardless of ownership availability.
+		if existingIRQ, ok := queue2Irq[queue]; ok {
+			if existingIRQ != info.Irq {
+				return nil, fmt.Errorf("%s: %d: %s queue %d matches conflicting IRQs %d and %d",
+					nicInfo.NSName, nicInfo.IfIndex, nicInfo.Name, queue, existingIRQ, info.Irq)
+			}
+			continue
+		}
+		queue2Irq[queue] = info.Irq
+	}
+
+	if len(queue2Irq) != nicInfo.QueueNum {
+		return nil, fmt.Errorf("%s: %d: %s matched %d of %d queues with prefix %s",
+			nicInfo.NSName, nicInfo.IfIndex, nicInfo.Name, len(queue2Irq), nicInfo.QueueNum, queuePrefix)
+	}
+
+	return queue2Irq, nil
+}
+
 // GetNicQueue2Irq matches NIC queues against a snapshot from GetNicInterruptsInfo.
 func GetNicQueue2Irq(nicInfo *NicBasicInfo, interruptsInfo []NicInterruptInfo) (map[int]int, map[int]int, error) {
 	if strings.HasPrefix(nicInfo.Driver, NicDriverGVE) {
@@ -866,6 +915,14 @@ func GetNicQueue2Irq(nicInfo *NicBasicInfo, interruptsInfo []NicInterruptInfo) (
 		if len(queue2Irq) == nicInfo.QueueNum {
 			return queue2Irq, txQueue2Irq, nil
 		}
+	}
+
+	if infix, ok := nicQueueNameInfixes[nicInfo.Driver]; ok {
+		queue2Irq, err := getNicQueue2IrqByNameInfix(nicInfo, infix, interruptsInfo)
+		if err != nil {
+			return nil, nil, fmt.Errorf("failed to getNicQueue2IrqByNameInfix(%s), err %v", infix, err)
+		}
+		return queue2Irq, txQueue2Irq, nil
 	}
 
 	if isUnsupportedNicQueue2Irq(nicInfo) {

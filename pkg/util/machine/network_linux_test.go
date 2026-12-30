@@ -1899,6 +1899,150 @@ func Test_GetNicQueue2Irq(t *testing.T) {
 	})
 }
 
+func Test_GetNicQueue2IrqHISDK3(t *testing.T) {
+	t.Parallel()
+
+	interruptsInfo := []NicInterruptInfo{
+		{Irq: 581, QueueStr: "eth0_qp0"},
+		{Irq: 582, QueueStr: "eth0_qp1"},
+		{Irq: 583, QueueStr: "eth0_qp2"},
+		{Irq: 717, QueueStr: "eth1_qp0"},
+	}
+
+	tests := []struct {
+		name           string
+		queueNum       int
+		irqs           []int
+		interrupts     []NicInterruptInfo
+		want           map[int]int
+		wantErr        bool
+		wantErrMessage string
+	}{
+		{
+			name:     "queues are matched as nicName_qp<queue>",
+			queueNum: 2,
+			want:     map[int]int{0: 581, 1: 582},
+		},
+		{
+			name:     "queue index beyond queue num is dropped",
+			queueNum: 3,
+			want:     map[int]int{0: 581, 1: 582, 2: 583},
+		},
+		{
+			name:     "partial match is an error",
+			queueNum: 4,
+			wantErr:  true,
+		},
+		{
+			name:     "conflicting IRQs without ownership are rejected",
+			queueNum: 2,
+			interrupts: []NicInterruptInfo{
+				{Irq: 581, QueueStr: "eth0_qp0"},
+				{Irq: 582, QueueStr: "eth0_qp1"},
+				{Irq: 901, QueueStr: "eth0_qp0"},
+				{Irq: 902, QueueStr: "eth0_qp1"},
+			},
+			wantErr:        true,
+			wantErrMessage: ": 3: eth0 queue 0 matches conflicting IRQs 581 and 901",
+		},
+		{
+			name:     "repeated identical IRQs without ownership are accepted",
+			queueNum: 2,
+			interrupts: []NicInterruptInfo{
+				{Irq: 581, QueueStr: "eth0_qp0"},
+				{Irq: 581, QueueStr: "eth0_qp0"},
+				{Irq: 582, QueueStr: "eth0_qp1"},
+			},
+			want: map[int]int{0: 581, 1: 582},
+		},
+		{
+			name:     "conflicting owned IRQs for the same queue are rejected",
+			queueNum: 2,
+			irqs:     []int{581, 582, 901},
+			interrupts: []NicInterruptInfo{
+				{Irq: 581, QueueStr: "eth0_qp0"},
+				{Irq: 582, QueueStr: "eth0_qp1"},
+				{Irq: 901, QueueStr: "eth0_qp0"},
+			},
+			wantErr:        true,
+			wantErrMessage: ": 3: eth0 queue 0 matches conflicting IRQs 581 and 901",
+		},
+		{
+			name:     "repeated identical owned IRQs are accepted",
+			queueNum: 2,
+			irqs:     []int{581, 582},
+			interrupts: []NicInterruptInfo{
+				{Irq: 581, QueueStr: "eth0_qp0"},
+				{Irq: 581, QueueStr: "eth0_qp0"},
+				{Irq: 582, QueueStr: "eth0_qp1"},
+			},
+			want: map[int]int{0: 581, 1: 582},
+		},
+		{
+			name:     "ownership selects the correct NIC despite identical queue names",
+			queueNum: 2,
+			irqs:     []int{901, 902},
+			interrupts: []NicInterruptInfo{
+				{Irq: 581, QueueStr: "eth0_qp0"},
+				{Irq: 582, QueueStr: "eth0_qp1"},
+				{Irq: 901, QueueStr: "eth0_qp0"},
+				{Irq: 902, QueueStr: "eth0_qp1"},
+			},
+			want: map[int]int{0: 901, 1: 902},
+		},
+	}
+
+	for _, tt := range tests {
+		tt := tt
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			nicInfo := &NicBasicInfo{
+				InterfaceInfo: InterfaceInfo{IfIndex: 3, Name: "eth0"},
+				Driver:        NicDriverHISDK3,
+				QueueNum:      tt.queueNum,
+				Irqs:          tt.irqs,
+			}
+
+			input := tt.interrupts
+			if input == nil {
+				input = interruptsInfo
+			}
+			rxQueue2Irq, txQueue2Irq, err := GetNicQueue2Irq(nicInfo, input)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("expect error, got rxQueue2Irq %+v", rxQueue2Irq)
+				}
+				if rxQueue2Irq != nil {
+					t.Fatalf("expect nil mapping on error, got %+v", rxQueue2Irq)
+				}
+				if tt.wantErrMessage != "" && !strings.Contains(err.Error(), tt.wantErrMessage) {
+					t.Fatalf("error = %v, want message containing %q", err, tt.wantErrMessage)
+				}
+				return
+			}
+
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			if len(rxQueue2Irq) != len(tt.want) {
+				t.Fatalf("rxQueue2Irq = %+v, want %+v", rxQueue2Irq, tt.want)
+			}
+			for queue, irq := range tt.want {
+				if got := rxQueue2Irq[queue]; got != irq {
+					t.Fatalf("queue %d: irq = %d, want %d", queue, got, irq)
+				}
+			}
+
+			// one qp irq serves both directions, so there is no separate tx mapping
+			if len(txQueue2Irq) != 0 {
+				t.Fatalf("txQueue2Irq = %+v, want empty", txQueue2Irq)
+			}
+		})
+	}
+}
+
 func Test_GetIrqsAffinityCPUs(t *testing.T) {
 	PatchConvey("Test GetIrqsAffinityCPUs", t, func() {
 		PatchConvey("Scenario 1: Successfully obtain CPU affinity for multiple interrupts", func() {
