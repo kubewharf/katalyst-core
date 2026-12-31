@@ -18,6 +18,7 @@ package native
 
 import (
 	"fmt"
+	"math"
 	"math/big"
 	"sort"
 	"strconv"
@@ -333,6 +334,12 @@ func MultiplyQuantity(quantity resource.Quantity, y float64) resource.Quantity {
 }
 
 func GetFloat64Quantity(value float64) resource.Quantity {
+	// Float.String rounds to ten significant digits. Keep the exponent
+	// notation for larger integers, but preserve all their digits while
+	// the sample is still in the exact integer range of float64.
+	if magnitude := math.Abs(value); magnitude >= 1e10 && magnitude < 1<<53 && value == math.Trunc(value) {
+		return resource.MustParse(strconv.FormatFloat(value, 'e', -1, 64))
+	}
 	return resource.MustParse(big.NewFloat(value).String())
 }
 
