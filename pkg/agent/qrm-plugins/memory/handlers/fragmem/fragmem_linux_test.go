@@ -47,7 +47,21 @@ import (
 	utilmetric "github.com/kubewharf/katalyst-core/pkg/util/metric"
 )
 
-var setMemTHPTestMu sync.Mutex
+var (
+	setMemTHPTestMu    sync.Mutex
+	compactDelayTestMu sync.Mutex
+)
+
+// isolateCompactDelay serializes tests that access the package-wide compaction delay.
+func isolateCompactDelay(t *testing.T) {
+	t.Helper()
+	compactDelayTestMu.Lock()
+	previousDelay := GetDelayTimes()
+	t.Cleanup(func() {
+		SetDelayTimes(previousDelay)
+		compactDelayTestMu.Unlock()
+	})
+}
 
 func makeTHPConf(defaultConfig apiconfig.THPMode, threshold int) (*coreconfig.Configuration, *dynamicconfig.DynamicAgentConfiguration) {
 	dynamicConf := dynamicconfig.NewDynamicAgentConfiguration()
@@ -93,6 +107,8 @@ func makeMetaServer() (*metaserver.MetaServer, error) {
 
 func TestSetMemCompact(t *testing.T) {
 	t.Parallel()
+	isolateCompactDelay(t)
+
 	conf, dynamicConf := makeFragMemCoreConf(false, 0)
 	SetMemCompact(conf, nil, dynamicConf, nil, nil)
 
@@ -113,6 +129,55 @@ func TestSetMemCompact(t *testing.T) {
 
 	conf, dynamicConf = makeFragMemCoreConf(true, 80)
 	SetMemCompact(conf, metrics.DummyMetrics{}, dynamicConf, metrics.DummyMetrics{}, metaServer)
+}
+
+func TestClampFragScoreWatermark(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		in   int
+		want int
+	}{
+		{in: 0, want: 60},
+		{in: 59, want: 60},
+		{in: 60, want: 60},
+		{in: 80, want: 80},
+		{in: 99, want: 99},
+		{in: 100, want: fragScoreDisable},
+		{in: 101, want: fragScoreDisable},
+	} {
+		assert.Equal(t, tc.want, clampFragScoreWatermark(tc.in))
+	}
+}
+
+func TestSetMemCompactDisabledByScore(t *testing.T) {
+	t.Parallel()
+
+	metaServer, err := makeMetaServer()
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		name      string
+		score     int
+		wantDelay int
+	}{
+		{name: "threshold below sentinel", score: 99, wantDelay: 0},
+		{name: "disable sentinel", score: 100, wantDelay: 1},
+		{name: "threshold above sentinel", score: 101, wantDelay: 1},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			isolateCompactDelay(t)
+
+			// Enabled scores consume the delay counter on this path without
+			// touching host sysctls; sentinel scores return before the counter.
+			SetDelayTimes(1)
+			conf, dynamicConf := makeFragMemCoreConf(true, tc.score)
+			SetMemCompact(conf, nil, dynamicConf, metrics.DummyMetrics{}, metaServer)
+			require.Equal(t, tc.wantDelay, GetDelayTimes())
+		})
+	}
 }
 
 func TestSetMemTHP(t *testing.T) {
@@ -1160,6 +1225,8 @@ func TestCheckCompactionProactivenessDisabled(t *testing.T) {
 
 func TestSetDelayTimes(t *testing.T) {
 	t.Parallel()
+	isolateCompactDelay(t)
+
 	// Test case 1: Set delayTimes to a positive value
 	SetDelayTimes(10)
 	assert.Equal(t, 10, GetDelayTimes(), "Expected delayTimes to be 10")

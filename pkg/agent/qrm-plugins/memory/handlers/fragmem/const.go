@@ -18,12 +18,15 @@ package fragmem
 
 const (
 	fragScoreMin      = 60.0
-	fragScoreMax      = 95.0
+	fragScoreMax      = 100.0
 	minFragScoreGap   = 8
 	delayCompactTimes = 10
 	sleepCompactTime  = 10
 	minHostLoad       = 100
 )
+
+// fragScoreDisable is the clamp upper bound at which user-space memory compaction is disabled.
+const fragScoreDisable = 100
 
 const (
 	metricNameMemoryCompaction          = "async_handler_memory_compaction"

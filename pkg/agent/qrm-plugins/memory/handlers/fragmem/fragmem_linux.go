@@ -82,8 +82,13 @@ func getFragMemConfiguration(dynamicConf *dynamicconfig.DynamicAgentConfiguratio
 	return conf.FragMemConfiguration
 }
 
-func memCompacWithBestEffort(fragScoreAsync int, metaServer *metaserver.MetaServer, emitter metrics.MetricEmitter) {
-	fragScoreWatermark := uint64(general.Clamp(float64(fragScoreAsync), fragScoreMin, fragScoreMax))
+// clampFragScoreWatermark normalizes memFragScoreAsync into [fragScoreMin, fragScoreMax].
+// fragScoreMax (100) is the disable sentinel, so values at or above it return fragScoreMax.
+func clampFragScoreWatermark(fragScoreAsync int) int {
+	return int(general.Clamp(float64(fragScoreAsync), fragScoreMin, fragScoreMax))
+}
+
+func memCompacWithBestEffort(fragScoreWatermark int, metaServer *metaserver.MetaServer, emitter metrics.MetricEmitter) {
 	for _, numaID := range metaServer.CPUDetails.NUMANodes().ToSliceNoSortInt() {
 		// Step 1.0, get fragScore from Malachite
 		score, err := helper.GetNumaMetricWithTime(metaServer.MetricsFetcher, emitter, consts.MetricMemFragScoreNuma, numaID)
@@ -94,7 +99,7 @@ func memCompacWithBestEffort(fragScoreAsync int, metaServer *metaserver.MetaServ
 		fragScore := int(score.Value)
 		general.Infof("NUMA fragScore info: node:%d, fragScore:%d, fragScoreGate:%d", numaID, fragScore, fragScoreWatermark)
 		// Step 1.1, if the fragScore exceeds the target, we will initiate memory compaction
-		if fragScore < int(fragScoreWatermark) {
+		if fragScore < fragScoreWatermark {
 			continue
 		}
 
@@ -120,7 +125,7 @@ func memCompacWithBestEffort(fragScoreAsync int, metaServer *metaserver.MetaServ
 		newFragScore := int(newScore.Value)
 		general.Infof("Node fragScore new info: node:%d, fragScore:%d", numaID, newFragScore)
 		// compare the new and old fragScore to avoid ineffective compaction.
-		if newFragScore >= int(fragScoreWatermark-minFragScoreGap) {
+		if newFragScore >= fragScoreWatermark-minFragScoreGap {
 			general.Infof("Not so much memory fragmentation in this node, increase the scanning cycle")
 			SetDelayTimes(delayCompactTimes)
 		}
@@ -155,6 +160,16 @@ func SetMemCompact(conf *coreconfig.Configuration,
 		return
 	}
 
+	// memFragScoreAsync == fragScoreDisable (the clamp upper bound) explicitly
+	// disables user-space memory compaction, while leaving other fragmem features
+	// (e.g. THP tuning) enabled.
+	fragScoreWatermark := clampFragScoreWatermark(fragMemConf.MemFragScoreAsync)
+	if fragScoreWatermark >= fragScoreDisable {
+		general.Infof("SetMemCompact skipped: memFragScoreAsync=%d disables user-space compaction",
+			fragMemConf.MemFragScoreAsync)
+		return
+	}
+
 	if delay := GetDelayTimes(); delay > 0 {
 		general.Infof("No memory fragmentation in this node, skip this scanning cycle, delay=%d", delay)
 		SetDelayTimes(delay - 1)
@@ -181,5 +196,5 @@ func SetMemCompact(conf *coreconfig.Configuration,
 	}
 
 	// Step3, user space memory compaction will be trigger while exceeding fragScoreWatermark(default:80).
-	memCompacWithBestEffort(fragMemConf.MemFragScoreAsync, metaServer, emitter)
+	memCompacWithBestEffort(fragScoreWatermark, metaServer, emitter)
 }
