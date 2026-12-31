@@ -18,6 +18,7 @@ package accompanyresource
 
 import (
 	"github.com/kubewharf/katalyst-core/pkg/agent/qrm-plugins/gpu/strategy/allocate"
+	"github.com/kubewharf/katalyst-core/pkg/agent/qrm-plugins/gpu/util"
 )
 
 const (
@@ -33,7 +34,21 @@ func NewAccompanyResourceStrategy() *AccompanyResourceStrategy {
 	return &AccompanyResourceStrategy{}
 }
 
-var _ allocate.BindingStrategy = &AccompanyResourceStrategy{}
+var (
+	_ allocate.BindingStrategy   = &AccompanyResourceStrategy{}
+	_ allocate.FilteringStrategy = &AccompanyResourceStrategy{}
+)
+
+func isSharedDeviceAllocationRequested(ctx *allocate.AllocationContext) bool {
+	return ctx != nil &&
+		ctx.ResourceReq != nil &&
+		ctx.GPUQRMPluginConfig != nil &&
+		ctx.GPUQRMPluginConfig.EnableHybridAccompanyResourceAllocation &&
+		util.IsSharedDeviceAllocationRequested(
+			ctx.ResourceReq.Annotations,
+			ctx.GPUQRMPluginConfig.AccompanyResourceSharedAnnotationKey,
+		)
+}
 
 // Name returns the name of the strategy.
 func (s *AccompanyResourceStrategy) Name() string {

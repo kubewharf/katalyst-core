@@ -26,6 +26,16 @@ import (
 	"github.com/kubewharf/katalyst-core/pkg/util/machine"
 )
 
+// DeviceMapper relates source devices to devices of a target resource.
+type DeviceMapper interface {
+	// TargetResourceName returns the resource represented by target device IDs.
+	TargetResourceName() string
+	// MapToTargetDevices returns target devices related to the source devices.
+	MapToTargetDevices(ctx *AllocationContext, sourceDevices []string) ([]string, error)
+	// FilterSourceDevices retains source devices related to an eligible target.
+	FilterSourceDevices(ctx *AllocationContext, sourceDevices, eligibleTargetDevices []string) ([]string, error)
+}
+
 // AllocationContext contains all the information needed for GPU allocation
 type AllocationContext struct {
 	ResourceReq            *pluginapi.ResourceRequest
@@ -40,6 +50,8 @@ type AllocationContext struct {
 	ResourceName           string
 	AccompanyResourceName  string
 	DeviceNameToTypeMap    map[string]string
+	// DeviceMapper relates source candidates to target devices for filtering.
+	DeviceMapper DeviceMapper
 }
 
 // AllocationResult contains the result of GPU allocation
